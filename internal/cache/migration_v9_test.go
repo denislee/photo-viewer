@@ -40,8 +40,8 @@ func TestMigrationV9FreshDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer idx.Close()
-	if uv := userVersion(t, idx); uv != 9 {
-		t.Errorf("user_version = %d, want 9", uv)
+	if uv := userVersion(t, idx); uv != schemaVersion {
+		t.Errorf("user_version = %d, want %d", uv, schemaVersion)
 	}
 	for _, c := range [][2]string{
 		{"people", "name"}, {"people", "hidden"}, {"people", "cover_path"},
@@ -71,8 +71,8 @@ func TestMigrationV9UpgradeCarriesLabels(t *testing.T) {
 		if err != nil {
 			t.Fatalf("round %d: Load: %v", round, err)
 		}
-		if uv := userVersion(t, idx); uv != 9 {
-			t.Errorf("round %d: user_version = %d, want 9", round, uv)
+		if uv := userVersion(t, idx); uv != schemaVersion {
+			t.Errorf("round %d: user_version = %d, want %d", round, uv, schemaVersion)
 		}
 		var people int
 		var name string

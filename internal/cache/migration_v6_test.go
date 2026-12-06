@@ -100,8 +100,8 @@ func TestMigrationV6SweepsOrphanFaces(t *testing.T) {
 
 	var uv int
 	_ = idx2.db.QueryRow("PRAGMA user_version").Scan(&uv)
-	if uv != 9 {
-		t.Errorf("user_version = %d, want 9", uv)
+	if uv != schemaVersion {
+		t.Errorf("user_version = %d, want %d", uv, schemaVersion)
 	}
 }
 

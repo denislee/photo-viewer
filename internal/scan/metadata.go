@@ -40,14 +40,42 @@ var openExifFile = os.Open
 
 // parseExifDate parses one exiftool creation-date value in any of the
 // dateLayouts. Shared by GetMediaInfo and readMetadataDate.
+//
+// A naive value (no offset) is a camera wall clock, so it is parsed in
+// time.Local: that makes it the same kind of instant as a file's mtime, which
+// GetOldestMediaDate compares it with (IMP-01: parsing it as UTC made every
+// file look hours "newer" than its mtime in UTC+ zones). Format still prints
+// the same wall clock, so the YYYY-MM-DD folder a date maps to is unchanged.
+// Zoned values keep their own offset.
 func parseExifDate(s string) (time.Time, bool) {
 	for _, layout := range dateLayouts {
-		if t, err := time.Parse(layout, s); err == nil {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
 			return t, true
 		}
 	}
 	return time.Time{}, false
 }
+
+// quickTimeUTC makes exiftool treat QuickTime/MP4 date tags as the UTC the spec
+// says they are: reads come back converted to local time with an offset
+// ("2024:03:04 22:00:00-03:00"), and naive writes are converted from local
+// time to UTC. Without it a phone video shot at 22:00 in Brazil read as 01:00
+// the next day and was filed under the wrong date (IMP-04). Non-QuickTime
+// tags are unaffected.
+var quickTimeUTC = []string{"-api", "QuickTimeUTC"}
+
+// withQuickTimeUTC prefixes args with quickTimeUTC in a fresh slice.
+func withQuickTimeUTC(args ...string) []string {
+	return append(append(make([]string, 0, len(quickTimeUTC)+len(args)), quickTimeUTC...), args...)
+}
+
+// MtimeOlderMargin is how much older than its metadata date a file's mtime
+// must be before GetOldestMediaDate reports mtimeOlder. Smaller differences
+// are clock noise, not an edited capture date: FAT stores mtime with 2 s
+// resolution, cameras stamp mtime at close rather than at capture, and FAT has
+// no timezone, so a card read under another zone setting skews every mtime by
+// whole hours (IMP-01). A day absorbs all of that.
+const MtimeOlderMargin = 24 * time.Hour
 
 // GetMediaInfo returns extended metadata found in the file's metadata.
 func GetMediaInfo(path string) MediaInfo {
@@ -68,12 +96,12 @@ func GetMediaInfo(path string) MediaInfo {
 	// "-j" gives an unambiguous tag→value map that covers all those formats.
 	// (readMetadataDate below deliberately keeps the values-only short format
 	// and must not be switched — don't "fix" it to match this.)
-	out, exifErr := metaExiftool("-j",
+	out, exifErr := metaExiftool(withQuickTimeUTC("-j",
 		"-Model", "-LensModel",
 		"-CreateDate", "-DateTimeOriginal", "-MediaCreateDate",
 		"-EXIF:ModifyDate",
 		"-FNumber", "-ExposureTime", "-ISO", "-FocalLength",
-		path)
+		path)...)
 	if exifErr == nil {
 		var records []map[string]json.RawMessage
 		if json.Unmarshal(out, &records) == nil && len(records) > 0 {
@@ -193,10 +221,11 @@ func safeRat(tag *tiff.Tag) (rat *big.Rat) {
 
 // GetOldestMediaDate returns the oldest of the file's metadata creation date
 // and its filesystem modification time, alongside the metadata date itself.
-// mtimeOlder is true when mtime predates the EXIF/metadata date (in which
-// case the caller may want to rewrite the metadata date back to mtime). When
-// no metadata date is available, the metadata return value is the zero time
-// and mtimeOlder is false.
+// mtimeOlder is true when mtime predates the EXIF/metadata date by more than
+// MtimeOlderMargin (in which case the caller may want to rewrite the metadata
+// date back to mtime); a smaller difference is clock noise and the metadata
+// date wins. When no metadata date is available, the metadata return value is
+// the zero time and mtimeOlder is false.
 func GetOldestMediaDate(path string) (oldest time.Time, metaDate time.Time, mtimeOlder bool) {
 	metaDate, hasMeta := readMetadataDate(path)
 	var mtime time.Time
@@ -205,7 +234,7 @@ func GetOldestMediaDate(path string) (oldest time.Time, metaDate time.Time, mtim
 	}
 	switch {
 	case hasMeta && !mtime.IsZero():
-		if mtime.Before(metaDate) {
+		if metaDate.Sub(mtime) > MtimeOlderMargin {
 			return mtime, metaDate, true
 		}
 		return metaDate, metaDate, false
@@ -235,7 +264,7 @@ func SetMediaDate(path string, t time.Time) error {
 	// short-circuits to one-shot when the daemon spawn is backing off. It goes
 	// through the metaExiftool seam (RunExiftool in production) so tests can
 	// stub the write.
-	out, err := metaExiftool(
+	out, err := metaExiftool(withQuickTimeUTC(
 		"-overwrite_original",
 		"-P",
 		"-DateTimeOriginal="+stamp,
@@ -245,7 +274,7 @@ func SetMediaDate(path string, t time.Time) error {
 		"-MediaModifyDate="+stamp,
 		"-TrackCreateDate="+stamp,
 		"-TrackModifyDate="+stamp,
-		path)
+		path)...)
 	if err != nil {
 		// RunExiftool already reports why: a one-shot failure folds exiftool's
 		// first stderr line into the error (tools.Run), and a missing tool
@@ -286,7 +315,7 @@ func readMetadataDate(path string) (time.Time, bool) {
 	// fallback (S-06), which only runs when exiftool errored. -EXIF:ModifyDate
 	// is requested last so it only wins when no capture date exists — it mirrors
 	// goexif's DateTime fallback to IFD0 DateTime.
-	out, err := metaExiftool("-s", "-S", "-CreateDate", "-DateTimeOriginal", "-MediaCreateDate", "-EXIF:ModifyDate", path)
+	out, err := metaExiftool(withQuickTimeUTC("-s", "-S", "-CreateDate", "-DateTimeOriginal", "-MediaCreateDate", "-EXIF:ModifyDate", path)...)
 	if err == nil {
 		lines := strings.SplitSeq(strings.TrimSpace(string(out)), "\n")
 		for line := range lines {

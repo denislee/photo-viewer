@@ -59,8 +59,8 @@ func TestMigrationV7AddsMediaDate(t *testing.T) {
 	if !hasColumn(t, idx, "entries", "media_date") {
 		t.Fatalf("fresh database is missing the media_date column")
 	}
-	if uv := userVersion(t, idx); uv != 9 {
-		t.Fatalf("fresh database user_version = %d, want 9", uv)
+	if uv := userVersion(t, idx); uv != schemaVersion {
+		t.Fatalf("fresh database user_version = %d, want %d", uv, schemaVersion)
 	}
 
 	// Rewind to a genuine v6 layout: drop media_date, stamp user_version = 6.
@@ -89,8 +89,8 @@ func TestMigrationV7AddsMediaDate(t *testing.T) {
 	if !hasColumn(t, idx2, "entries", "media_date") {
 		t.Errorf("media_date column should exist after v6 -> v7 upgrade")
 	}
-	if uv := userVersion(t, idx2); uv != 9 {
-		t.Errorf("user_version = %d after upgrade, want 9", uv)
+	if uv := userVersion(t, idx2); uv != schemaVersion {
+		t.Errorf("user_version = %d after upgrade, want %d", uv, schemaVersion)
 	}
 	if got := idx2.Count(); got != 5 {
 		t.Errorf("row count = %d after upgrade, want 5 (upgrade must not drop data)", got)
@@ -108,8 +108,8 @@ func TestMigrationV7AddsMediaDate(t *testing.T) {
 	if !hasColumn(t, idx3, "entries", "media_date") {
 		t.Errorf("media_date column vanished on idempotent reopen")
 	}
-	if uv := userVersion(t, idx3); uv != 9 {
-		t.Errorf("user_version = %d on idempotent reopen, want 9", uv)
+	if uv := userVersion(t, idx3); uv != schemaVersion {
+		t.Errorf("user_version = %d on idempotent reopen, want %d", uv, schemaVersion)
 	}
 }
 

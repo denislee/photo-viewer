@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -133,6 +134,35 @@ func importDirsProblem(inbox, outbox string) string {
 		return "Outbox must not be inside the Inbox."
 	}
 	return ""
+}
+
+// importSourcesProblem reports an import source folder that is, contains or
+// sits inside the Inbox or the Outbox, or "" when none does (IMP-08). Phase 3
+// walks each source recursively: a source overlapping the Outbox re-files the
+// library in place (with Delete source, everything outside its YYYY-MM-DD
+// folder is moved), and one overlapping the Inbox copies the Inbox into itself.
+func importSourcesProblem(dirs []string, inbox, outbox string) string {
+	targets := []struct{ name, dir string }{{"Outbox", outbox}, {"Inbox", inbox}}
+	for _, d := range dirs {
+		src := resolveDir(d)
+		for _, t := range targets {
+			if t.dir == "" {
+				continue
+			}
+			dir := resolveDir(t.dir)
+			if pathWithin(src, dir) || pathWithin(dir, src) {
+				return fmt.Sprintf("Import folder %s overlaps the %s (%s); remove it from the sources.", d, t.name, t.dir)
+			}
+		}
+	}
+	return ""
+}
+
+// pathWithin reports whether p is dir or lies inside it. Both must already be
+// canonical (resolveDir).
+func pathWithin(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // resolveDir canonicalises p for comparison: absolute, symlinks resolved when

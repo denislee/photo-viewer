@@ -3,11 +3,14 @@ package ui
 import (
 	"archive/zip"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -30,6 +33,13 @@ var (
 	// syncDir fsyncs a directory so its entries are durable; indirected so
 	// tests can count Inbox fsyncs.
 	syncDir = fsutil.SyncDir
+)
+
+// mountDeviceFn / unmountDeviceFn are the udisksctl calls the SD-card picker
+// makes, indirected so tests can stub them.
+var (
+	mountDeviceFn   = mountDevice
+	unmountDeviceFn = unmountDevice
 )
 
 // inboxProbe reports whether the Inbox holds at least one importable file,
@@ -222,7 +232,7 @@ func (v *ImportView) Close() {
 func (v *ImportView) unmountAll(mounts []sdMount) {
 	for _, m := range mounts {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := unmountDevice(ctx, m.DevicePath); err != nil {
+		if err := unmountDeviceFn(ctx, m.DevicePath); err != nil {
 			v.appendLog("[WARN] Could not unmount " + m.DevicePath + ": " + err.Error())
 		} else {
 			v.appendLog("Unmounted " + m.DevicePath + ".")
@@ -281,7 +291,7 @@ func (v *ImportView) handleSDDeviceClick(dev removableDevice) {
 	mountedByUs := false
 	if mountPath == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		path, err := mountDevice(ctx, dev.Path)
+		path, err := mountDeviceFn(ctx, dev.Path)
 		cancel()
 		if err != nil {
 			v.mu.Lock()
@@ -303,6 +313,7 @@ func (v *ImportView) handleSDDeviceClick(dev removableDevice) {
 
 	v.mu.Lock()
 	v.sdBusyDev = ""
+	running := v.running
 	already := slices.Contains(v.importDirs, mountPath)
 	if !already {
 		v.importDirs = append(v.importDirs, mountPath)
@@ -317,6 +328,12 @@ func (v *ImportView) handleSDDeviceClick(dev removableDevice) {
 		}
 	}
 	v.mu.Unlock()
+	if running && !already {
+		// The running import walks the sources it snapshotted at Start, so
+		// this card waits for the next one (IMP-07); it stays mounted until
+		// then — the run's cleanup releases only the mounts it started with.
+		v.appendLog("Queued " + mountPath + ": press Start again once the current import finishes.")
+	}
 	if v.invalidate != nil {
 		v.invalidate()
 	}
@@ -454,7 +471,7 @@ func (v *ImportView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				cb := material.CheckBox(th.Theme, &v.deleteCheck, "Delete source files after import")
+				cb := material.CheckBox(th.Theme, &v.deleteCheck, "Delete source files (and fully-imported ZIPs) after import")
 				cb.Color = th.Foreground
 				return cb.Layout(gtx)
 			}),
@@ -797,10 +814,13 @@ func (v *ImportView) cannotStartReason(cfg Config, problem string, inboxHas bool
 		return problem + " Fix it in Settings before importing."
 	}
 	v.mu.Lock()
-	hasDirs := len(v.importDirs) > 0
+	dirs := slices.Clone(v.importDirs)
 	hasZips := len(v.zipFiles) > 0
 	v.mu.Unlock()
-	if !hasDirs && !hasZips && !inboxHas {
+	if p := importSourcesProblem(dirs, cfg.InboxDir, cfg.OutboxDir); p != "" {
+		return p
+	}
+	if len(dirs) == 0 && !hasZips && !inboxHas {
 		return "Nothing to import — add a folder, ZIP, or SD card and try again."
 	}
 	return ""
@@ -850,6 +870,9 @@ func (v *ImportView) startImport(cfg Config) {
 	v.finished = false
 	importDirs := append([]string(nil), v.importDirs...)
 	zipFiles := append([]string(nil), v.zipFiles...)
+	// The mounts this run reads from. A card mounted while it runs is queued
+	// for the next Start, so the cleanup must not unmount it (IMP-07).
+	runMounts := append([]sdMount(nil), v.sdMounts...)
 	deleteSrc := v.deleteSource
 	v.mu.Unlock()
 	// Register with the process bar (outside v.mu — beginProc takes the view
@@ -866,10 +889,21 @@ func (v *ImportView) startImport(cfg Config) {
 			v.running = false
 			v.finished = true
 			v.cancelImport = nil
-			// Unmount any devices we mounted ourselves now that we're done
-			// reading from them. The user can then safely pull the card.
-			mounts := v.sdMounts
-			v.sdMounts = nil
+			// Unmount the devices this run mounted now that we're done reading
+			// from them, so the user can safely pull the card. A card queued
+			// during the run stays mounted for the next Start — unless the
+			// overlay is closed, which drops the queue anyway (Show resets it).
+			var mounts []sdMount
+			if v.Open {
+				mounts, v.sdMounts = splitMounts(v.sdMounts, runMounts)
+			} else {
+				mounts, v.sdMounts = v.sdMounts, nil
+			}
+			// The sources this run imported are done: drop them so a second
+			// Start doesn't silently re-import them, keeping anything queued
+			// while it ran (IMP-07).
+			v.importDirs = slices.DeleteFunc(v.importDirs, func(d string) bool { return slices.Contains(importDirs, d) })
+			v.zipFiles = slices.DeleteFunc(v.zipFiles, func(z string) bool { return slices.Contains(zipFiles, z) })
 			v.mu.Unlock()
 			endProc()
 			if len(mounts) > 0 {
@@ -886,20 +920,38 @@ func (v *ImportView) startImport(cfg Config) {
 	}()
 }
 
+// splitMounts partitions all into the mounts listed in owned and the rest.
+func splitMounts(all, owned []sdMount) (mine, rest []sdMount) {
+	for _, m := range all {
+		if slices.Contains(owned, m) {
+			mine = append(mine, m)
+		} else {
+			rest = append(rest, m)
+		}
+	}
+	return mine, rest
+}
+
 // runImport runs the three phases: extract zips → process inbox → walk dirs.
 func (v *ImportView) runImport(ctx context.Context, cfg Config, importDirs, zipFiles []string, deleteSrc bool) {
 	v.setStatus("Starting…")
 	v.appendLog("Starting import to " + cfg.OutboxDir)
 
-	// Phase 1: extract zips into the inbox.
+	// Phase 1: extract zips into the inbox. With deleteSrc a ZIP is removed
+	// only after phase 2 has filed the Inbox it was extracted into, and only
+	// when every entry came out (IMP-02, IMP-11).
+	var doneZips []string
 	for _, z := range zipFiles {
 		if ctx.Err() != nil {
 			break
 		}
 		v.setStatus("Extracting ZIP: " + filepath.Base(z))
 		v.appendLog("Extracting " + z + " ...")
-		extracted := v.extractZipToInbox(ctx, z, cfg.InboxDir)
+		extracted, complete := v.extractZipToInbox(ctx, z, cfg.InboxDir)
 		v.appendLog(fmt.Sprintf("Extracted %d media files from %s.", len(extracted), filepath.Base(z)))
+		if complete {
+			doneZips = append(doneZips, z)
+		}
 	}
 
 	// Phase 2: process whatever's in the inbox.
@@ -917,6 +969,9 @@ func (v *ImportView) runImport(ctx context.Context, cfg Config, importDirs, zipF
 		} else {
 			v.appendLog("Inbox is empty — nothing to process.")
 		}
+	}
+	if deleteSrc && ctx.Err() == nil {
+		v.removeSourceZips(cfg.InboxDir, doneZips)
 	}
 
 	// Phase 3: walk source directories one subdir at a time.
@@ -964,17 +1019,15 @@ func (v *ImportView) runImport(ctx context.Context, cfg Config, importDirs, zipF
 			}
 			v.setStatus("Extracting ZIP: " + filepath.Base(z))
 			v.appendLog("Extracting " + z + " ...")
-			extracted := v.extractZipToInbox(ctx, z, cfg.InboxDir)
-			if len(extracted) == 0 {
-				continue
+			extracted, complete := v.extractZipToInbox(ctx, z, cfg.InboxDir)
+			if len(extracted) > 0 {
+				v.setStatus(fmt.Sprintf("Processing %d files from %s…", len(extracted), filepath.Base(z)))
+				v.processBatch(ctx, cfg.OutboxDir, extracted)
 			}
-			v.setStatus(fmt.Sprintf("Processing %d files from %s…", len(extracted), filepath.Base(z)))
-			v.processBatch(ctx, cfg.OutboxDir, extracted)
-			if deleteSrc {
-				if err := os.Remove(z); err != nil {
-					v.statErrors.Add(1)
-					v.appendLog("[ERROR] Failed to delete source ZIP " + z + ": " + err.Error())
-				}
+			// A partial extraction (failed entry, non-media entry, Cancel)
+			// keeps the ZIP: it still holds what never reached the Inbox.
+			if deleteSrc && complete && ctx.Err() == nil {
+				v.removeSourceZips(cfg.InboxDir, []string{z})
 			}
 		}
 
@@ -984,36 +1037,16 @@ func (v *ImportView) runImport(ctx context.Context, cfg Config, importDirs, zipF
 			}
 			files := subdirFiles[sd]
 			// Fast path: when the source subdirectory and the Outbox live on
-			// the same filesystem AND the user wants the source gone, skip
-			// the Inbox copy entirely — processBatch will os.Rename each
-			// source straight into Outbox/YYYY-MM-DD/, which is atomic and
-			// free on the same device.
+			// the same filesystem AND the user wants the source gone,
+			// processBatch os.Renames each source straight into
+			// Outbox/YYYY-MM-DD/, which is atomic and free on the same device.
 			if deleteSrc && fsutil.SameDevice(sd, cfg.OutboxDir) {
 				v.setStatus(fmt.Sprintf("Filing %d files from %s directly into %s…", len(files), sd, filepath.Base(cfg.OutboxDir)))
 				v.appendLog(fmt.Sprintf("Same-device shortcut: moving %d files from %s straight to Outbox (no Inbox copy).", len(files), sd))
-				// processBatch owns the progress bar (it spans a date-read pass
-				// and a move pass), so no setProgress here.
 				v.processBatch(ctx, cfg.OutboxDir, files)
 				continue
 			}
-			v.setStatus(fmt.Sprintf("Copying %d files from %s…", len(files), sd))
-			v.appendLog(fmt.Sprintf("Copying %d files from %s to Inbox...", len(files), sd))
-			// This Inbox copy moves every byte off the card, so it's the longest
-			// phase on a slow SD reader. Own the progress bar across it — before
-			// U-09 the loop never touched progressDone/progressMax, so the bar
-			// held the previous batch's terminal value (a stale "100%") until
-			// processBatch reset it, reading as a multi-minute hang. bumpProgress
-			// runs once per file (success or copy error) so the bar climbs
-			// monotonically to len(files); processBatch re-owns the bar below.
-			v.setProgress(0, int64(len(files)))
-			batch := v.copyToInbox(ctx, files, cfg.InboxDir, deleteSrc)
-			if len(batch) == 0 {
-				continue
-			}
-			v.setStatus(fmt.Sprintf("Filing %d files into %s…", len(batch), filepath.Base(cfg.OutboxDir)))
-			// processBatch owns the progress bar across its date-read + move
-			// passes, so no setProgress here.
-			v.processBatch(ctx, cfg.OutboxDir, batch)
+			v.importSubdir(ctx, cfg, sd, files, deleteSrc)
 		}
 	}
 
@@ -1035,6 +1068,94 @@ func (v *ImportView) runImport(ctx context.Context, cfg Config, importDirs, zipF
 	}
 }
 
+// removeSourceZips deletes fully-imported source ZIPs (Delete source). Their
+// entries now live only in the Inbox (or were filed from it), so the Inbox
+// directory is fsynced first; if that fails every ZIP is kept.
+func (v *ImportView) removeSourceZips(inboxDir string, zips []string) {
+	if len(zips) == 0 {
+		return
+	}
+	if err := syncDir(inboxDir); err != nil {
+		v.statErrors.Add(1)
+		v.appendLog("[ERROR] Failed to fsync Inbox before deleting source ZIPs: " + err.Error() + " (ZIPs kept)")
+		return
+	}
+	for _, z := range zips {
+		if err := os.Remove(z); err != nil {
+			v.statErrors.Add(1)
+			v.appendLog("[ERROR] Failed to delete source ZIP " + z + ": " + err.Error())
+			continue
+		}
+		v.appendLog("Deleted source ZIP " + z + ".")
+	}
+}
+
+// importSubdir files one source subdirectory that is not simply renamed into
+// the Outbox (the source is kept, or it lives on another filesystem).
+//
+// Dates are read on the source itself — exiftool reads headers only — so the
+// filing pass can compare each file with what is already filed and skip a
+// duplicate without copying it first (OPT-01), and copies everything else
+// straight into Outbox/YYYY-MM-DD: one copy instead of source → Inbox → Outbox
+// (OPT-02). Only pairing groups holding a file whose metadata date must be
+// rewritten are staged through the Inbox, because the rewrite must never touch
+// the source: the Inbox copy is rewritten and then filed.
+func (v *ImportView) importSubdir(ctx context.Context, cfg Config, sd string, files []string, deleteSrc bool) {
+	n := len(files)
+	v.setProgress(0, int64(2*n))
+	v.setStatus(fmt.Sprintf("Reading dates from %d files in %s…", n, sd))
+	results, ok := v.probeDates(ctx, files)
+	if !ok {
+		return
+	}
+	items := foldDates(files, results)
+
+	staged := map[string]bool{}
+	for _, it := range items {
+		if it.fix {
+			staged[it.group] = true
+		}
+	}
+	var direct, viaInbox []fileItem
+	for _, it := range items {
+		if staged[it.group] {
+			viaInbox = append(viaInbox, it)
+		} else {
+			direct = append(direct, it)
+		}
+	}
+	// Progress: the date pass (n) is done; direct files tick once when filed,
+	// staged ones once when copied and once when filed (fixItems adds the
+	// rewrite ticks).
+	v.setProgress(int64(n), int64(n+len(direct)+2*len(viaInbox)))
+	v.setStatus(fmt.Sprintf("Filing %d files from %s into %s…", n, sd, filepath.Base(cfg.OutboxDir)))
+	v.fileEntries(ctx, cfg.OutboxDir, direct, !deleteSrc)
+
+	if len(viaInbox) == 0 || ctx.Err() != nil {
+		return
+	}
+	paths := make([]string, len(viaInbox))
+	for i, it := range viaInbox {
+		paths[i] = it.path
+	}
+	v.appendLog(fmt.Sprintf("Copying %d files from %s to Inbox to rewrite their dates...", len(paths), sd))
+	srcs, copies := v.copyToInboxPairs(ctx, paths, cfg.InboxDir, deleteSrc)
+	bySrc := make(map[string]fileItem, len(viaInbox))
+	for _, it := range viaInbox {
+		bySrc[it.path] = it
+	}
+	inboxItems := make([]fileItem, len(copies))
+	for i, c := range copies {
+		it := bySrc[srcs[i]]
+		it.path = c
+		inboxItems[i] = it
+	}
+	if !v.fixItems(ctx, inboxItems) {
+		return
+	}
+	v.fileEntries(ctx, cfg.OutboxDir, inboxItems, false)
+}
+
 // copyToInbox copies files into inboxDir and returns the Inbox copies. With
 // deleteSrc the sources are removed only after ONE fsync of the Inbox directory
 // makes every copy's entry durable (U4-05: it used to fsync the same directory
@@ -1042,8 +1163,13 @@ func (v *ImportView) runImport(ctx context.Context, cfg Config, importDirs, zipF
 // copied; if the fsync fails every source is kept — the copies are already in
 // the batch, so nothing is lost either way.
 func (v *ImportView) copyToInbox(ctx context.Context, files []string, inboxDir string, deleteSrc bool) []string {
-	var batch []string
-	var copied []string
+	_, batch := v.copyToInboxPairs(ctx, files, inboxDir, deleteSrc)
+	return batch
+}
+
+// copyToInboxPairs is copyToInbox that also returns, index-aligned with the
+// copies, the source each one was copied from.
+func (v *ImportView) copyToInboxPairs(ctx context.Context, files []string, inboxDir string, deleteSrc bool) (copied, batch []string) {
 	for _, srcFile := range files {
 		v.waitIfPaused()
 		if ctx.Err() != nil {
@@ -1076,7 +1202,7 @@ func (v *ImportView) copyToInbox(ctx context.Context, files []string, inboxDir s
 			}
 		}
 	}
-	return batch
+	return copied, batch
 }
 
 // mtimeFix names one file whose mtime predates its declared EXIF/metadata
@@ -1087,10 +1213,28 @@ type mtimeFix struct {
 	when time.Time
 }
 
-// dateResult is one file's phase-1 date read, indexed by input position.
+// dateResult is one file's date read, indexed by input position.
 type dateResult struct {
 	oldest     time.Time
 	mtimeOlder bool
+}
+
+// fileItem is one file ready for the filing pass.
+type fileItem struct {
+	path  string    // the file to file
+	group string    // pairing key of the original source (pairKey)
+	date  time.Time // the group's oldest date: picks the YYYY-MM-DD folder
+	fix   bool      // the metadata date must be rewritten to when
+	when  time.Time
+}
+
+// pairKey groups siblings that must land in the same date folder: RAW+JPEG or
+// photo+live-photo MOV share a base name in the same directory. The directory
+// is part of the key (IMP-03): two cameras' IMG_0001.jpg in different folders
+// are unrelated photos.
+func pairKey(p string) string {
+	base := filepath.Base(p)
+	return filepath.Join(filepath.Dir(p), strings.TrimSuffix(base, filepath.Ext(base)))
 }
 
 // pendingMove is a cross-device move whose destination entry still needs a
@@ -1103,8 +1247,10 @@ type pendingMove struct {
 	dateFolder string
 }
 
-// processBatch imports one batch: read EXIF, group by base name, move into the
-// outbox under YYYY-MM-DD folders.
+// processBatch imports one batch of files that may be moved away (Inbox
+// files, or same-device sources with Delete source): read dates, group by
+// base name, rewrite stale metadata dates, then move into the outbox under
+// YYYY-MM-DD folders.
 func (v *ImportView) processBatch(ctx context.Context, outboxDir string, entries []string) {
 	if len(entries) == 0 {
 		return
@@ -1115,32 +1261,26 @@ func (v *ImportView) processBatch(ctx context.Context, outboxDir string, entries
 	v.setProgress(0, int64(2*len(entries)))
 	v.setStatus(fmt.Sprintf("Reading dates from %d files…", len(entries)))
 
-	baseDates, fixes, ok := v.readDates(ctx, entries)
+	results, ok := v.probeDates(ctx, entries)
 	if !ok {
 		return
 	}
-	if len(fixes) > 0 {
-		// The mtime-fix pass gets its own slice of the bar so it doesn't freeze
-		// mid-import while it shells out per file.
-		v.setProgress(int64(len(entries)), int64(2*len(entries)+len(fixes)))
-	}
+	items := foldDates(entries, results)
 	v.setStatus(fmt.Sprintf("Filing %d files into %s…", len(entries), filepath.Base(outboxDir)))
-	if len(fixes) > 0 && !v.fixMtimes(ctx, fixes) {
+	if !v.fixItems(ctx, items) {
 		return
 	}
-	v.fileEntries(ctx, outboxDir, entries, baseDates)
+	v.fileEntries(ctx, outboxDir, items, false)
 }
 
-// readDates is phase 1 of a batch: read every file's date concurrently, then
-// fold the results into baseDates and the list of files needing an mtime fix.
-// ok is false when the batch was cancelled.
-func (v *ImportView) readDates(ctx context.Context, entries []string) (baseDates map[string]time.Time, fixes []mtimeFix, ok bool) {
+// probeDates reads every file's date concurrently. ok is false when the batch
+// was cancelled.
+func (v *ImportView) probeDates(ctx context.Context, entries []string) ([]dateResult, bool) {
 	// The date probes fork exiftool per file (~50–200 ms each); running them
 	// strictly sequentially stalled a multi-thousand-file card at 0% for
 	// minutes, so they go through a small worker pool (mirroring
 	// internal/ui/organize.go's scan pass) that bumps the bar as it reads.
-	// Results are indexed by input position so the fold below stays
-	// deterministic.
+	// Results are indexed by input position so the fold stays deterministic.
 	results := make([]dateResult, len(entries))
 	workpool.RunIndexed(ctx, len(entries), scan.ExiftoolPoolSize(), func(idx int) {
 		v.waitIfPaused()
@@ -1152,33 +1292,65 @@ func (v *ImportView) readDates(ctx context.Context, entries []string) (baseDates
 		v.bumpProgress()
 	})
 	if ctx.Err() != nil {
-		return nil, nil, false
+		return nil, false
 	}
-	baseDates = make(map[string]time.Time)
-	// Fold per-file results in input order so the "oldest date wins per base
-	// name" tie-break is deterministic.
-	for i, src := range entries {
-		r := results[i]
-		if r.mtimeOlder {
-			fixes = append(fixes, mtimeFix{path: src, when: r.oldest})
-		}
-		baseName := filepath.Base(src)
-		base := strings.TrimSuffix(baseName, filepath.Ext(baseName))
-		if existing, exists := baseDates[base]; !exists || r.oldest.Before(existing) {
-			baseDates[base] = r.oldest
+	return results, true
+}
+
+// foldDates turns per-file date reads into fileItems: every file of a pairing
+// group gets the group's oldest date. The fold runs in input order so the
+// result is deterministic.
+func foldDates(paths []string, results []dateResult) []fileItem {
+	oldest := make(map[string]time.Time)
+	keys := make([]string, len(paths))
+	for i, p := range paths {
+		k := pairKey(p)
+		keys[i] = k
+		if d, ok := oldest[k]; !ok || results[i].oldest.Before(d) {
+			oldest[k] = results[i].oldest
 		}
 	}
-	return baseDates, fixes, true
+	items := make([]fileItem, len(paths))
+	for i, p := range paths {
+		items[i] = fileItem{
+			path:  p,
+			group: keys[i],
+			date:  oldest[keys[i]],
+			fix:   results[i].mtimeOlder,
+			when:  results[i].oldest,
+		}
+	}
+	return items
+}
+
+// fixItems runs the metadata-rewrite pass for the items that need it, giving
+// it its own slice of the progress bar. It returns false when the batch was
+// cancelled.
+func (v *ImportView) fixItems(ctx context.Context, items []fileItem) bool {
+	var fixes []mtimeFix
+	for _, it := range items {
+		if it.fix {
+			fixes = append(fixes, mtimeFix{path: it.path, when: it.when})
+		}
+	}
+	if len(fixes) == 0 {
+		return ctx.Err() == nil
+	}
+	// The mtime-fix pass gets its own slice of the bar so it doesn't freeze
+	// mid-import while it shells out per file.
+	done, max := v.progress.load()
+	v.setProgress(done, max+int64(len(fixes)))
+	return v.fixMtimes(ctx, fixes)
 }
 
 // fixMtimes is the mtime-fix pass (U5-06): rewrite each file's metadata date to
 // its mtime. It returns false when the batch was cancelled.
 func (v *ImportView) fixMtimes(ctx context.Context, fixes []mtimeFix) bool {
 	// U5-06: each fix shells out to exiftool (~9 ms), so run them through the
-	// same bounded, cancel-aware pool as the date-read pass above — scan's
-	// exiftool pool has 4 daemons, so cap there. Errors and "ran" flags are
-	// indexed by input position; the log lines are emitted in input order
-	// after the pool drains so the log stays deterministic.
+	// same bounded, cancel-aware pool as the date-read pass — scan's exiftool
+	// pool has 4 daemons, so cap there. Errors and "ran" flags are indexed by
+	// input position; the log lines are emitted in input order after the pool
+	// drains so the log stays deterministic.
 	workers := scan.ExiftoolPoolSize()
 	if len(fixes) < 4 {
 		// A handful of fixes is cheaper serially than through the pool
@@ -1197,7 +1369,7 @@ func (v *ImportView) fixMtimes(ctx context.Context, fixes []mtimeFix) bool {
 		v.bumpProgress()
 	})
 	// A cancelled batch logs only the fixes that actually ran; the move
-	// pass below still returns at its own ctx check.
+	// pass still returns at its own ctx check.
 	for i, fix := range fixes {
 		if !fixRan[i] {
 			continue
@@ -1211,8 +1383,151 @@ func (v *ImportView) fixMtimes(ctx context.Context, fixes []mtimeFix) bool {
 	return ctx.Err() == nil
 }
 
-// fileEntries is the move pass: file every entry into outboxDir/YYYY-MM-DD.
-func (v *ImportView) fileEntries(ctx context.Context, outboxDir string, entries []string, baseDates map[string]time.Time) {
+// filedNames indexes the names in each Outbox date folder touched by a batch,
+// so the duplicate check finds every collision-suffixed copy of a name
+// (IMP-06) with one ReadDir per folder instead of a stat per suffix.
+type filedNames map[string]map[string][]string // destDir → lookup name → names
+
+// suffixedRe matches a stem that ends in a collision suffix (_N, N ≥ 1).
+var suffixedRe = regexp.MustCompile(`^(.*)_[1-9][0-9]*$`)
+
+// lookupKeys returns the names a filed file can be a copy of: itself, and its
+// name without a _N collision suffix.
+func lookupKeys(name string) []string {
+	ext := filepath.Ext(name)
+	keys := []string{name}
+	if m := suffixedRe.FindStringSubmatch(strings.TrimSuffix(name, ext)); m != nil {
+		keys = append(keys, m[1]+ext)
+	}
+	return keys
+}
+
+func (f filedNames) load(dir string) (map[string][]string, error) {
+	if m, ok := f[dir]; ok {
+		return m, nil
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string][]string)
+	for _, e := range ents {
+		for _, k := range lookupKeys(e.Name()) {
+			m[k] = append(m[k], e.Name())
+		}
+	}
+	f[dir] = m
+	return m, nil
+}
+
+func (f filedNames) add(dir, name string) {
+	m, ok := f[dir]
+	if !ok {
+		return // not loaded yet: the next load reads it from disk
+	}
+	for _, k := range lookupKeys(name) {
+		m[k] = append(m[k], name)
+	}
+}
+
+// twinKind is the outcome of findFiledTwin.
+type twinKind int
+
+const (
+	noTwin   twinKind = iota
+	twinSelf          // src IS a filed file (same inode)
+	twinCopy          // a filed file holds identical bytes
+)
+
+// findFiledTwin looks for src among what is already filed in destDir under
+// baseName or any of its _N collision names (IMP-06). It reports twinSelf when
+// src IS one of those files — an import folder inside the library, an Inbox
+// symlinked into it — where removing it as a duplicate would delete the only
+// copy (U-17); SameFile also matches hardlinks, and skipping those just leaves
+// the source in place. Sizes are compared before any content is read. A
+// read error is returned rather than taken as "different" (IMP-09).
+func findFiledTwin(src, destDir, baseName string, names filedNames) (twinKind, string, error) {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return noTwin, "", err
+	}
+	m, err := names.load(destDir)
+	if err != nil {
+		return noTwin, "", err
+	}
+	cands := m[baseName]
+	// Exact name first: it is the likeliest twin and the U-17 self case.
+	slices.SortStableFunc(cands, func(a, b string) int {
+		return cmpBool(a != baseName, b != baseName)
+	})
+	for _, name := range cands {
+		cand := filepath.Join(destDir, name)
+		info, err := os.Stat(cand)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return noTwin, "", err
+		}
+		if os.SameFile(srcInfo, info) {
+			return twinSelf, cand, nil
+		}
+		if !info.Mode().IsRegular() || info.Size() != srcInfo.Size() {
+			continue
+		}
+		same, err := fsutil.SameContent(src, cand)
+		if err != nil {
+			return noTwin, "", err
+		}
+		if same {
+			return twinCopy, cand, nil
+		}
+	}
+	return noTwin, "", nil
+}
+
+func cmpBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case !a:
+		return -1
+	default:
+		return 1
+	}
+}
+
+// toFile is one item the filing pass will move or copy into destDir.
+type toFile struct {
+	it         fileItem
+	destDir    string
+	baseName   string
+	dateFolder string
+}
+
+// groupSuffix returns the first collision suffix n that is free for every
+// member of a pairing group, so RAW+JPEG siblings keep matching base names
+// (IMP-10). A lone file gets its own first free suffix, as before.
+func groupSuffix(group []toFile) int {
+	for n := 0; n <= fsutil.MaxCollisionSuffix; n++ {
+		free := true
+		for _, tf := range group {
+			if fsutil.Taken(fsutil.SuffixName(tf.destDir, tf.baseName, n)) {
+				free = false
+				break
+			}
+		}
+		if free {
+			return n
+		}
+	}
+	return 0 // let the per-file name search pick
+}
+
+// fileEntries is the filing pass: file every item into outboxDir/YYYY-MM-DD.
+// With keepSource the item is copied and its source left alone (an import
+// folder without Delete source); otherwise it is moved.
+func (v *ImportView) fileEntries(ctx context.Context, outboxDir string, items []fileItem, keepSource bool) {
 	// Cross-device moves are copies first: MoveUniqueDeferred fsyncs nothing
 	// and removes no source, so the copied entries are batched here and their
 	// destination directories fsynced once each before any source is unlinked
@@ -1257,127 +1572,216 @@ func (v *ImportView) fileEntries(ctx context.Context, outboxDir string, entries 
 	}
 	defer flush()
 
-	for _, src := range entries {
+	// Pass 1: skip what is already filed; collect the rest per pairing group.
+	madeDirs := make(map[string]bool) // OPT-06: one MkdirAll per date folder
+	names := make(filedNames)
+	groups := make(map[string][]toFile)
+	var groupOrder []string
+	for _, it := range items {
 		v.waitIfPaused()
 		if ctx.Err() != nil {
 			return
 		}
-		baseName := filepath.Base(src)
-		base := strings.TrimSuffix(baseName, filepath.Ext(baseName))
-		dateFolder := baseDates[base].Format("2006-01-02")
+		baseName := filepath.Base(it.path)
+		dateFolder := it.date.Format("2006-01-02")
 		destDir := filepath.Join(outboxDir, dateFolder)
-		if err := os.MkdirAll(destDir, 0o755); err != nil {
+		if !madeDirs[destDir] {
+			if err := os.MkdirAll(destDir, 0o755); err != nil {
+				v.statErrors.Add(1)
+				v.appendLog(fmt.Sprintf("[ERROR] mkdir %s: %v", destDir, err))
+				v.bumpProgress()
+				continue
+			}
+			madeDirs[destDir] = true
+		}
+		kind, twin, err := findFiledTwin(it.path, destDir, baseName, names)
+		if err != nil {
 			v.statErrors.Add(1)
-			v.appendLog(fmt.Sprintf("[ERROR] mkdir %s: %v", destDir, err))
+			v.appendLog("[ERROR] Could not compare " + baseName + " with " + dateFolder + ": " + err.Error() + " (source kept)")
 			v.bumpProgress()
 			continue
 		}
-		dest := filepath.Join(destDir, baseName)
-		if destInfo, err := os.Stat(dest); err == nil {
-			// The source already IS the destination — an Inbox that is (or
-			// contains) the Outbox, or an import folder inside the library.
-			// SameContent would compare the file with itself and the duplicate
-			// removal below would delete the only copy (U-17). SameFile also
-			// matches hardlinks and symlinked dirs; skipping those just leaves
-			// the source in place, which is always safe.
-			if srcInfo, err := os.Stat(src); err == nil && os.SameFile(srcInfo, destInfo) {
-				v.statSkipped.Add(1)
-				v.appendLog(fmt.Sprintf("[SKIP] %s is already filed in %s", baseName, dateFolder))
-				v.bumpProgress()
-				continue
-			}
-			same, _ := fsutil.SameContent(src, dest)
-			if same {
-				if err := os.Remove(src); err != nil {
+		switch kind {
+		case twinSelf:
+			v.statSkipped.Add(1)
+			v.appendLog(fmt.Sprintf("[SKIP] %s is already filed in %s", baseName, dateFolder))
+			v.bumpProgress()
+			continue
+		case twinCopy:
+			if !keepSource {
+				if err := os.Remove(it.path); err != nil {
 					v.statErrors.Add(1)
 					v.appendLog("[ERROR] Could not remove duplicate " + baseName + ": " + err.Error())
-				} else {
-					v.statSkipped.Add(1)
-					v.appendLog(fmt.Sprintf("[SKIP] %s already in %s (identical)", baseName, dateFolder))
+					v.bumpProgress()
+					continue
 				}
-				v.bumpProgress()
-				continue
 			}
+			v.statSkipped.Add(1)
+			v.appendLog(fmt.Sprintf("[SKIP] %s already in %s as %s (identical)", baseName, dateFolder, filepath.Base(twin)))
+			v.bumpProgress()
+			continue
 		}
-		dest, copied, moveErr := fsutil.MoveUniqueDeferred(ctx, src, destDir, baseName)
-		if moveErr != nil {
-			v.statErrors.Add(1)
-			v.appendLog("[ERROR] Could not move " + baseName + ": " + moveErr.Error())
-		} else if copied {
-			// Cross-device: the bytes are in destDir but its entry isn't
-			// durable yet and src is still the only other copy, so defer the
-			// fsync + remove to flush.
-			pending = append(pending, pendingMove{
-				src:        src,
-				dest:       dest,
-				destDir:    destDir,
-				baseName:   baseName,
-				dateFolder: dateFolder,
-			})
-			if len(pending) >= 64 {
-				flush()
+		key := destDir + "\x00" + it.group
+		if _, ok := groups[key]; !ok {
+			groupOrder = append(groupOrder, key)
+		}
+		groups[key] = append(groups[key], toFile{it: it, destDir: destDir, baseName: baseName, dateFolder: dateFolder})
+	}
+
+	// Pass 2: file each group under one shared collision suffix.
+	for _, key := range groupOrder {
+		group := groups[key]
+		n := groupSuffix(group)
+		for _, tf := range group {
+			v.waitIfPaused()
+			if ctx.Err() != nil {
+				return
 			}
-		} else {
-			v.statMoved.Add(1)
-			v.appendLog(fmt.Sprintf("[OK] Moved %s -> %s", baseName, filepath.Join(dateFolder, filepath.Base(dest))))
+			src := tf.it.path
+			base := filepath.Base(fsutil.SuffixName(tf.destDir, tf.baseName, n))
+			var dest string
+			var copied bool
+			var err error
+			if keepSource {
+				dest, err = fsutil.CopyUnique(ctx, src, tf.destDir, base)
+			} else {
+				dest, copied, err = fsutil.MoveUniqueDeferred(ctx, src, tf.destDir, base)
+			}
+			switch {
+			case err != nil:
+				v.statErrors.Add(1)
+				v.appendLog("[ERROR] Could not file " + tf.baseName + ": " + err.Error())
+			case keepSource:
+				names.add(tf.destDir, filepath.Base(dest))
+				v.statMoved.Add(1)
+				v.appendLog(fmt.Sprintf("[OK] Copied %s -> %s", tf.baseName, filepath.Join(tf.dateFolder, filepath.Base(dest))))
+			case copied:
+				// Cross-device: the bytes are in destDir but its entry isn't
+				// durable yet and src is still the only other copy, so defer the
+				// fsync + remove to flush.
+				names.add(tf.destDir, filepath.Base(dest))
+				pending = append(pending, pendingMove{
+					src:        src,
+					dest:       dest,
+					destDir:    tf.destDir,
+					baseName:   tf.baseName,
+					dateFolder: tf.dateFolder,
+				})
+				if len(pending) >= 64 {
+					flush()
+				}
+			default:
+				names.add(tf.destDir, filepath.Base(dest))
+				v.statMoved.Add(1)
+				v.appendLog(fmt.Sprintf("[OK] Moved %s -> %s", tf.baseName, filepath.Join(tf.dateFolder, filepath.Base(dest))))
+			}
+			v.bumpProgress()
 		}
-		v.bumpProgress()
 	}
 }
 
-func (v *ImportView) extractZipToInbox(ctx context.Context, zipPath, inboxDir string) []string {
+// extractZipToInbox extracts the media entries of zipPath into inboxDir and
+// returns the Inbox copies. complete is true only when every entry that is
+// not a directory or macOS/hidden junk was extracted: a failed entry, a
+// non-media entry (which import never extracts) or a cancel leaves something
+// that exists only in the ZIP, so the caller must keep it (IMP-02). Every
+// failure is counted in statErrors.
+func (v *ImportView) extractZipToInbox(ctx context.Context, zipPath, inboxDir string) (extracted []string, complete bool) {
 	r, err := zip.OpenReader(zipPath)
-	if err != nil {
-		v.appendLog("[ERROR] Failed to open ZIP: " + err.Error())
-		return nil
+	// Names that are absolute or contain ".." make OpenReader return
+	// ErrInsecurePath alongside a usable reader (GODEBUG=zipinsecurepath=0);
+	// entries are written by base name only, so that is harmless here (IMP-12).
+	if err != nil && (r == nil || !errors.Is(err, zip.ErrInsecurePath)) {
+		v.statErrors.Add(1)
+		v.appendLog("[ERROR] Failed to open ZIP " + zipPath + ": " + err.Error())
+		return nil, false
 	}
 	defer r.Close() //nolint:errcheck // read-only archive
-	var extracted []string
+	complete = true
+	nonMedia := 0
 	for _, f := range r.File {
 		// Honour Pause / Cancel between archive entries so a multi-GB ZIP
 		// stops promptly instead of extracting to completion after the user
-		// hit Cancel. (WriteUnique below only publishes an entry via an
+		// hit Cancel. (WriteUniqueAt below only publishes an entry via an
 		// atomic rename after fsync, so an interrupted io.Copy leaves at most a
 		// .tmp — never a truncated file at the final name — and an early return
 		// here leaves nothing behind.)
 		v.waitIfPaused()
 		if ctx.Err() != nil {
-			return extracted
+			return extracted, false
 		}
-		if f.FileInfo().IsDir() {
+		// Windows tools may write "\" separators (IMP-12).
+		name := strings.ReplaceAll(f.Name, `\`, "/")
+		if f.FileInfo().IsDir() || strings.HasSuffix(name, "/") {
 			continue
 		}
-		if zipJunkName(f.Name) {
+		if zipJunkName(name) {
 			continue
 		}
-		if scan.DetectType(f.Name) == scan.TypeUnknown {
+		base := path.Base(name)
+		if scan.DetectType(base) == scan.TypeUnknown {
+			nonMedia++
+			complete = false
 			continue
 		}
 		rc, err := f.Open()
 		if err != nil {
-			v.appendLog("[ERROR] Failed to open file in ZIP: " + err.Error())
+			v.statErrors.Add(1)
+			v.appendLog("[ERROR] Failed to open " + name + " in " + filepath.Base(zipPath) + ": " + err.Error())
+			complete = false
 			continue
 		}
-		// Crash-safe extract: WriteUnique streams into a temp, fsyncs, and
+		// Crash-safe extract: WriteUniqueAt streams into a temp, fsyncs, and
 		// renames it onto a free name — so an interrupted extraction (cancel,
 		// full disk, power loss) never leaves a truncated file that the next
-		// import's inbox walk would file into the library as valid media.
-		dest, err := fsutil.WriteUnique(ctx, inboxDir, filepath.Base(f.Name), rc)
+		// import's inbox walk would file into the library as valid media. The
+		// entry's archived time becomes the mtime, the dating fallback for
+		// media without metadata (IMP-05).
+		dest, err := fsutil.WriteUniqueAt(ctx, inboxDir, base, rc, zipEntryTime(f))
 		rc.Close()
 		if err != nil {
-			v.appendLog("[ERROR] Failed to extract file: " + err.Error())
+			if ctx.Err() != nil {
+				return extracted, false
+			}
+			v.statErrors.Add(1)
+			v.appendLog("[ERROR] Failed to extract " + name + " from " + filepath.Base(zipPath) + ": " + err.Error())
+			complete = false
 			continue
 		}
 		extracted = append(extracted, dest)
 	}
-	return extracted
+	if nonMedia > 0 {
+		v.appendLog(fmt.Sprintf("%s holds %d non-media entries; it is never deleted after import.", filepath.Base(zipPath), nonMedia))
+	}
+	return extracted, complete
+}
+
+// zipEntryTime returns the time to stamp on an extracted entry, or zero for
+// "unknown" (WriteUniqueAt then leaves the extraction time). Go reports an
+// entry carrying only the MS-DOS timestamp in time.UTC, but that field is a
+// naive local wall clock, so it is re-read in time.Local; an extended
+// timestamp comes with a real offset and is kept. A zeroed DOS field (1979/80)
+// or a time in the future is treated as unknown.
+func zipEntryTime(f *zip.File) time.Time {
+	t := f.Modified
+	if t.IsZero() || t.Year() <= 1980 {
+		return time.Time{}
+	}
+	if t.Location() == time.UTC {
+		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.Local)
+	}
+	if t.After(time.Now().Add(24 * time.Hour)) {
+		return time.Time{}
+	}
+	return t
 }
 
 // zipJunkName reports archive entries that are hidden or macOS metadata: any
 // path component that starts with "." (._IMG.jpg, .Trashes/…) or is __MACOSX.
+// Both "/" and Windows "\" separators split components (IMP-12).
 func zipJunkName(name string) bool {
-	for _, part := range strings.Split(name, "/") {
-		if part == "" || part == "." {
+	for _, part := range strings.FieldsFunc(name, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == "." {
 			continue
 		}
 		if strings.HasPrefix(part, ".") || part == "__MACOSX" {

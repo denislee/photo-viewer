@@ -93,6 +93,13 @@ func WriteUnique(ctx context.Context, dir, base string, r io.Reader) (string, er
 	return writeUnique(ctx, dir, base, r, time.Time{})
 }
 
+// WriteUniqueAt is WriteUnique that also stamps the new file's mtime (when
+// mtime is non-zero), so a ZIP entry keeps its archived timestamp instead of
+// the extraction time (IMP-05).
+func WriteUniqueAt(ctx context.Context, dir, base string, r io.Reader, mtime time.Time) (string, error) {
+	return writeUnique(ctx, dir, base, r, mtime)
+}
+
 // writeUnique streams r into a temp file in dir, applies mtime (when set), and
 // claims the final name. It returns the path the file now lives at.
 func writeUnique(ctx context.Context, dir, base string, r io.Reader, mtime time.Time) (string, error) {

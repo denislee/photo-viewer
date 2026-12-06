@@ -145,6 +145,10 @@ func addColumn(db *sql.DB, alterSQL string) error {
 }
 
 // Load opens the SQLite database index.
+// schemaVersion is the PRAGMA user_version Load brings a database to; see the
+// per-version notes in Load.
+const schemaVersion = 10
+
 func Load(dbPath string) (*Index, error) {
 	// Open through pvDriverName so the mmap_size/temp_store PRAGMAs (carried by
 	// its ConnectHook) and the DSN PRAGMAs apply to every pooled connection —
@@ -275,7 +279,11 @@ func Load(dbPath string) (*Index, error) {
 	//
 	// v9 (face recognition plan) adds the durable people/face_tags tables and
 	// the faces/face_clusters identity columns — see migrateV9 (migrate_v9.go).
-	const schemaVersion = 9
+	//
+	// v10 (IMP-01/IMP-04) NULLs every cached media_date: naive capture dates
+	// were parsed as UTC and QuickTime dates read without QuickTimeUTC, so the
+	// cached instants no longer match what scan.GetMediaDate returns. Organize
+	// re-probes them on its next scan.
 	// A failed read must not be taken as version 0: that would re-run the
 	// destructive migrations (v1 NULLs quick_hash, v4 deletes the faces).
 	userVersion, err := readUserVersion(db)
@@ -399,6 +407,10 @@ func Load(dbPath string) (*Index, error) {
 	if err := migrateV9(db, userVersion); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("schema v9: %w", err)
+	}
+
+	if userVersion < 10 {
+		_, _ = db.Exec("UPDATE entries SET media_date = NULL WHERE media_date IS NOT NULL")
 	}
 
 	if userVersion < schemaVersion {
@@ -932,10 +944,11 @@ func (i *Index) SetDurationMs(path string, ms int64) error {
 // an eighth column there would widen thousands of per-page Scans to serve one
 // rare modal. This dedicated point read keeps that cost where it belongs.
 //
-// The stored unix seconds are reconstructed in UTC. Video creation tags
-// (CreateDate/MediaCreateDate) are emitted by exiftool as naive timestamps, which
-// scan.GetMediaDate parses in UTC, so a UTC round-trip reproduces the same
-// calendar day the mismatch check compares against the YYYY-MM-DD folder.
+// The stored unix seconds are reconstructed in time.Local. scan.GetMediaDate
+// parses naive capture times as local wall clocks and QuickTime dates as UTC
+// converted to local time (IMP-01/IMP-04), so a local round-trip reproduces
+// the same calendar day the mismatch check compares against the YYYY-MM-DD
+// folder. Values cached under the old UTC parse are dropped by schema v10.
 func (i *Index) ProbedMediaDate(path string) (time.Time, bool, error) {
 	var unixSecs sql.NullInt64
 	err := i.db.QueryRow("SELECT media_date FROM entries WHERE path = ?", path).Scan(&unixSecs)
@@ -948,7 +961,7 @@ func (i *Index) ProbedMediaDate(path string) (time.Time, bool, error) {
 	if !unixSecs.Valid {
 		return time.Time{}, false, nil
 	}
-	return time.Unix(unixSecs.Int64, 0).UTC(), true, nil
+	return time.Unix(unixSecs.Int64, 0).Local(), true, nil
 }
 
 // SetProbedMediaDate persists the probed metadata creation date (unix seconds)
