@@ -46,7 +46,7 @@ func TestViewerPrefetchesNextImage(t *testing.T) {
 
 	t.Run("photo successor", func(t *testing.T) {
 		body := view(t, ids[0])
-		if want := "nextImg: \"/display/" + ids[1] + "\""; !strings.Contains(body, want) {
+		if want := "nextImg: \"/display/" + ids[1] + "?v="; !strings.Contains(body, want) {
 			t.Errorf("body missing %s", want)
 		}
 	})

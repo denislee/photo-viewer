@@ -1136,7 +1136,7 @@ func TestVideoViewerPosterAndTranscodeFallback(t *testing.T) {
 	// download-original fallback caption rendered.
 	mtsID := cache.ThumbIDFor(mtsPath)
 	mtsBody := get(mtsID)
-	if want := `poster="/thumb/` + mtsID + `"`; !strings.Contains(mtsBody, want) {
+	if want := `poster="/thumb/` + mtsID + `?v=`; !strings.Contains(mtsBody, want) {
 		t.Errorf(".mts viewer missing poster frame: want %q", want)
 	}
 	if want := `v.src=needsHls?"/hls/` + mtsID + `/index.m3u8"`; !strings.Contains(mtsBody, want) {
@@ -1156,7 +1156,7 @@ func TestVideoViewerPosterAndTranscodeFallback(t *testing.T) {
 	// needsHls=false so the picker keeps the original-media path unchanged.
 	mp4ID := cache.ThumbIDFor(mp4Path)
 	mp4Body := get(mp4ID)
-	if want := `poster="/thumb/` + mp4ID + `"`; !strings.Contains(mp4Body, want) {
+	if want := `poster="/thumb/` + mp4ID + `?v=`; !strings.Contains(mp4Body, want) {
 		t.Errorf(".mp4 viewer missing poster frame: want %q", want)
 	}
 	if !strings.Contains(mp4Body, `var needsHls=false`) {

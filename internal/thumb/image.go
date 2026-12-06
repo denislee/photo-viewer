@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	_ "image/gif"
+	"image/jpeg"
 	_ "image/png"
 	"io"
 	"os"
@@ -49,8 +50,15 @@ func Image(ctx context.Context, src, dst string, size int) error {
 	// also reads the EXIF orientation from the same bytes.
 	if jpegturbo.Available() {
 		if data, err := readJPEG(ctx, src); err == nil && data != nil {
+			orientation := imgorient.ReadOrientationFrom(bytes.NewReader(data))
+			// A JPEG that already fits the tier and needs no rotation is the
+			// thumbnail: copying it skips a resample at 1:1 and one generation
+			// of JPEG loss.
+			if orientation == 1 && fitsAsIs(data, size) {
+				return os.WriteFile(dst, data, 0o644)
+			}
 			if img, err := DecodeFit(ctx, data, size); err == nil {
-				return writeThumb(img, dst, size, imgorient.ReadOrientationFrom(bytes.NewReader(data)))
+				return writeThumb(img, dst, size, orientation)
 			}
 		}
 	}
@@ -80,11 +88,41 @@ func Image(ctx context.Context, src, dst string, size int) error {
 	return writeThumb(img, dst, size, imgorient.ReadOrientation(src))
 }
 
+// copyAsIsMax bounds the size of a JPEG fitsAsIs accepts: a small-dimension
+// file this large carries metadata (ICC, maker notes, an embedded preview)
+// that a re-encode would drop, and is better re-encoded than cached whole.
+const copyAsIsMax = 256 << 10
+
+// fitsAsIs reports whether the JPEG data is small enough, in bytes and in
+// pixels, to serve as a size×size rendition unchanged.
+func fitsAsIs(data []byte, size int) bool {
+	if len(data) > copyAsIsMax {
+		return false
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	return err == nil && cfg.Width <= size && cfg.Height <= size
+}
+
+// Derive writes a size×size rendition to dst from data, the JPEG bytes of a
+// larger rendition of the same source (TC-04). That rendition is already
+// upright, so no orientation is applied, and it DCT-scales down, so this
+// takes about a millisecond where the source may need a fork or a RAW/HEIC
+// decode.
+func Derive(ctx context.Context, data []byte, dst string, size int) error {
+	img, err := DecodeFit(ctx, data, size)
+	if err != nil {
+		return err
+	}
+	return writeThumb(img, dst, size, 1)
+}
+
 // ffmpegScaleFilter builds the `-vf` scale expression that fits the longest
-// edge to size while preserving aspect ratio. Shared by every ffmpeg
-// thumbnail run (see ffmpegThumbArgsFilter).
+// edge to size while preserving aspect ratio, never upscaling: a source
+// already smaller than the tier keeps its own size, as imgfit.Within does on
+// the in-process paths. Shared by every ffmpeg thumbnail run (see
+// ffmpegThumbArgsFilter).
 func ffmpegScaleFilter(size int) string {
-	return fmt.Sprintf("scale='if(gt(iw,ih),%d,-2)':'if(gt(iw,ih),-2,%d)'", size, size)
+	return fmt.Sprintf("scale='if(gt(iw,ih),min(iw,%d),-2)':'if(gt(iw,ih),-2,min(ih,%d))'", size, size)
 }
 
 // ffmpegThumbArgsFilter builds the argument list of a single-frame thumbnail

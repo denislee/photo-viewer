@@ -32,11 +32,16 @@ func TestLocate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cacheDir != wantUser {
-			t.Errorf("cacheDir = %q, want %q", cacheDir, wantUser)
+		// TC-01: the cache is this library's own lib-<hash> directory, the
+		// index index-<hash>.db next to it, with the same hash.
+		if filepath.Dir(cacheDir) != wantUser || !strings.HasPrefix(filepath.Base(cacheDir), "lib-") {
+			t.Errorf("cacheDir = %q, want lib-<hash> under %q", cacheDir, wantUser)
 		}
 		if filepath.Dir(dbPath) != wantUser || !strings.HasPrefix(filepath.Base(dbPath), "index-") {
 			t.Errorf("dbPath = %q, want index-<hash>.db under %q", dbPath, wantUser)
+		}
+		if strings.TrimPrefix(filepath.Base(cacheDir), "lib-") != strings.TrimSuffix(strings.TrimPrefix(filepath.Base(dbPath), "index-"), ".db") {
+			t.Errorf("cache dir %q and index %q do not share a hash", cacheDir, dbPath)
 		}
 		entries, _ := os.ReadDir(root)
 		if len(entries) != 0 {
@@ -72,7 +77,7 @@ func TestLocate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cacheDir != wantUser || filepath.Dir(dbPath) != wantUser {
+		if filepath.Dir(cacheDir) != wantUser || filepath.Dir(dbPath) != wantUser {
 			t.Errorf("got cacheDir=%q dbPath=%q, want both under %q", cacheDir, dbPath, wantUser)
 		}
 	})

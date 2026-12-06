@@ -89,7 +89,7 @@ func (s *Server) renderViewer(w http.ResponseWriter,
 	// navigation).
 	nextImg := ""
 	if next != nil && next.Type != scan.TypeVideo {
-		nextImg = "/display/" + next.ThumbID
+		nextImg = versionedURL("/display/", *next)
 	}
 
 	star := "☆"
@@ -140,7 +140,7 @@ func (s *Server) renderViewer(w http.ResponseWriter,
 		// box. The natively-playable path (mp4/mov → original) is unchanged. The
 		// full hls.js/MSE embed is deliberately deferred as a separate decision.
 		hlsURL := "/hls/" + cur.ThumbID + "/index.m3u8"
-		posterURL := "/thumb/" + cur.ThumbID
+		posterURL := versionedURL("/thumb/", cur)
 		needs := needsHLS(cur.Path)
 		fmt.Fprintf(w, `<video class="vmedia" id="vmedia" controls preload="metadata" playsinline poster="%s"></video>`, posterURL)
 		if needs {
@@ -159,7 +159,7 @@ func (s *Server) renderViewer(w http.ResponseWriter,
 		// and oversized originals — so RAW/HEIC render at all and plain photos
 		// ship a downscaled copy instead of tens of MB (W-03). /media stays the
 		// download-original route.
-		displayURL := "/display/" + cur.ThumbID
+		displayURL := versionedURL("/display/", cur)
 		fmt.Fprintf(w, `<img class="vmedia" src="%s" alt="%s">`,
 			displayURL, html.EscapeString(filepath.Base(cur.Path)))
 	}

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dns/photo-viewer/internal/scan"
@@ -85,6 +86,12 @@ const failMemoTTL = 5 * time.Minute
 // it without limit.
 const failMemoCap = 4096
 
+// stampMarker is the file a store directory carries once every rendition in it
+// is stamped with its source's mtime (TC-02). A directory without it predates
+// stamping: its renditions carry their generation time instead, so the store
+// runs in legacy mode until MigrateThumbStamps restamps them.
+const stampMarker = ".stamped-v1"
+
 // ThumbStore turns Entry → on-disk thumbnail JPEG path. It generates the
 // thumbnail on demand if the file does not yet exist.
 //
@@ -92,12 +99,24 @@ const failMemoCap = 4096
 // external-tool decoders (heif-convert, exiftool, ffmpeg). The external
 // decoders spend most of their time waiting on a child process, so capping
 // them at NumCPU under-utilises hardware; CPU-bound decoders, on the other
-// hand, must stay capped or the system bogs down under rapid scrolling.
+// hand, must stay capped or the system bogs down under rapid scrolling. Both
+// serve interactive requests ahead of background ones (TC-08).
+//
+// Every rendition is stamped with its source's mtime (whole seconds), and it
+// is fresh only while the two still match (TC-02). Generation time would miss
+// a source replaced by an older-mtime copy (a backup restore, cp -p), which
+// is what used to force Rebuild to wipe the cache.
 type ThumbStore struct {
 	dir    string // <cache>/thumbs (or <cache>/display for a display store)
 	size   int    // target longest-edge for generated renditions
-	cpuSem chan struct{}
-	extSem chan struct{}
+	cpuSem *prioSem
+	extSem *prioSem
+
+	// legacy is set while the directory holds renditions stamped with their
+	// generation time rather than their source's mtime (no stampMarker).
+	// fresh then also accepts a rendition newer than its source, the old
+	// rule, until MigrateThumbStamps converts the directory.
+	legacy atomic.Bool
 
 	// Singleflight: concurrent Path() calls for the same thumb id share one
 	// generation. The first caller stores a channel here; followers wait on
@@ -111,45 +130,59 @@ type ThumbStore struct {
 	// or the source's mtime changes.
 	failed map[string]failMemo
 
-	// tiers are sibling stores of other sizes created through Tier. Forget
-	// and Rename on this store apply to them too, so trashing or deleting a
-	// file doesn't orphan its larger renditions.
-	tierMu sync.Mutex
-	tiers  map[string]*ThumbStore
+	// fam is every size of this cache created through Tier, this store
+	// included. Forget and Rename apply to all of them, so trashing or
+	// deleting a file doesn't orphan its other renditions, and a missing
+	// rendition is derived from a larger sibling's file when one is fresh
+	// (TC-04).
+	fam *family
+}
+
+// family is the set of stores of one cache directory, keyed by subdir.
+type family struct {
+	mu     sync.Mutex
+	stores map[string]*ThumbStore
+}
+
+func (f *family) list() []*ThumbStore {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Collect(maps.Values(f.stores))
 }
 
 func NewThumbStore(cacheDir string) (*ThumbStore, error) {
-	return newStore(cacheDir, ThumbDir, ThumbSize, nil, nil)
+	return newStore(cacheDir, ThumbDir, ThumbSize, nil, nil, nil)
 }
 
 // NewDisplayStore constructs a second store rooted at <cacheDir>/display that
 // generates larger (DisplaySize) JPEG renditions. It shares every bit of
-// ThumbStore's machinery — sharding, singleflight, mtime staleness, atomic
+// ThumbStore's machinery — sharding, singleflight, mtime stamping, atomic
 // rename — differing only in the on-disk subdirectory and the target size, so
 // the webserver gets browser-renderable images for RAW/HEIC/TIFF and oversized
-// originals for free (W-03). Wipe <cacheDir>/display alongside thumbs/ and hls/
-// on a rebuild.
+// originals for free (W-03). The GUI reaches the same directory through
+// Tier(DisplayDir, DisplaySize) instead, so it joins the thumbnail family.
 func NewDisplayStore(cacheDir string) (*ThumbStore, error) {
-	return newStore(cacheDir, DisplayDir, DisplaySize, nil, nil)
+	return newStore(cacheDir, DisplayDir, DisplaySize, nil, nil, nil)
 }
 
 // newStore builds a store rooted at <cacheDir>/<subdir> whose generated
-// renditions fit within size×size. NewThumbStore and NewDisplayStore differ
-// only in the subdirectory and size parameters and pass nil semaphores, so each
-// independent store root owns its own generation pools; Tier passes the parent
-// store's semaphores so all its sizes together stay within one CPU /
-// external-tool bound. A nil cpuSem is allocated at max(runtime.NumCPU(), 2)
-// and a nil extSem at three times that width (at least 6).
-func newStore(cacheDir, subdir string, size int, cpuSem, extSem chan struct{}) (*ThumbStore, error) {
+// renditions fit within size×size. NewThumbStore and NewDisplayStore pass nil
+// semaphores and family, so each independent store root owns its own
+// generation pools; Tier passes the parent store's, so all its sizes together
+// stay within one CPU / external-tool bound. A nil cpuSem is allocated at
+// max(runtime.NumCPU(), 2) and a nil extSem at that plus two: every external
+// child runs -threads 1 (C-06), so a wider pool only oversubscribes the CPUs
+// and stretches each generation, including the ones on screen (TC-08).
+func newStore(cacheDir, subdir string, size int, cpuSem, extSem *prioSem, fam *family) (*ThumbStore, error) {
 	d := filepath.Join(cacheDir, subdir)
 	if err := os.MkdirAll(d, 0o755); err != nil {
 		return nil, err
 	}
 	if cpuSem == nil {
-		cpuSem = make(chan struct{}, max(runtime.NumCPU(), 2))
+		cpuSem = newPrioSem(max(runtime.NumCPU(), 2))
 	}
 	if extSem == nil {
-		extSem = make(chan struct{}, max(cap(cpuSem)*3, 6))
+		extSem = newPrioSem(cpuSem.Cap() + 2)
 	}
 	// Reclaim any "*.tmp" renditions a previous run's crash stranded between
 	// os.CreateTemp and rename. Run in the background so the walk never blocks
@@ -157,14 +190,43 @@ func newStore(cacheDir, subdir string, size int, cpuSem, extSem chan struct{}) (
 	// goroutine at init). Targets this store's own root, so a display store
 	// gets swept alongside the thumb store (W-03) for free.
 	go sweepStaleTmp(d, staleTmpMaxAge, time.Now())
-	return &ThumbStore{
+	s := &ThumbStore{
 		dir:      d,
 		size:     size,
 		cpuSem:   cpuSem,
 		extSem:   extSem,
 		inflight: make(map[string]chan struct{}),
 		failed:   make(map[string]failMemo),
-	}, nil
+	}
+	s.legacy.Store(!initStampMarker(d))
+	if fam == nil {
+		fam = &family{stores: map[string]*ThumbStore{}}
+	}
+	fam.mu.Lock()
+	fam.stores[subdir] = s
+	fam.mu.Unlock()
+	s.fam = fam
+	return s, nil
+}
+
+// initStampMarker reports whether dir's renditions are mtime-stamped: it has
+// the marker, or it holds no renditions yet, in which case the marker is
+// written now so every file it will ever hold is stamped.
+func initStampMarker(dir string) bool {
+	marker := filepath.Join(dir, stampMarker)
+	if fileExists(marker) {
+		return true
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, de := range ents {
+		if de.IsDir() || strings.HasSuffix(de.Name(), ".jpg") {
+			return false
+		}
+	}
+	return os.WriteFile(marker, nil, 0o644) == nil
 }
 
 // Tier returns the sibling store at <cacheDir>/<subdir> generating size px
@@ -172,31 +234,22 @@ func newStore(cacheDir, subdir string, size int, cpuSem, extSem chan struct{}) (
 // different size is an error, since that subdir's renditions are already
 // generated at the size it was created with. A tier shares this store's
 // generation semaphores, so all sizes together stay within one CPU /
-// external-tool bound, and follows this store's Forget and Rename.
+// external-tool bound, and joins this store's family (Forget, Rename,
+// derivation).
 func (s *ThumbStore) Tier(subdir string, size int) (*ThumbStore, error) {
-	s.tierMu.Lock()
-	defer s.tierMu.Unlock()
-	if t, ok := s.tiers[subdir]; ok {
+	s.fam.mu.Lock()
+	t, ok := s.fam.stores[subdir]
+	s.fam.mu.Unlock()
+	if ok {
 		if t.size != size {
 			return nil, fmt.Errorf("cache: tier %q already exists with size %d, not %d", subdir, t.size, size)
 		}
 		return t, nil
 	}
-	t, err := newStore(s.CacheDir(), subdir, size, s.cpuSem, s.extSem)
-	if err != nil {
-		return nil, err
-	}
-	if s.tiers == nil {
-		s.tiers = map[string]*ThumbStore{}
-	}
-	s.tiers[subdir] = t
-	return t, nil
-}
-
-func (s *ThumbStore) tierList() []*ThumbStore {
-	s.tierMu.Lock()
-	defer s.tierMu.Unlock()
-	return slices.Collect(maps.Values(s.tiers))
+	// newStore registers the tier itself. Two racing first calls would both
+	// build one; the second registration wins and both are equivalent views
+	// of the same directory, so that is harmless.
+	return newStore(s.CacheDir(), subdir, size, s.cpuSem, s.extSem, s.fam)
 }
 
 // sweepStaleTmp walks root once, removing crash-orphaned "*.tmp" files older
@@ -236,12 +289,42 @@ func (s *ThumbStore) CacheDir() string {
 }
 
 // Has reports whether a fresh thumbnail for e already exists on disk — i.e.
-// one that is not older than the source file. It is a single stat with no
+// one stamped with the source's current mtime. It is a single stat with no
 // generation, singleflight, or directory creation, so a bulk warm-up can use
 // it to cheaply skip the (usually large) set of already-cached thumbnails
 // before paying the cost of entering Path's generation machinery.
 func (s *ThumbStore) Has(e Entry) bool {
-	return s.fresh(s.thumbPath(e.ThumbID), e.ModTime)
+	_, ok := s.fresh(s.thumbPath(e.ThumbID), e.ModTime)
+	return ok
+}
+
+// ErrNotFresh is returned by OpenFresh when the rendition is missing, empty or
+// stamped for another version of the source.
+var ErrNotFresh = errors.New("cache: rendition missing or stale")
+
+// OpenFresh opens e's rendition when it is fresh, returning the open file and
+// its fstat (TC-12): one open plus one fstat replaces the Has stat, the Path
+// stat and ReadFile's open+fstat of the cached-decode path. A rendition that
+// is missing or stale returns ErrNotFresh and no file; the caller then goes
+// through Path to generate it.
+func (s *ThumbStore) OpenFresh(e Entry) (*os.File, os.FileInfo, error) {
+	f, err := os.Open(s.thumbPath(e.ThumbID))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, ErrNotFresh
+		}
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !s.freshInfo(info, e.ModTime) {
+		f.Close()
+		return nil, nil, ErrNotFresh
+	}
+	return f, info, nil
 }
 
 // WarmUpConcurrency is the number of worker goroutines a bulk warm-up should
@@ -250,7 +333,7 @@ func (s *ThumbStore) Has(e Entry) bool {
 // fanning out to this many callers lets the CPU-bound and external-tool pools
 // run at full width at once.
 func (s *ThumbStore) WarmUpConcurrency() int {
-	return cap(s.cpuSem) + cap(s.extSem)
+	return s.cpuSem.Cap() + s.extSem.Cap()
 }
 
 func (s *ThumbStore) thumbPath(id string) string {
@@ -261,12 +344,27 @@ func (s *ThumbStore) thumbPath(id string) string {
 }
 
 // Path returns the on-disk thumbnail path for e, generating it if missing
-// or stale (older than the source file). Returns ("", err) if generation
-// failed (e.g. tool not installed).
+// or stale (stamped for another source mtime). Returns ("", err) if
+// generation failed (e.g. tool not installed). It runs at PrioInteractive.
 func (s *ThumbStore) Path(e Entry) (string, error) {
+	p, _, err := s.PathInfo(e, PrioInteractive)
+	return p, err
+}
+
+// PathBackground is Path for bulk work (warm-up, face pass, pv-scan): its
+// generation yields the store's slots to any interactive request (TC-08).
+func (s *ThumbStore) PathBackground(e Entry) (string, error) {
+	p, _, err := s.PathInfo(e, PrioBackground)
+	return p, err
+}
+
+// PathInfo is Path at priority prio that also returns the rendition's
+// FileInfo, so a caller that needs its mtime (the face pass) doesn't stat it
+// again (TC-12).
+func (s *ThumbStore) PathInfo(e Entry, prio Prio) (string, os.FileInfo, error) {
 	dst := s.thumbPath(e.ThumbID)
-	if s.fresh(dst, e.ModTime) {
-		return dst, nil
+	if info, ok := s.fresh(dst, e.ModTime); ok {
+		return dst, info, nil
 	}
 
 	// Singleflight: dedupe concurrent calls for the same thumb id. The failure
@@ -276,33 +374,73 @@ func (s *ThumbStore) Path(e Entry) (string, error) {
 	s.flightMu.Lock()
 	if m, ok := s.failed[e.ThumbID]; ok && m.srcMod.Equal(e.ModTime) && time.Now().Before(m.until) {
 		s.flightMu.Unlock()
-		return "", fmt.Errorf("thumb generation failed recently for %s: %w", e.Path, m.err)
+		return "", nil, fmt.Errorf("thumb generation failed recently for %s: %w", e.Path, m.err)
 	}
 	if ch, ok := s.inflight[e.ThumbID]; ok {
 		s.flightMu.Unlock()
 		<-ch
-		if s.fresh(dst, e.ModTime) {
-			return dst, nil
+		if info, ok := s.fresh(dst, e.ModTime); ok {
+			return dst, info, nil
 		}
-		return "", fmt.Errorf("thumb generation failed for %s", e.Path)
+		return "", nil, fmt.Errorf("thumb generation failed for %s", e.Path)
 	}
 	ch := make(chan struct{})
 	s.inflight[e.ThumbID] = ch
 	s.flightMu.Unlock()
-	defer func() {
-		s.flightMu.Lock()
-		delete(s.inflight, e.ThumbID)
-		s.flightMu.Unlock()
-		close(ch)
-	}()
+	defer s.endFlight(e.ThumbID, ch)
 
 	// Re-check under the flight: a prior leader may have generated the thumb and
 	// closed its channel in the window between our fast-path stat above and our
 	// acquiring the flight.
-	if s.fresh(dst, e.ModTime) {
-		return dst, nil
+	if info, ok := s.fresh(dst, e.ModTime); ok {
+		return dst, info, nil
 	}
 
+	// A larger sibling being generated for the same file right now (a big grid
+	// cell asks for 512 and 256 together) is about to give us a file to derive
+	// from in ~1 ms; wait for it rather than decode the source a second time.
+	s.waitLargerInflight(e.ThumbID)
+
+	fromSource := false
+	err := s.writeRendition(e, dst, true, func(ctx context.Context, tmp string) error {
+		// A larger rendition that fails to decode (truncated by a crash) is
+		// no reason to fail: go back to the source.
+		if src := s.largerFresh(e); src != "" && s.derive(ctx, src, tmp, prio) == nil {
+			return nil
+		}
+		fromSource = true
+		sem := s.semFor(e.Type)
+		sem.acquire(prio)
+		defer sem.release()
+		return s.generate(ctx, e, tmp)
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	// Fan out: having just paid for a source decode at this size, give the
+	// family's base tier its rendition too, from our file (TC-04). It runs at
+	// the caller's priority, since the caller is still waiting on it.
+	if fromSource {
+		s.fanOut(e, dst, prio)
+	}
+	info, ok := s.fresh(dst, e.ModTime)
+	if !ok {
+		return "", nil, fmt.Errorf("thumb for %s vanished after generation", e.Path)
+	}
+	return dst, info, nil
+}
+
+func (s *ThumbStore) endFlight(id string, ch chan struct{}) {
+	s.flightMu.Lock()
+	delete(s.inflight, id)
+	s.flightMu.Unlock()
+	close(ch)
+}
+
+// writeRendition runs gen into a unique temp file next to dst, stamps it with
+// e's mtime and renames it into place. With memo, a gen failure is memoized
+// (memoFail). The caller holds dst's singleflight.
+func (s *ThumbStore) writeRendition(e Entry, dst string, memo bool, gen func(ctx context.Context, tmp string) error) error {
 	// Unique temp name. The GUI and pv-scan share this cache directory, so a
 	// fixed "<id>.jpg.tmp" would collide across processes and let one truncate
 	// the other's half-written thumb; os.CreateTemp gives each writer its own.
@@ -313,51 +451,148 @@ func (s *ThumbStore) Path(e Entry) (string, error) {
 	tmpf, err := os.CreateTemp(filepath.Dir(dst), e.ThumbID+"-*.tmp")
 	if errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return "", err
+			return err
 		}
 		tmpf, err = os.CreateTemp(filepath.Dir(dst), e.ThumbID+"-*.tmp")
 	}
 	if err != nil {
-		return "", err
+		return err
 	}
 	tmp := tmpf.Name()
 	tmpf.Close()
 
 	// Bound generation so a wedged decoder can't hold the semaphore slot (or
-	// the singleflight channel) forever. On timeout generate returns the
-	// context error just like any other failure: the deferred close(ch) above
-	// still fires, releasing followers, and the caller falls back to a
-	// placeholder — never a hang. cancel is deferred to after the rename so
-	// the ctx outlives the whole generation, then is released promptly.
+	// the singleflight channel) forever. On timeout gen returns the context
+	// error just like any other failure: the caller's deferred endFlight still
+	// fires, releasing followers, and the caller falls back to a placeholder —
+	// never a hang.
 	ctx, cancel := context.WithTimeout(context.Background(), thumbGenTimeout)
-	defer cancel()
-
-	sem := s.semFor(e.Type)
-	sem <- struct{}{}
-	err = s.generate(ctx, e, tmp)
-	<-sem
-
+	err = gen(ctx, tmp)
+	cancel()
 	if err != nil {
 		os.Remove(tmp)
-		s.memoFail(e, err)
-		return "", err
+		if memo {
+			s.memoFail(e, err)
+		}
+		return err
+	}
+	// Stamp the source's mtime (TC-02). Without it the rendition is never
+	// fresh, so a failure is returned rather than renamed into place.
+	if err := stamp(tmp, e.ModTime); err != nil {
+		os.Remove(tmp)
+		return err
 	}
 	// No fsync before the rename (G4): it cost one disk flush per thumbnail,
 	// which dominated first-time generation and pv-scan on HDDs and SD cards.
 	// A crash before writeback can still leave a zero-byte or truncated file
 	// behind the rename; fresh() rejects zero-byte files, and readers that
-	// fail to decode a thumb call Forget and regenerate it (self-healing).
+	// fail to decode a thumb call Discard and regenerate it (self-healing).
 	if err := os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)
 		// Deliberately not memoized: this is a filesystem error, not a failing
 		// generator, and a successful generation's temp file is thrown away —
 		// retrying is cheap (see memoFail).
-		return "", err
+		return err
 	}
 	s.flightMu.Lock()
 	delete(s.failed, e.ThumbID)
 	s.flightMu.Unlock()
-	return dst, nil
+	return nil
+}
+
+// stamp sets p's mtime to srcMod truncated to whole seconds, the precision the
+// index stores. A zero srcMod (no known source time) leaves p alone.
+func stamp(p string, srcMod time.Time) error {
+	if srcMod.IsZero() {
+		return nil
+	}
+	return os.Chtimes(p, time.Now(), time.Unix(srcMod.Unix(), 0))
+}
+
+// waitLargerInflight blocks until no larger sibling is generating id.
+func (s *ThumbStore) waitLargerInflight(id string) {
+	for _, t := range s.fam.list() {
+		if t.size <= s.size {
+			continue
+		}
+		t.flightMu.Lock()
+		ch := t.inflight[id]
+		t.flightMu.Unlock()
+		if ch != nil {
+			<-ch
+		}
+	}
+}
+
+// largerFresh returns the path of the smallest fresh rendition of e in a
+// larger sibling tier, or "" when there is none. Derivation is only worth it
+// from a strictly larger file: it is already upright and DCT-scales down in
+// about a millisecond, where the source may need a fork (TC-04).
+func (s *ThumbStore) largerFresh(e Entry) string {
+	best, bestSize := "", 0
+	for _, t := range s.fam.list() {
+		if t.size <= s.size || (bestSize != 0 && t.size >= bestSize) {
+			continue
+		}
+		p := t.thumbPath(e.ThumbID)
+		if _, ok := t.fresh(p, e.ModTime); ok {
+			best, bestSize = p, t.size
+		}
+	}
+	return best
+}
+
+// derive writes this store's rendition into dst from a larger rendition file
+// src: a DCT-scaled decode plus FitEncode, under the CPU semaphore. src is
+// already upright, so no orientation step.
+func (s *ThumbStore) derive(ctx context.Context, src, dst string, prio Prio) error {
+	data, err := thumb.ReadFile(ctx, src)
+	if err != nil {
+		return err
+	}
+	s.cpuSem.acquire(prio)
+	defer s.cpuSem.release()
+	return thumb.Derive(ctx, data, dst, s.size)
+}
+
+// fanOut derives the family's smallest tier for e from the rendition this
+// store just generated at dst, when that tier lacks a fresh one. It is the
+// tier every grid cell and the face pass need, and deriving it costs about a
+// millisecond against a second decode of the source later (a whole ffmpeg
+// fork for a video). Larger tiers are never fanned out to: they cost much
+// more and only big cells or the viewer want them. Best-effort and
+// non-blocking: a sibling already generating e is left to finish on its own.
+func (s *ThumbStore) fanOut(e Entry, src string, prio Prio) {
+	var base *ThumbStore
+	for _, t := range s.fam.list() {
+		if base == nil || t.size < base.size {
+			base = t
+		}
+	}
+	if base == nil || base.size >= s.size {
+		return
+	}
+	dst := base.thumbPath(e.ThumbID)
+	if _, ok := base.fresh(dst, e.ModTime); ok {
+		return
+	}
+	base.flightMu.Lock()
+	if _, busy := base.inflight[e.ThumbID]; busy {
+		base.flightMu.Unlock()
+		return
+	}
+	ch := make(chan struct{})
+	base.inflight[e.ThumbID] = ch
+	base.flightMu.Unlock()
+	defer base.endFlight(e.ThumbID, ch)
+	if _, ok := base.fresh(dst, e.ModTime); ok {
+		return
+	}
+	// Not memoized: a failed derive says nothing about the source, and the
+	// base tier's own Path must still be free to generate from it.
+	_ = base.writeRendition(e, dst, false, func(ctx context.Context, tmp string) error {
+		return base.derive(ctx, src, tmp, prio)
+	})
 }
 
 // memoFail records err as the recent failure for e's thumb id, so subsequent
@@ -377,15 +612,36 @@ func (s *ThumbStore) memoFail(e Entry, err error) {
 	s.failed[e.ThumbID] = failMemo{srcMod: e.ModTime, until: now.Add(failMemoTTL), err: err}
 }
 
-// fresh reports whether a non-empty thumbnail at dst exists and is at least as
-// new as the source's mod time (i.e. not stale). A zero-byte file, which a
-// crash between rename and writeback can leave, counts as missing.
-func (s *ThumbStore) fresh(dst string, srcMod time.Time) bool {
+// fresh stats dst and reports whether it is a usable rendition of a source
+// whose mtime is srcMod (see freshInfo), returning the FileInfo when it is.
+func (s *ThumbStore) fresh(dst string, srcMod time.Time) (os.FileInfo, bool) {
 	info, err := os.Stat(dst)
-	return err == nil && info.Size() > 0 && !info.ModTime().Before(srcMod)
+	if err != nil || !s.freshInfo(info, srcMod) {
+		return nil, false
+	}
+	return info, true
 }
 
-func (s *ThumbStore) semFor(t scan.MediaType) chan struct{} {
+// freshInfo reports whether a rendition with this FileInfo belongs to the
+// source version with mtime srcMod. It must be non-empty (a crash between
+// rename and writeback can leave a zero-byte file) and stamped with srcMod
+// (TC-02). The comparison allows one second either way, because FAT stores
+// mtimes at 2 s granularity and a cache on an SD card would otherwise never
+// be fresh for odd-second sources. In legacy mode a rendition newer than its
+// source (generation time) is also accepted. A zero srcMod (no known source
+// time) accepts any non-empty file.
+func (s *ThumbStore) freshInfo(info os.FileInfo, srcMod time.Time) bool {
+	if info.Size() == 0 {
+		return false
+	}
+	if srcMod.IsZero() {
+		return true
+	}
+	d := info.ModTime().Unix() - srcMod.Unix()
+	return (d >= -1 && d <= 1) || (d > 0 && s.legacy.Load())
+}
+
+func (s *ThumbStore) semFor(t scan.MediaType) *prioSem {
 	switch t {
 	case scan.TypeRAW, scan.TypeHEIC, scan.TypeVideo:
 		return s.extSem
@@ -408,12 +664,11 @@ func (s *ThumbStore) generate(ctx context.Context, e Entry, dst string) error {
 	return fmt.Errorf("unsupported media type: %s", e.Type)
 }
 
-// Forget deletes the thumbnail file for the given thumb id, if any, in this
-// store and its tiers.
+// Forget deletes the rendition for the given thumb id, if any, in every store
+// of this family.
 func (s *ThumbStore) Forget(id string) {
-	s.Discard(id)
-	for _, t := range s.tierList() {
-		t.Forget(id)
+	for _, t := range s.fam.list() {
+		t.Discard(id)
 	}
 }
 
@@ -427,17 +682,26 @@ func (s *ThumbStore) Discard(id string) {
 	os.Remove(s.thumbPath(id))
 }
 
-// Rename moves the thumbnail file from oldID to newID, creating the
-// destination shard directory if needed. Used by the soft-delete flow so
-// trashed files keep their existing thumbnail without regeneration.
-// Missing source files are silently treated as success.
+// Rename moves the renditions of oldID to newID in every store of this
+// family, creating destination shard directories as needed. Used by the
+// soft-delete and move flows, and by RelinkMovedThumbs, so a file that moved
+// keeps its renditions without regeneration; a move keeps the source mtime,
+// so the stamps stay valid. Missing source files are silently treated as
+// success.
 func (s *ThumbStore) Rename(oldID, newID string) error {
 	if oldID == newID {
 		return nil
 	}
-	for _, t := range s.tierList() {
-		_ = t.Rename(oldID, newID)
+	var first error
+	for _, t := range s.fam.list() {
+		if err := t.renameOne(oldID, newID); err != nil && first == nil {
+			first = err
+		}
 	}
+	return first
+}
+
+func (s *ThumbStore) renameOne(oldID, newID string) error {
 	src := s.thumbPath(oldID)
 	if _, err := os.Stat(src); os.IsNotExist(err) {
 		return nil

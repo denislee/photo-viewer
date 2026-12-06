@@ -329,18 +329,23 @@ func TestThumbCacheKeepsQueuedEntries(t *testing.T) {
 	}
 }
 
-// TestThumbCacheEnsureCapacityShrinks covers G3-10: EnsureCapacity raises the
-// per-shard cap to the working set, floors it at the default, and a shrunk cap
-// trims the shard back down on the next insertion.
+// TestThumbCacheEnsureCapacityShrinks covers G3-10 and TC-07: EnsureCapacity
+// raises the byte budget to the working set of the cell's tier, floors it at
+// the default, and a shrunk cap trims the shard back down on the next
+// insertion.
 func TestThumbCacheEnsureCapacityShrinks(t *testing.T) {
 	tc := newBareThumbCache(1)
-	tc.EnsureCapacity(100000)
-	if got, want := tc.capPerShard.Load(), int64((100000+thumbCacheShards-1)/thumbCacheShards); got != want {
-		t.Errorf("cap after EnsureCapacity(100000) = %d, want %d", got, want)
+	tc.EnsureCapacity(2000, tierSmall)
+	if got, want := tc.budget.Load(), 2000*tierBytes(tierSmall); got != want {
+		t.Errorf("budget after EnsureCapacity(2000, small) = %d, want %d", got, want)
 	}
-	tc.EnsureCapacity(10)
-	if got, want := tc.capPerShard.Load(), int64((thumbCacheCapacity+thumbCacheShards-1)/thumbCacheShards); got != want {
-		t.Errorf("cap after EnsureCapacity(10) = %d, want the default %d", got, want)
+	tc.EnsureCapacity(2000, tierLarge)
+	if got, want := tc.budget.Load(), 2000*(tierBytes(tierLarge)+tierBytes(tierSmall)); got != want {
+		t.Errorf("budget after EnsureCapacity(2000, large) = %d, want %d (both tiers resident)", got, want)
+	}
+	tc.EnsureCapacity(10, tierHalf)
+	if got := tc.budget.Load(); got != thumbCacheBudget {
+		t.Errorf("budget after EnsureCapacity(10) = %d, want the default %d", got, thumbCacheBudget)
 	}
 
 	ks := sameShardKeys(tc, 4)

@@ -343,13 +343,10 @@ func (g *Grid) Layout(gtx layout.Context, th *Theme, entries []cache.Entry, ctrl
 	// couple of scroll buffer rows. On a big display zoomed all the way out the
 	// visible cell count can exceed the default cap; without this the cache
 	// would evict and re-decode cells every frame.
-	// The prefetch band adds gridPrefetchRows+gridPrefetchBackRows rows, and big
-	// cells keep both thumbnail tiers resident.
+	// The prefetch band adds gridPrefetchRows+gridPrefetchBackRows rows; the
+	// budget is sized for the tier this cell size draws (TC-07).
 	resident := cols * (g.viewportRows + 4 + gridPrefetchRows + gridPrefetchBackRows)
-	if cellPx > LargeThumbCellPx {
-		resident *= 2
-	}
-	thumbs.EnsureCapacity(resident)
+	thumbs.EnsureCapacity(resident, tierForCell(cellPx))
 	// Read selection mode and the selected-path set once per frame rather
 	// than acquiring Controller.mu per row or cell. The set is the
 	// controller's copy-on-write snapshot, so this costs no copy (G4-02).
@@ -383,7 +380,7 @@ func (g *Grid) Layout(gtx layout.Context, th *Theme, entries []cache.Entry, ctrl
 	dims := listStyle.Layout(gtx, rowCount, func(gtx layout.Context, row int) layout.Dimensions {
 		return g.layoutRow(gtx, th, entries, thumbs, selectionMode, selectedSnap, row, cols, cellPx, gapPx)
 	})
-	g.prefetchBeyondViewport(thumbs, entries, cols, rowCount, cellPx > LargeThumbCellPx)
+	g.prefetchBeyondViewport(thumbs, entries, cols, rowCount, cellPx)
 	g.logFill()
 	return dims
 }
@@ -392,7 +389,7 @@ func (g *Grid) Layout(gtx layout.Context, th *Theme, entries []cache.Entry, ctrl
 // just outside the viewport: gridPrefetchRows in the scroll direction and
 // gridPrefetchBackRows on the other side (G3). Visible requests always run
 // first, so this only uses otherwise idle workers.
-func (g *Grid) prefetchBeyondViewport(tc *thumbCache, entries []cache.Entry, cols, rowCount int, large bool) {
+func (g *Grid) prefetchBeyondViewport(tc *thumbCache, entries []cache.Entry, cols, rowCount, cellPx int) {
 	first, count := g.list.Position.First, g.list.Position.Count
 	switch {
 	case first > g.lastFirst:
@@ -411,7 +408,7 @@ func (g *Grid) prefetchBeyondViewport(tc *thumbCache, entries []cache.Entry, col
 	prefetchRows := func(from, to int) {
 		for row := max(from, 0); row < min(to, rowCount); row++ {
 			for i := row * cols; i < min((row+1)*cols, len(entries)); i++ {
-				tc.Prefetch(entries[i], large)
+				tc.Prefetch(entries[i], cellPx)
 			}
 		}
 	}
@@ -473,11 +470,7 @@ func drawCell(gtx layout.Context, th *Theme, e cache.Entry, tc *thumbCache, clic
 		var opImg paint.ImageOp
 		var imgSz image.Point
 		var ok bool
-		if sizePx > LargeThumbCellPx {
-			opImg, imgSz, ok = tc.GetLarge(e)
-		} else {
-			opImg, imgSz, ok = tc.Get(e)
-		}
+		opImg, imgSz, ok = tc.GetForCell(e, sizePx)
 		if ok {
 			drawFitted(gtx, opImg, imgSz, rect)
 		}

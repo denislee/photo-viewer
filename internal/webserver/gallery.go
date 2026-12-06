@@ -411,7 +411,7 @@ func (s *Server) renderGalleryPage(w http.ResponseWriter, r *http.Request, vi vi
 func writeCells(w http.ResponseWriter, entries []cache.Entry, ctxQ string) {
 	for _, e := range entries {
 		name := html.EscapeString(filepath.Base(e.Path))
-		thumbURL := "/thumb/" + e.ThumbID
+		thumbURL := versionedURL("/thumb/", e)
 		viewURL := viewHref(e.ThumbID, ctxQ)
 		badge := ""
 		if e.Type == scan.TypeVideo {

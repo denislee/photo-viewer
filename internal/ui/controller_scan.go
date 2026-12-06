@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -10,18 +11,22 @@ import (
 	"time"
 
 	"github.com/dns/photo-viewer/internal/cache"
+	"github.com/dns/photo-viewer/internal/format"
 	"github.com/dns/photo-viewer/internal/scan"
 )
 
-// Rebuild empties the index in place, forgets every generated thumbnail, and
-// kicks off a full rescan of the library root. The active grid view is
-// preserved — the rescan surfaces only as a process-bar entry, and entries
-// are repopulated as scan batches land via the usual refresh path.
+// Rebuild empties the index in place and kicks off a full rescan of the
+// library root. Generated renditions are kept: each is stamped with its
+// source's mtime and regenerated whenever that changes (TC-02), so a rebuilt
+// index reuses them instead of regenerating the whole library, and the orphan
+// sweep after the rescan reclaims the ones nothing refers to any more (TC-01,
+// TC-03). Settings › Storage › Clear thumbnail cache is the explicit "start
+// over". The active grid view is preserved — the rescan surfaces only as a
+// process-bar entry, and entries are repopulated as scan batches land via the
+// usual refresh path.
 func (c *Controller) Rebuild() error {
 	c.mu.Lock()
 	c.cancelScanLocked()
-	// Rebuild removes the thumbs an in-flight warm-up would be writing to, so
-	// cancel the warm-up as well — otherwise it races the removal below.
 	if c.warmUpCancel != nil {
 		c.warmUpCancel()
 		c.warmUpCancel = nil
@@ -43,30 +48,13 @@ func (c *Controller) Rebuild() error {
 	if err := idx.Clear(); err != nil {
 		return err
 	}
-	// Forget every generated thumbnail so they regenerate from the rescanned
-	// originals. Thumbs live under cacheDir (always writable), so this works
-	// even when the library root itself is read-only. This is a hard failure:
-	// the grid renders straight from these thumbs, so pressing on with stale
-	// ones would show wrong images for re-derived originals — abort so the
-	// caller can surface it, with the index already cleared but no half-wiped
-	// thumb store served.
-	if err := os.RemoveAll(filepath.Join(c.cacheDir, cache.ThumbDir)); err != nil {
-		return err
-	}
-	// Drop the on-the-fly HLS transcode cache and the larger browser-viewer
-	// renditions (W-03) too. Both are keyed by thumb id + source mtime, so a
-	// rebuild that re-derives them from changed originals must not keep serving
-	// stale segments/images; this also reclaims the whole trees (including any
-	// crash-orphaned .tmp files) that would otherwise grow unbounded on the
-	// media drive. Unlike the index and thumbs above, these are webserver-only
-	// caches whose per-request staleness check already guards correctness, so a
-	// wipe failure here is best-effort: log and press on to the rescan rather
-	// than aborting with a cleared index and no rebuild in flight. Each dir may
-	// also simply not exist if the webserver never ran (RemoveAll no-ops then).
-	for _, sub := range []string{cache.HLSDir, cache.DisplayDir, cache.LargeThumbDir} {
-		if err := os.RemoveAll(filepath.Join(c.cacheDir, sub)); err != nil {
-			log.Printf("rebuild: clear %s cache: %v", sub, err)
-		}
+	// Drop the on-the-fly HLS transcode cache. Unlike the renditions, its
+	// segments are still judged fresh by "not older than the source", so a
+	// source replaced by an older-mtime copy would keep serving old segments;
+	// it is rebuilt on demand, one segment at a time. Best-effort: the
+	// per-request check already guards the common case, so log and press on.
+	if err := os.RemoveAll(filepath.Join(c.cacheDir, cache.HLSDir)); err != nil {
+		log.Printf("rebuild: clear %s cache: %v", cache.HLSDir, err)
 	}
 	go func() {
 		// scanInto blocks until the rescan's result channel drains and its final
@@ -89,11 +77,37 @@ func (c *Controller) Rebuild() error {
 		if err := c.index.Vacuum(); err != nil {
 			log.Printf("rebuild: vacuum: %v", err)
 		}
+		// scanInto already swept orphans against the rebuilt rows.
 		// Faces: re-detect (the durable tags re-attach as rows are written),
 		// regroup so names re-link, then sweep tags of vanished files.
 		c.afterRebuildFaces(ctx)
 	}()
 	return nil
+}
+
+// ClearThumbnailCache deletes every generated rendition (thumbnails at each
+// size, display renditions, face crops, HLS segments) off the UI goroutine,
+// then calls done. It is the explicit "start over" Settings › Storage offers
+// now that Rebuild keeps the renditions (TC-01); they regenerate on demand.
+// The warm-up is cancelled first, since it would be writing into the
+// directories being emptied.
+func (c *Controller) ClearThumbnailCache(done func(error)) {
+	c.mu.Lock()
+	if c.warmUpCancel != nil {
+		c.warmUpCancel()
+		c.warmUpCancel = nil
+	}
+	store := c.store
+	c.mu.Unlock()
+	go func() {
+		var err error
+		if store != nil {
+			err = cache.ClearRenditions(store)
+		}
+		if done != nil {
+			done(err)
+		}
+	}()
 }
 
 func (c *Controller) scanInto(ctx context.Context, dir string) {
@@ -194,6 +208,31 @@ func (c *Controller) scanInto(ctx context.Context, dir string) {
 		log.Printf("relinked %d moved favorite(s)", n)
 		c.scheduleRefreshRecount(c.activeDir())
 	}
+	c.tidyRenditions(ctx, proc)
+}
+
+// tidyRenditions runs after a completed scan: renditions of files moved
+// outside the app follow them to their new rows (TC-11), then renditions no
+// row refers to are deleted (TC-03). Both only read directory names and the
+// index, so they cost well under a second on a large library. A cancelled
+// scan skips them: its rows are incomplete.
+func (c *Controller) tidyRenditions(ctx context.Context, proc *Process) {
+	if ctx.Err() != nil || c.store == nil {
+		return
+	}
+	proc.SetStatus("Tidying thumbnail cache")
+	if n, err := cache.RelinkMovedThumbs(c.index, c.store, fileExists); err != nil {
+		log.Printf("relink thumbnails: %v", err)
+	} else if n > 0 {
+		log.Printf("relinked the thumbnails of %d moved file(s)", n)
+	}
+	if res, err := cache.SweepOrphans(ctx, c.index, c.store, c.trashDir); err != nil {
+		if !errors.Is(err, cache.ErrNoLiveRows) { // an empty library: nothing to judge
+			log.Printf("sweep orphaned renditions: %v", err)
+		}
+	} else if res.Files > 0 {
+		log.Printf("removed %d orphaned rendition(s), %s", res.Files, format.Bytes(res.Bytes))
+	}
 }
 
 // WarmUp iterates over every entry in the index and ensures its thumbnail
@@ -255,7 +294,7 @@ func (c *Controller) WarmUp() {
 					// cache this is almost every entry, so it is what makes a
 					// re-run of the warm-up cheap.
 					if ctx.Err() == nil && !c.store.Has(e) {
-						_, _ = c.store.Path(e)
+						_, _ = c.store.PathBackground(e)
 					}
 					n := done.Add(1)
 					proc.SetDone(n)

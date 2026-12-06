@@ -48,7 +48,7 @@
     img.loading = 'lazy';
     img.decoding = 'async';
     img.alt = '';
-    img.src = '/thumb/' + item.id;
+    img.src = '/thumb/' + item.id + '?v=' + item.v;
     a.appendChild(img);
 
     if (item.video) {

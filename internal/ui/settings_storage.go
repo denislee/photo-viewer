@@ -16,15 +16,24 @@ type storageSection struct {
 	host *SettingsView
 
 	emptyTrashBtn widget.Clickable
+	clearThumbBtn widget.Clickable
 
 	mu       sync.Mutex
 	trashMsg string
+	thumbMsg string
 }
 
 func (s *storageSection) id() string { return "storage" }
 
 func (s *storageSection) show(Config) {
 	s.setTrashMsg(s.trashStatus())
+	s.setThumbMsg("Thumbnails are kept across Rebuild and regenerated when a file changes")
+}
+
+func (s *storageSection) setThumbMsg(msg string) {
+	s.mu.Lock()
+	s.thumbMsg = msg
+	s.mu.Unlock()
 }
 
 func (s *storageSection) setTrashMsg(msg string) {
@@ -65,8 +74,19 @@ func (s *storageSection) layout(gtx layout.Context, th *Theme) layout.Dimensions
 			s.host.redraw()
 		})
 	}
+	if s.clearThumbBtn.Clicked(gtx) {
+		s.setThumbMsg("Clearing thumbnail cache...")
+		ctrl.ClearThumbnailCache(func(err error) {
+			if err != nil {
+				s.setThumbMsg(fmt.Sprintf("Clear thumbnail cache failed: %v", err))
+			} else {
+				s.setThumbMsg("Thumbnail cache cleared; thumbnails regenerate as they are shown")
+			}
+			s.host.redraw()
+		})
+	}
 	s.mu.Lock()
-	msg := s.trashMsg
+	msg, thumbMsg := s.trashMsg, s.thumbMsg
 	s.mu.Unlock()
 
 	indexPath, cacheDir, trashDir := ctrl.StoragePaths()
@@ -75,6 +95,8 @@ func (s *storageSection) layout(gtx layout.Context, th *Theme) layout.Dimensions
 			"Deleted files go to the trash first, so they can be restored until it is emptied.")),
 		vspace(8),
 		layout.Rigid(statusLine(th, msg, &s.emptyTrashBtn, "Empty Trash")),
+		vspace(6),
+		layout.Rigid(statusLine(th, thumbMsg, &s.clearThumbBtn, "Clear thumbnail cache")),
 		vspace(10),
 		layout.Rigid(subHeader(th, "Locations")),
 		vspace(2),

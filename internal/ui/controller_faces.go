@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -374,18 +373,18 @@ func (c *Controller) detectFaces(parent context.Context) bool {
 			return false
 		}
 		proc.SetStatus("Faces: " + strconv.Itoa(n) + " / " + strconv.Itoa(len(cands)) + " photos")
-		thumb, err := c.store.Path(e)
+		// Background priority: on-screen grid cells generate ahead of the
+		// pass (TC-08). PathInfo hands back the stat it already did (TC-12).
+		thumb, info, err := c.store.PathInfo(e, cache.PrioBackground)
 		if err == nil && thumb != "" {
-			if info, err := os.Stat(thumb); err == nil {
-				// Blocking submit: this goroutine is the pass, so back-pressure
-				// paces it to the workers instead of dropping jobs.
-				// false also means "already fresh": only a disabled
-				// pipeline ends the pass.
-				if p.SubmitBlocking(ctx, face.Job{Entry: e, ThumbPath: thumb, ThumbMod: info.ModTime().Unix()}) {
-					sent++
-				} else if ctx.Err() == nil && !p.Enabled() {
-					return false
-				}
+			// Blocking submit: this goroutine is the pass, so back-pressure
+			// paces it to the workers instead of dropping jobs.
+			// false also means "already fresh": only a disabled
+			// pipeline ends the pass.
+			if p.SubmitBlocking(ctx, face.Job{Entry: e, ThumbPath: thumb, ThumbMod: info.ModTime().Unix()}) {
+				sent++
+			} else if ctx.Err() == nil && !p.Enabled() {
+				return false
 			}
 		}
 		checked = n + 1

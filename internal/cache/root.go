@@ -17,13 +17,44 @@ const (
 // CacheDir returns the directory where thumbnails and other generated files
 // for an explicitly chosen library (--root) are written: <libraryRoot>/
 // .photo-viewer-cache, so the cache travels with the library. Falls back to
-// the per-user cache dir when the library root is not writable.
+// the library's own directory in the per-user cache when the library root is
+// not writable (see LibraryCacheDir).
 func CacheDir(libraryRoot string) (string, error) {
 	candidate := filepath.Join(libraryRoot, cacheDirName)
 	if writable(candidate) {
 		return candidate, nil
 	}
-	return UserCacheDir()
+	_, dir, err := LibraryCacheDir(libraryRoot)
+	return dir, err
+}
+
+// libDirPrefix names a library's directory inside the per-user cache.
+const libDirPrefix = "lib-"
+
+// LibraryCacheDir returns (creating it if needed) libraryRoot's own cache
+// directory inside the per-user cache, lib-<hash>, next to its index-<hash>.db
+// (the same hash), together with the per-user cache dir itself (base).
+// Libraries used to share base's thumbs/, display/, hls/ and faces/, so a
+// Rebuild of one wiped every other library's thumbnails and no orphan sweep
+// could tell whose files were whose (TC-01). AdoptSharedRenditions moves a
+// library's files out of the old shared directories once.
+func LibraryCacheDir(libraryRoot string) (base, dir string, err error) {
+	base, err = UserCacheDir()
+	if err != nil {
+		return "", "", err
+	}
+	dir = filepath.Join(base, libDirPrefix+libraryHash(libraryRoot))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", err
+	}
+	return base, dir, nil
+}
+
+// libraryHash is the per-library name component of the user-cache index and
+// cache directory.
+func libraryHash(libraryRoot string) string {
+	sum := sha1.Sum([]byte(libraryRoot))
+	return fmt.Sprintf("%x", sum[:8])
 }
 
 // UserCacheDir returns (creating it if needed) this computer's per-user cache
@@ -47,28 +78,30 @@ func UserCacheDir() (string, error) {
 // user cache dir when the root is read-only.
 //
 // Without it (the library defaulted to the working directory) nothing is
-// written into the library: the cache is the user cache dir and the index is
-// index-<hash>.db inside it. An index that already exists at
+// written into the library: the index is index-<hash>.db in the user cache dir
+// and the cache is that library's lib-<hash> directory next to it. An index that already exists at
 // <root>/.photo-viewer.db is still used, since it holds favorites and other
 // user data that would otherwise silently vanish.
 func Locate(libraryRoot string, inRoot bool) (cacheDir, dbPath string, err error) {
 	if inRoot {
-		cacheDir, err = CacheDir(libraryRoot)
-		if err != nil {
-			return "", "", err
+		candidate := filepath.Join(libraryRoot, cacheDirName)
+		if writable(candidate) {
+			// IndexPath probes the root itself: a writable cache dir does not
+			// prove the root writable (it may predate a read-only remount).
+			return candidate, IndexPath(libraryRoot, candidate), nil
 		}
-		// IndexPath probes the root itself: a writable cache dir does not
-		// prove the root writable (it may predate a read-only remount).
-		return cacheDir, IndexPath(libraryRoot, cacheDir), nil
 	}
-	cacheDir, err = UserCacheDir()
+	base, dir, err := LibraryCacheDir(libraryRoot)
 	if err != nil {
 		return "", "", err
 	}
-	if local := filepath.Join(libraryRoot, dbFileName); fileExists(local) {
-		return cacheDir, local, nil
+	if inRoot {
+		return dir, IndexPath(libraryRoot, base), nil
 	}
-	return cacheDir, hashedIndexPath(libraryRoot, cacheDir), nil
+	if local := filepath.Join(libraryRoot, dbFileName); fileExists(local) {
+		return dir, local, nil
+	}
+	return dir, hashedIndexPath(libraryRoot, base), nil
 }
 
 func fileExists(p string) bool {
@@ -98,8 +131,7 @@ func IndexPath(libraryRoot, cacheDir string) string {
 
 // hashedIndexPath is the index location inside cacheDir, unique per library.
 func hashedIndexPath(libraryRoot, cacheDir string) string {
-	sum := sha1.Sum([]byte(libraryRoot))
-	return filepath.Join(cacheDir, fmt.Sprintf("index-%x.db", sum[:8]))
+	return filepath.Join(cacheDir, "index-"+libraryHash(libraryRoot)+".db")
 }
 
 func writable(dir string) bool {

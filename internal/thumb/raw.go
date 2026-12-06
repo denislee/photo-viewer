@@ -157,11 +157,23 @@ func loadRAWPreview(ctx context.Context, src string) (data []byte, orientation i
 	// -stay_open daemon (T5-05). When the probe can't classify the file (daemon
 	// missing, unusual layout) it returns nil and we fall back to trying every
 	// tag, so no format regresses.
-	candidates, orientation := probeRAWPreview(src, tags)
+	candidates, orientation, ranges := probeRAWPreview(src, tags)
 	if len(candidates) == 0 {
 		candidates = tags
 	}
 	for _, tag := range candidates {
+		// TC-09: the probe also reported where the preview sits in the file,
+		// so read it straight from there — no second daemon round trip and no
+		// temp file the size of the preview. readPreviewRange validates the
+		// bytes as a complete JPEG; anything else takes the -b path below.
+		if r, ok := ranges[tag]; ok {
+			if b, err := readPreviewRange(src, r); err == nil {
+				if orientation == 0 {
+					orientation = imgorient.ReadOrientation(src)
+				}
+				return b, orientation, nil
+			}
+		}
 		b, err := extractEmbedded(ctx, src, "-"+tag)
 		if err == nil && len(b) > 0 {
 			// Quick check: is this actually an image?
@@ -177,48 +189,130 @@ func loadRAWPreview(ctx context.Context, src string) (data []byte, orientation i
 	return nil, 0, errors.New("no embedded preview found")
 }
 
+// previewRange is where an embedded preview's bytes sit in the file, as
+// exiftool reports it.
+type previewRange struct {
+	start, length int64
+}
+
+// previewOffsetTags maps a preview tag to the exiftool tags reporting its
+// absolute file offset and length. PreviewTIFF has none: it is not a JPEG.
+var previewOffsetTags = map[string][2]string{
+	"PreviewImage":   {"PreviewImageStart", "PreviewImageLength"},
+	"JpgFromRaw":     {"JpgFromRawStart", "JpgFromRawLength"},
+	"ThumbnailImage": {"ThumbnailOffset", "ThumbnailLength"},
+	"OtherImage":     {"OtherImageStart", "OtherImageLength"},
+}
+
 // probeRAWPreview returns the subset of candidate preview tags that src
 // actually contains, preserving the caller's priority order, plus the file's
-// EXIF Orientation (0 when it has none, or an out-of-range value). It issues a
-// single textual exiftool read through the shared -stay_open daemon (no per-tag
-// fork): with "-S", a present binary tag prints "TagName: (Binary data N bytes
-// ...)" while absent tags print nothing, and "-Orientation#" prints
-// "Orientation: <n>" when the tag exists. Returns (nil, 0) on any error so the
-// caller can fall back to trying every tag and reading the orientation itself.
-func probeRAWPreview(src string, candidates []string) (present []string, orientation int) {
-	args := make([]string, 0, len(candidates)+3)
+// EXIF Orientation (0 when it has none, or an out-of-range value) and, per
+// present tag, where its bytes sit in the file when exiftool reports that
+// (TC-09). It issues a single textual exiftool read through the shared
+// -stay_open daemon (no per-tag fork): with "-S", a present binary tag prints
+// "TagName: (Binary data N bytes ...)" while absent tags print nothing,
+// "-Orientation#" prints "Orientation: <n>" when the tag exists, and the "#"
+// offset/length tags print plain numbers. Returns (nil, 0, nil) on any error
+// so the caller can fall back to trying every tag and reading the orientation
+// itself.
+func probeRAWPreview(src string, candidates []string) (present []string, orientation int, ranges map[string]previewRange) {
+	args := make([]string, 0, 3*len(candidates)+3)
 	args = append(args, "-S")
 	for _, t := range candidates {
 		args = append(args, "-"+t)
 	}
+	for _, t := range candidates {
+		if o, ok := previewOffsetTags[t]; ok {
+			args = append(args, "-"+o[0]+"#", "-"+o[1]+"#")
+		}
+	}
 	args = append(args, "-Orientation#", src)
 	out, err := scan.RunExiftool(args...)
 	if err != nil {
-		return nil, 0
+		return nil, 0, nil
 	}
+	present, orientation, ranges = parseRAWProbe(string(out), candidates)
+	return present, orientation, ranges
+}
+
+// parseRAWProbe parses probeRAWPreview's exiftool output.
+func parseRAWProbe(out string, candidates []string) (present []string, orientation int, ranges map[string]previewRange) {
 	found := make(map[string]bool, len(candidates))
-	for line := range strings.SplitSeq(string(out), "\n") {
+	nums := map[string]int64{}
+	for line := range strings.SplitSeq(out, "\n") {
 		tag, value, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
 		}
-		tag = strings.TrimSpace(tag)
+		tag, value = strings.TrimSpace(tag), strings.TrimSpace(value)
 		// The orientation is not a preview candidate: it reports a value, not
 		// the presence of a binary preview, so keep it out of the tag set.
 		if tag == "Orientation" {
-			if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && n >= 1 && n <= 8 {
+			if n, err := strconv.Atoi(value); err == nil && n >= 1 && n <= 8 {
 				orientation = n
 			}
+			continue
+		}
+		if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+			nums[tag] = n
 			continue
 		}
 		found[tag] = true
 	}
 	for _, t := range candidates {
-		if found[t] {
-			present = append(present, t)
+		if !found[t] {
+			continue
+		}
+		present = append(present, t)
+		if o, ok := previewOffsetTags[t]; ok {
+			start, sok := nums[o[0]]
+			length, lok := nums[o[1]]
+			if sok && lok && start > 0 && length > 0 {
+				if ranges == nil {
+					ranges = map[string]previewRange{}
+				}
+				ranges[t] = previewRange{start, length}
+			}
 		}
 	}
-	return present, orientation
+	return present, orientation, ranges
+}
+
+// maxPreviewBytes bounds a preview read by offset; the largest camera
+// previews (full-size JpgFromRaw of a 100 MP sensor) stay well below it.
+const maxPreviewBytes = 64 << 20
+
+// errBadPreviewRange is readPreviewRange's "not a JPEG at that offset".
+var errBadPreviewRange = errors.New("raw: no complete JPEG at the reported preview offset")
+
+// readPreviewRange preads r from src and returns it if it is a complete JPEG
+// (SOI at the start, EOI at the end, ignoring trailing zero padding). Some
+// formats report offsets relative to an inner structure rather than the file;
+// those fail the check and take the exiftool -b path instead.
+func readPreviewRange(src string, r previewRange) ([]byte, error) {
+	if r.length < 4 || r.length > maxPreviewBytes {
+		return nil, errBadPreviewRange
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b := make([]byte, r.length)
+	if _, err := f.ReadAt(b, r.start); err != nil {
+		return nil, errBadPreviewRange
+	}
+	if !jpegturbo.IsJPEG(b) {
+		return nil, errBadPreviewRange
+	}
+	end := len(b)
+	for end > 2 && b[end-1] == 0 && len(b)-end < 64 {
+		end--
+	}
+	if end < 4 || b[end-2] != 0xFF || b[end-1] != 0xD9 {
+		return nil, errBadPreviewRange
+	}
+	return b[:end], nil
 }
 
 // extractEmbedded returns the bytes of one embedded tag (tag carries its own

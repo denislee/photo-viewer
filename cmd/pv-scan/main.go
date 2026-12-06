@@ -14,6 +14,7 @@ import (
 
 	"github.com/dns/photo-viewer/internal/cache"
 	"github.com/dns/photo-viewer/internal/cliutil"
+	"github.com/dns/photo-viewer/internal/format"
 	"github.com/dns/photo-viewer/internal/scan"
 )
 
@@ -64,25 +65,9 @@ func main() {
 	// index saved (S-23). A second Ctrl-C force-quits.
 	ctx := cliutil.InterruptContext()
 
-	prog := &progress{out: os.Stdout, verbose: *verbose, every: progressEvery}
+	cache.PrepareCache(ctx, idx, store, absRoot)
 
-	// Thumb worker pool, hoisted out of the batch loop so it is created once
-	// for the whole run instead of per 256-file batch. Workers generate the
-	// thumbnail and record progress.
-	workers := store.WarmUpConcurrency()
-	thumbJobs := make(chan cache.Entry, workers)
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for e := range thumbJobs {
-				if ctx.Err() != nil {
-					continue // interrupted: drain without generating
-				}
-				p, perr := store.Path(e)
-				prog.record(e.Path, p, perr)
-			}
-		})
-	}
+	prog := &progress{out: os.Stdout, verbose: *verbose, every: progressEvery}
 
 	opts := scan.WalkOptions{
 		// Skip re-forking ffprobe for videos whose duration is already
@@ -93,17 +78,19 @@ func main() {
 		},
 	}
 
+	// Walk and reconcile first, generate afterwards: moves made outside the
+	// app (pv-organize, a file manager) can only be recognised once both the
+	// old and the new row are indexed, and relinking their renditions before
+	// the thumbnail pass saves regenerating them (TC-11).
+	var walked []cache.Entry
 	var batch []scan.Result
 	flushBatch := func() {
 		if len(batch) == 0 {
 			return
 		}
-		for _, e := range idx.ReconcileBatch(batch) {
-			thumbJobs <- e
-		}
+		walked = append(walked, idx.ReconcileBatch(batch)...)
 		batch = batch[:0]
 	}
-
 	for r := range scan.WalkWith(ctx, absRoot, opts) {
 		batch = append(batch, r)
 		if len(batch) >= batchSize {
@@ -112,7 +99,36 @@ func main() {
 	}
 	flushBatch()
 
-	// No more entries: let the thumb workers drain, then finalise the index.
+	exists := func(p string) bool {
+		_, err := os.Lstat(p)
+		return err == nil
+	}
+	if ctx.Err() == nil {
+		if n, err := cache.RelinkMovedThumbs(idx, store, exists); err != nil {
+			log.Printf("pv-scan: relink thumbnails: %v", err)
+		} else if n > 0 {
+			fmt.Printf("thumbnails: relinked %d moved file(s)\n", n)
+		}
+	}
+
+	// Thumb worker pool. Workers generate the thumbnail and record progress.
+	workers := store.WarmUpConcurrency()
+	thumbJobs := make(chan cache.Entry, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for e := range thumbJobs {
+				if ctx.Err() != nil {
+					continue // interrupted: drain without generating
+				}
+				p, perr := store.PathBackground(e)
+				prog.record(e.Path, p, perr)
+			}
+		})
+	}
+	for _, e := range walked {
+		thumbJobs <- e
+	}
 	close(thumbJobs)
 	wg.Wait()
 	fmt.Println(prog.line())
@@ -126,13 +142,19 @@ func main() {
 	// against a quiet database.
 	defer closeIndex(idx)
 
-	if n, err := idx.RelinkMovedFavorites(func(p string) bool {
-		_, err := os.Lstat(p)
-		return err == nil
-	}); err != nil {
+	if n, err := idx.RelinkMovedFavorites(exists); err != nil {
 		log.Printf("pv-scan: relink favorites: %v", err)
 	} else if n > 0 {
 		fmt.Printf("favorites: relinked %d moved file(s)\n", n)
+	}
+	// Reclaim renditions no indexed row refers to any more (TC-03).
+	trashDir, _ := cache.TrashDir(absRoot, cacheDir)
+	if res, err := cache.SweepOrphans(ctx, idx, store, trashDir); err != nil {
+		if !errors.Is(err, cache.ErrNoLiveRows) {
+			log.Printf("pv-scan: sweep orphaned renditions: %v", err)
+		}
+	} else if res.Files > 0 {
+		fmt.Printf("cache: removed %d orphaned rendition(s), %s\n", res.Files, format.Bytes(res.Bytes))
 	}
 
 	fmt.Println("faces: detected by the photo-viewer GUI (People), not pv-scan")

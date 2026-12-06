@@ -45,9 +45,16 @@ var (
 )
 
 // ScaleCatmullRom scales the sr region of src into the dr region of dst with
-// CatmullRom, reusing a cached scaler for the given size combination. It draws
-// exactly what draw.CatmullRom.Scale(dst, dr, src, sr, draw.Src, nil) would.
+// CatmullRom. An *image.RGBA source (everything libjpeg-turbo decodes) takes
+// the fixed-point resampler (TC-06), which matches
+// draw.CatmullRom.Scale(dst, dr, src, sr, draw.Src, nil) within ±1 per
+// channel at several times the speed; any other source type goes through
+// x/image/draw, reusing a cached scaler for the given size combination.
 func ScaleCatmullRom(dst *image.RGBA, dr image.Rectangle, src image.Image, sr image.Rectangle) {
+	if rgba, ok := src.(*image.RGBA); ok && sr.In(rgba.Rect) && dr.In(dst.Rect) {
+		resampleRGBA(dst, dr, rgba, sr)
+		return
+	}
 	key := scalerKey{dw: dr.Dx(), dh: dr.Dy(), sw: sr.Dx(), sh: sr.Dy()}
 	scalerMu.Lock()
 	scaler, ok := scalers[key]

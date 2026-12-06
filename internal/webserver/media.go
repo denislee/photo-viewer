@@ -5,6 +5,7 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/dns/photo-viewer/internal/cache"
@@ -41,7 +42,8 @@ func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	etag := mtimeETag(e)
-	if notModified(w, r, etag, thumbCacheControl) {
+	cc := versionedCacheControl(r, e, thumbCacheControl)
+	if notModified(w, r, etag, cc) {
 		return
 	}
 	thumbPath, err := s.store.Path(e)
@@ -49,7 +51,7 @@ func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "thumbnail unavailable", http.StatusInternalServerError)
 		return
 	}
-	serveVersioned(w, r, thumbPath, "image/jpeg", thumbCacheControl, etag)
+	serveVersioned(w, r, thumbPath, "image/jpeg", cc, etag)
 }
 
 // handleMedia serves the original media file for /media/<id>. Uses
@@ -85,12 +87,36 @@ var displayPassThroughExts = map[string]bool{
 // JPEGs.
 const displayPassThroughMaxBytes = 3 << 20
 
-// thumbCacheControl is handleThumb's Cache-Control. Cacheable for a day but no
-// longer "immutable": immutable told browsers to skip revalidation entirely
-// within max-age, which — combined with the static ETag — is what pinned stale
-// thumbs. Dropping it lets a reload revalidate against the mtime-keyed ETag and
-// pick up edits.
-const thumbCacheControl = "public, max-age=86400"
+// thumbCacheControl is handleThumb's Cache-Control for an unversioned URL.
+// Cacheable for a day and revalidated against the mtime-keyed ETag, so a
+// reload picks up edits. "private", not "public": the server sits behind
+// basic auth and serves personal photos, so no shared cache may keep them
+// (TC-10).
+const thumbCacheControl = "private, max-age=86400"
+
+// immutableCacheControl is served for a versioned URL (/thumb/<id>?v=<mtime>)
+// whose version matches the entry: those bytes can never change under that
+// URL — an edit changes the mtime, so the page links a new URL — so the
+// browser keeps them a year without revalidating, instead of one 304 round
+// trip per cell per day (TC-10).
+const immutableCacheControl = "private, max-age=31536000, immutable"
+
+// versionedCacheControl picks immutableCacheControl when the request carries
+// the entry's current version (?v=<mtime unix>), and fallback otherwise: an
+// unversioned URL, or a stale page linking an older version, keeps the
+// revalidating ETag flow.
+func versionedCacheControl(r *http.Request, e cache.Entry, fallback string) string {
+	if v := r.URL.Query().Get("v"); v != "" && v == strconv.FormatInt(e.ModTime.Unix(), 10) {
+		return immutableCacheControl
+	}
+	return fallback
+}
+
+// versionedURL is route + id with the entry's version, the form pages link so
+// responses can be cached as immutable (TC-10).
+func versionedURL(route string, e cache.Entry) string {
+	return route + e.ThumbID + "?v=" + strconv.FormatInt(e.ModTime.Unix(), 10)
+}
 
 // displayCacheControl matches handleThumb's: cacheable for a day but revalidated
 // against the mtime-keyed ETag, so an in-place source edit is picked up.
@@ -167,7 +193,8 @@ func (s *Server) handleDisplay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	etag := mtimeETag(e)
-	if notModified(w, r, etag, displayCacheControl) {
+	cc := versionedCacheControl(r, e, displayCacheControl)
+	if notModified(w, r, etag, cc) {
 		return
 	}
 
@@ -177,7 +204,7 @@ func (s *Server) handleDisplay(w http.ResponseWriter, r *http.Request) {
 	// (a RAW would still be un-renderable, but there's nothing better to serve).
 	ext := strings.ToLower(filepath.Ext(e.Path))
 	if s.display == nil || (displayPassThroughExts[ext] && e.Size < displayPassThroughMaxBytes) {
-		serveVersioned(w, r, e.Path, mimeFor(e.Path), displayCacheControl, etag)
+		serveVersioned(w, r, e.Path, mimeFor(e.Path), cc, etag)
 		return
 	}
 
@@ -186,7 +213,7 @@ func (s *Server) handleDisplay(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "display rendition unavailable", http.StatusInternalServerError)
 		return
 	}
-	serveVersioned(w, r, renditionPath, "image/jpeg", displayCacheControl, etag)
+	serveVersioned(w, r, renditionPath, "image/jpeg", cc, etag)
 }
 
 // needsHLS reports whether a video's container should be served via the

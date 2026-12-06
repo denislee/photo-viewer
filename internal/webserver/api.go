@@ -30,6 +30,7 @@ import (
 // 100k-photo libraries will fetch this hundreds of times per session.
 type cellJSON struct {
 	ID       string `json:"id"`       // ThumbID — drives /thumb/<id> and /view/<id>
+	V        int64  `json:"v"`        // source mtime: the /thumb/<id>?v= version (TC-10)
 	Name     string `json:"name"`     // basename for the caption + img alt
 	Video    bool   `json:"video"`    // adds the "video" badge in the corner
 	Favorite bool   `json:"favorite"` // toggles the star badge
@@ -82,6 +83,7 @@ func (s *Server) handleAPIPage(w http.ResponseWriter, r *http.Request) {
 	for _, e := range entries {
 		items = append(items, cellJSON{
 			ID:       e.ThumbID,
+			V:        e.ModTime.Unix(),
 			Name:     filepath.Base(e.Path),
 			Video:    e.Type == scan.TypeVideo,
 			Favorite: e.Favorite,

@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	_ "image/jpeg"
+	"image/jpeg"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -78,6 +79,17 @@ func HEIC(ctx context.Context, src, dst string, size int) error {
 // has no stream group and needs -vf instead, and older ffmpeg rejects `g:` —
 // both fall through to -vf (T5-01).
 func heicViaFfmpeg(ctx context.Context, src, dst string, size int) error {
+	// The embedded thumbnail (320×240 on an iPhone) is enough for any tier it
+	// covers, and decoding it skips the 48-tile grid: 43 vs 99 ms on a 12 MP
+	// file (TC-05). Any doubt — no thumbnail, an item layout the stream model
+	// doesn't cover, an output of the wrong shape — falls through to the grid.
+	if th, err := readHEIFThumb(src); err == nil && size <= max(th.w, th.h) {
+		if err := heicThumbViaFfmpeg(ctx, src, dst, size, th); err == nil {
+			return nil
+		} else if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+	}
 	gridFilter := []string{"-filter_complex", "[0:g:0]" + ffmpegScaleFilter(size)}
 	err := runFfmpegThumbFilter(ctx, dst, gridFilter, nil, "-i", src)
 	if err == nil {
@@ -94,6 +106,39 @@ func heicViaFfmpeg(ctx context.Context, src, dst string, size int) error {
 		return err
 	}
 	return imageViaFfmpeg(ctx, src, dst, size)
+}
+
+// heicThumbViaFfmpeg thumbnails a HEIC from its embedded thumbnail item,
+// mapping the ffmpeg stream readHEIFThumb found. The output's shape is
+// checked against the item's: a stream model that picked the wrong stream
+// must not leave a wrong thumbnail behind.
+func heicThumbViaFfmpeg(ctx context.Context, src, dst string, size int, th heifThumb) error {
+	args := []string{"-vf", ffmpegScaleFilter(size), "-map", "0:" + strconv.Itoa(th.stream)}
+	if err := runFfmpegThumbFilter(ctx, dst, args, nil, "-i", src); err != nil {
+		return err
+	}
+	f, err := os.Open(dst)
+	if err != nil {
+		return err
+	}
+	cfg, err := jpeg.DecodeConfig(f)
+	f.Close()
+	long, short := max(th.w, th.h), min(th.w, th.h)
+	gotLong, gotShort := max(cfg.Width, cfg.Height), min(cfg.Width, cfg.Height)
+	want := min(size, long)
+	// ffmpeg rounds the short edge to even (-2), so allow 2 px there.
+	if err != nil || gotLong != want || absInt(gotShort-short*want/long) > 2 {
+		os.Remove(dst)
+		return fmt.Errorf("heic thumbnail stream %d gave %dx%d, want ~%d on the long edge of a %dx%d item", th.stream, cfg.Width, cfg.Height, want, th.w, th.h)
+	}
+	return nil
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // IsStreamSpecifierError reports whether an ffmpeg error says the `[0:g:0]`

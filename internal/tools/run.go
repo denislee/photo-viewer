@@ -7,6 +7,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 )
 
 // Error is a failed external-tool run: the tool's name, its trimmed stderr, and
@@ -36,6 +37,9 @@ func (e *Error) Unwrap() error { return e.Err }
 // returns its stdout. stderr is captured; a failed run returns the stdout so
 // far and a *Error.
 func Run(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
+	if h := runHook.Load(); h != nil {
+		(*h)(name, args)
+	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	if stdin != nil {
 		cmd.Stdin = stdin
@@ -47,4 +51,15 @@ func Run(ctx context.Context, stdin io.Reader, name string, args ...string) ([]b
 		return out.Bytes(), &Error{Name: name, Stderr: strings.TrimSpace(stderr.String()), Err: err}
 	}
 	return out.Bytes(), nil
+}
+
+// runHook observes every Run before it starts; nil in production.
+var runHook atomic.Pointer[func(name string, args []string)]
+
+// SetRunHook installs fn to observe every Run (name and arguments) and returns
+// a function that removes it. It is a test seam: tests elsewhere use it to
+// count forks of a tool (TC-04) or check the arguments one was given (TC-05).
+func SetRunHook(fn func(name string, args []string)) (restore func()) {
+	runHook.Store(&fn)
+	return func() { runHook.Store(nil) }
 }

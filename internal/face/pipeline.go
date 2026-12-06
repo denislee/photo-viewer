@@ -87,6 +87,13 @@ type Pipeline struct {
 	// successfully writes faces.
 	freshnessMu sync.RWMutex
 	freshness   map[string]int64
+	// pending holds the (path → thumb mtime) of jobs accepted into the queue
+	// and not yet processed, guarded by freshnessMu. acceptJob refuses an
+	// identical job while it is pending: a pass that ends while workers are
+	// still on its last jobs, followed at once by another pass (Recheck, a
+	// scan), would otherwise queue them a second time and detect twice.
+	// Reset by Start, since jobs left in an old queue are never processed.
+	pending map[string]int64
 }
 
 // NewPipeline returns a pipeline. If pv-face-detect is missing, the pipeline
@@ -136,6 +143,9 @@ func (p *Pipeline) Start(parent context.Context) {
 	n := min(max(runtime.NumCPU(), 2), maxWorkers)
 	jobs := make(chan Job, n*4)
 	quit := make(chan struct{})
+	p.freshnessMu.Lock()
+	p.pending = nil
+	p.freshnessMu.Unlock()
 	p.jobs = jobs
 	p.quit = quit
 	p.liveWorkers.Store(int32(n))
@@ -190,6 +200,7 @@ func (p *Pipeline) Submit(j Job) {
 	case jobs <- j:
 	default:
 		// queue full; drop. The next directory open will re-submit.
+		p.unmarkPending(j)
 	}
 }
 
@@ -212,15 +223,42 @@ func (p *Pipeline) SubmitBlocking(ctx context.Context, j Job) bool {
 	for {
 		select {
 		case <-ctx.Done():
+			p.unmarkPending(j)
 			return false
 		case jobs <- j:
 			return true
 		case <-ticker.C:
 			if p.liveWorkers.Load() <= 0 {
+				p.unmarkPending(j)
 				return false
 			}
 		}
 	}
+}
+
+// markPending records j as queued unless an identical job already is; it
+// reports whether j may be queued. Marked before the send, so a worker that
+// finishes j at once can't have its unmark overtaken by the mark.
+func (p *Pipeline) markPending(j Job) bool {
+	p.freshnessMu.Lock()
+	defer p.freshnessMu.Unlock()
+	if mt, ok := p.pending[j.Entry.Path]; ok && mt == j.ThumbMod {
+		return false
+	}
+	if p.pending == nil {
+		p.pending = map[string]int64{}
+	}
+	p.pending[j.Entry.Path] = j.ThumbMod
+	return true
+}
+
+// unmarkPending drops j's pending mark (processed, dropped, or abandoned).
+func (p *Pipeline) unmarkPending(j Job) {
+	p.freshnessMu.Lock()
+	if mt, ok := p.pending[j.Entry.Path]; ok && mt == j.ThumbMod {
+		delete(p.pending, j.Entry.Path)
+	}
+	p.freshnessMu.Unlock()
 }
 
 // Candidate reports whether a media type is eligible for face detection:
@@ -255,6 +293,10 @@ func (p *Pipeline) acceptJob(j Job) (chan Job, bool) {
 	// blocking SubmitBlocking returns instead of parking forever (the failure
 	// mode when every worker's spawnDaemon failed).
 	if p.liveWorkers.Load() <= 0 {
+		return nil, false
+	}
+	// Already queued or being detected: the same work is in flight.
+	if !p.markPending(j) {
 		return nil, false
 	}
 	return jobs, true
@@ -371,6 +413,7 @@ func (p *Pipeline) drain(ctx context.Context, d *daemon, jobs <-chan Job) {
 // transport error), signalling the worker to respawn it; a per-image skip, a
 // successful write, or an already-fresh path all return true (daemon healthy).
 func (p *Pipeline) process(ctx context.Context, d *daemon, j Job) (daemonOK bool) {
+	defer p.unmarkPending(j)
 	// Re-check inside the worker — another worker may have handled this
 	// path in the interim (e.g. a re-submit from a refresh).
 	if p.hasFreshCached(j.Entry.Path, j.ThumbMod) {

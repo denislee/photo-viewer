@@ -1,6 +1,7 @@
 package thumb
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"image"
@@ -53,7 +54,7 @@ func TestPresentPreviewTags(t *testing.T) {
 	}
 
 	tags := []string{"PreviewImage", "JpgFromRaw", "ThumbnailImage", "PreviewTIFF", "OtherImage"}
-	got, _ := probeRAWPreview(src, tags)
+	got, _, _ := probeRAWPreview(src, tags)
 	want := []string{"ThumbnailImage"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("probeRAWPreview = %v, want %v", got, want)
@@ -63,7 +64,7 @@ func TestPresentPreviewTags(t *testing.T) {
 	// back to trying every tag).
 	plain := filepath.Join(dir, "plain.jpg")
 	writeJPEG(t, plain, color.RGBA{5, 5, 5, 255})
-	if got, _ := probeRAWPreview(plain, tags); len(got) != 0 {
+	if got, _, _ := probeRAWPreview(plain, tags); len(got) != 0 {
 		t.Errorf("probeRAWPreview(plain) = %v, want empty", got)
 	}
 }
@@ -89,5 +90,65 @@ func TestExtractEmbeddedCapturesStderr(t *testing.T) {
 	// second, one-shot exiftool for its stderr.
 	if !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("error should say the file does not exist, got: %v", err)
+	}
+}
+
+// TestPreviewByOffset covers TC-09: the probe reports where the embedded
+// preview sits, and preading that range yields exactly the bytes
+// "exiftool -b" extracts, without a second daemon round trip or a temp file.
+func TestPreviewByOffset(t *testing.T) {
+	if _, err := exec.LookPath("exiftool"); err != nil {
+		t.Skip("exiftool not installed")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "photo.jpg")
+	thumbSrc := filepath.Join(dir, "thumb.jpg")
+	writeJPEG(t, src, color.RGBA{10, 20, 30, 255})
+	writeJPEG(t, thumbSrc, color.RGBA{90, 90, 90, 255})
+	if out, err := exec.Command("exiftool", "-overwrite_original", "-ThumbnailImage<="+thumbSrc, src).CombinedOutput(); err != nil {
+		t.Fatalf("exiftool embed: %v: %s", err, out)
+	}
+	tags := []string{"PreviewImage", "JpgFromRaw", "ThumbnailImage", "PreviewTIFF", "OtherImage"}
+	_, _, ranges := probeRAWPreview(src, tags)
+	r, ok := ranges["ThumbnailImage"]
+	if !ok {
+		t.Fatalf("probe reported no ThumbnailImage range: %v", ranges)
+	}
+	got, err := readPreviewRange(src, r)
+	if err != nil {
+		t.Fatalf("readPreviewRange: %v", err)
+	}
+	want, err := exec.Command("exiftool", "-b", "-ThumbnailImage", src).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("preview by offset (%d bytes) differs from exiftool -b (%d bytes)", len(got), len(want))
+	}
+
+	// An offset that does not land on a complete JPEG is rejected, so the
+	// caller falls back to exiftool -b.
+	if _, err := readPreviewRange(src, previewRange{r.start + 1, r.length}); err == nil {
+		t.Error("a misaligned range was accepted")
+	}
+}
+
+// TestParseRAWProbeWithoutOffsets is TC-09's negative control: probe output
+// without the Start/Length lines yields the present tags but no ranges, so
+// loadRAWPreview takes the exiftool -b path.
+func TestParseRAWProbeWithoutOffsets(t *testing.T) {
+	tags := []string{"PreviewImage", "ThumbnailImage"}
+	with := "PreviewImage: (Binary data 123 bytes, use -b option to extract)\nPreviewImageStart: 4096\nPreviewImageLength: 123\nOrientation: 6\n"
+	present, orient, ranges := parseRAWProbe(with, tags)
+	if !reflect.DeepEqual(present, []string{"PreviewImage"}) || orient != 6 {
+		t.Fatalf("parse = %v, %d", present, orient)
+	}
+	if ranges["PreviewImage"] != (previewRange{4096, 123}) {
+		t.Fatalf("ranges = %v", ranges)
+	}
+	without := "PreviewImage: (Binary data 123 bytes, use -b option to extract)\nOrientation: 6\n"
+	present, _, ranges = parseRAWProbe(without, tags)
+	if !reflect.DeepEqual(present, []string{"PreviewImage"}) || len(ranges) != 0 {
+		t.Fatalf("without offsets: present %v, ranges %v; want the tag and no range", present, ranges)
 	}
 }

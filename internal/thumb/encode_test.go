@@ -45,28 +45,141 @@ func TestEncodeJPEGDecodes(t *testing.T) {
 	}
 }
 
+// randomRGBA returns an opaque w×h image of random pixels.
+func randomRGBA(seed int64, w, h int) *image.RGBA {
+	rng := rand.New(rand.NewSource(seed))
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for i := range img.Pix {
+		img.Pix[i] = uint8(rng.Intn(256))
+	}
+	for i := 3; i < len(img.Pix); i += 4 {
+		img.Pix[i] = 0xff
+	}
+	return img
+}
+
+// maxChannelDiff returns the largest per-channel difference of two equally
+// sized images.
+func maxChannelDiff(a, b *image.RGBA) int {
+	m := 0
+	for i := range a.Pix {
+		d := int(a.Pix[i]) - int(b.Pix[i])
+		m = max(m, d, -d)
+	}
+	return m
+}
+
+// TestScaleCatmullRomMatchesKernelScale covers TC-06: the fixed-point
+// resampler matches x/image/draw's CatmullRom within ±1 per channel across
+// downscales at and beyond 2×, odd sizes, extreme aspect ratios (the imgfit
+// clamp cases, down to one pixel wide), an upscale, and a sub-image source.
 func TestScaleCatmullRomMatchesKernelScale(t *testing.T) {
-	const sw, sh, dw, dh = 300, 200, 150, 100
-	rng := rand.New(rand.NewSource(1))
-	src := image.NewRGBA(image.Rect(0, 0, sw, sh))
-	for i := range src.Pix {
-		src.Pix[i] = uint8(rng.Intn(256))
+	cases := []struct{ sw, sh, dw, dh int }{
+		{300, 200, 150, 100},
+		{504, 378, 256, 192},
+		{1008, 756, 512, 384},
+		{2520, 1890, 2048, 1536},
+		{257, 131, 97, 51},
+		{4000, 3, 256, 1},
+		{3, 4000, 1, 256},
+		{100, 75, 256, 192},
 	}
-	// Opaque alpha so both paths take the same fast path.
-	for i := 3; i < len(src.Pix); i += 4 {
-		src.Pix[i] = 0xff
-	}
-
-	want := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	draw.CatmullRom.Scale(want, want.Rect, src, src.Bounds(), draw.Src, nil)
-
-	// Twice: the second run must reuse the cached scaler and still match.
-	for i := range 2 {
-		got := image.NewRGBA(image.Rect(0, 0, dw, dh))
-		ScaleCatmullRom(got, got.Rect, src, src.Bounds())
-		if !bytes.Equal(got.Pix, want.Pix) {
-			t.Fatalf("run %d: ScaleCatmullRom differs from draw.CatmullRom.Scale", i+1)
+	for i, c := range cases {
+		src := randomRGBA(int64(i), c.sw, c.sh)
+		want := image.NewRGBA(image.Rect(0, 0, c.dw, c.dh))
+		draw.CatmullRom.Scale(want, want.Rect, src, src.Bounds(), draw.Src, nil)
+		// Twice: the second run reuses the cached tables and still matches.
+		for run := range 2 {
+			got := image.NewRGBA(image.Rect(0, 0, c.dw, c.dh))
+			ScaleCatmullRom(got, got.Rect, src, src.Bounds())
+			if d := maxChannelDiff(got, want); d > 1 {
+				t.Fatalf("%dx%d→%dx%d run %d: max channel diff %d, want ≤ 1", c.sw, c.sh, c.dw, c.dh, run+1, d)
+			}
 		}
+	}
+
+	// A sub-image whose Rect does not start at the origin.
+	full := randomRGBA(99, 400, 300)
+	sub := full.SubImage(image.Rect(37, 21, 337, 221)).(*image.RGBA)
+	want := image.NewRGBA(image.Rect(0, 0, 150, 100))
+	draw.CatmullRom.Scale(want, want.Rect, sub, sub.Bounds(), draw.Src, nil)
+	got := image.NewRGBA(image.Rect(0, 0, 150, 100))
+	ScaleCatmullRom(got, got.Rect, sub, sub.Bounds())
+	if d := maxChannelDiff(got, want); d > 1 {
+		t.Fatalf("sub-image: max channel diff %d, want ≤ 1", d)
+	}
+}
+
+// TestScaleParityCatchesNearest is the negative control for the parity test: a
+// nearest-neighbour resample of the same random source is far outside ±1, so
+// the tolerance actually tells the kernels apart.
+func TestScaleParityCatchesNearest(t *testing.T) {
+	src := randomRGBA(1, 504, 378)
+	want := image.NewRGBA(image.Rect(0, 0, 256, 192))
+	draw.CatmullRom.Scale(want, want.Rect, src, src.Bounds(), draw.Src, nil)
+	nn := image.NewRGBA(want.Rect)
+	draw.NearestNeighbor.Scale(nn, nn.Rect, src, src.Bounds(), draw.Src, nil)
+	if d := maxChannelDiff(nn, want); d <= 1 {
+		t.Fatalf("nearest-neighbour within ±%d of CatmullRom: the parity test cannot fail", d)
+	}
+}
+
+// TestScaleCatmullRomFlatStaysExact checks the weight normalisation: a flat
+// colour must come out unchanged at every pixel, including the edges.
+func TestScaleCatmullRomFlatStaysExact(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 333, 177))
+	for i := 0; i < len(src.Pix); i += 4 {
+		src.Pix[i], src.Pix[i+1], src.Pix[i+2], src.Pix[i+3] = 200, 13, 77, 255
+	}
+	got := image.NewRGBA(image.Rect(0, 0, 101, 53))
+	ScaleCatmullRom(got, got.Rect, src, src.Bounds())
+	for i := 0; i < len(got.Pix); i += 4 {
+		if got.Pix[i] != 200 || got.Pix[i+1] != 13 || got.Pix[i+2] != 77 || got.Pix[i+3] != 255 {
+			t.Fatalf("pixel %d = %v, want flat (200,13,77,255)", i/4, got.Pix[i:i+4])
+		}
+	}
+}
+
+// TestScaleCatmullRomNonRGBAExact covers the fallback: a non-RGBA source still
+// goes through x/image/draw and matches it exactly.
+func TestScaleCatmullRomNonRGBAExact(t *testing.T) {
+	rgba := randomRGBA(3, 300, 200)
+	src := image.NewNRGBA(rgba.Rect)
+	copy(src.Pix, rgba.Pix)
+	want := image.NewRGBA(image.Rect(0, 0, 150, 100))
+	draw.CatmullRom.Scale(want, want.Rect, src, src.Bounds(), draw.Src, nil)
+	got := image.NewRGBA(want.Rect)
+	ScaleCatmullRom(got, got.Rect, src, src.Bounds())
+	if !bytes.Equal(got.Pix, want.Pix) {
+		t.Fatal("non-RGBA ScaleCatmullRom differs from draw.CatmullRom.Scale")
+	}
+}
+
+// BenchmarkResample guards the TC-06 speed-up on the 512 tier's step
+// (1/4-DCT-scaled 12 MP JPEG → 512) and the display tier's (5/8 → 2048):
+// compare the fixed-point and x/image sub-benchmarks.
+func BenchmarkResample(b *testing.B) {
+	for _, c := range []struct {
+		name           string
+		sw, sh, dw, dh int
+	}{
+		{"256", 504, 378, 256, 192},
+		{"512", 1008, 756, 512, 384},
+		{"2048", 2520, 1890, 2048, 1536},
+	} {
+		src := randomRGBA(1, c.sw, c.sh)
+		dst := image.NewRGBA(image.Rect(0, 0, c.dw, c.dh))
+		b.Run(c.name+"/fixed", func(b *testing.B) {
+			for b.Loop() {
+				ScaleCatmullRom(dst, dst.Rect, src, src.Bounds())
+			}
+		})
+		b.Run(c.name+"/xdraw", func(b *testing.B) {
+			sc := draw.CatmullRom.NewScaler(c.dw, c.dh, c.sw, c.sh)
+			for b.Loop() {
+				sc.Scale(dst, dst.Rect, src, src.Bounds(), draw.Src, nil)
+			}
+		})
 	}
 }
 

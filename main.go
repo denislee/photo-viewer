@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"os"
@@ -48,6 +49,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("thumb store: %v", err)
 	}
+	// One-time cache upgrades (TC-01 per-library dir, TC-02 stamps). Runs
+	// before the face pipeline exists, since the restamp also rewrites the
+	// thumbnail mtimes face detection keys its freshness on.
+	cache.PrepareCache(context.Background(), idx, store, abs)
 
 	// The config must be loaded before NewController, which reads the saved
 	// sort mode from it (U6-B1).

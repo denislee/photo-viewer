@@ -5,6 +5,7 @@ import (
 	"context"
 	"image"
 	_ "image/jpeg"
+	"io"
 	"os"
 	"runtime"
 	"sync"
@@ -17,14 +18,19 @@ import (
 	"github.com/dns/photo-viewer/internal/thumb"
 )
 
-// thumbCacheCapacity is the floor on the number of decoded thumbnails kept in
-// memory across all shards. Each entry holds an RGBA pixel buffer (~256 KB at
-// the default thumb size), so 1024 entries ≈ 256 MB peak. This covers any
-// normal viewport, but a large display (e.g. 4K) zoomed all the way out
-// (minCellDp = 64) can put more than 1024 cells on screen at once. When that
-// happens the cap is raised to the working set via EnsureCapacity so live
-// cells aren't evicted mid-frame and re-decoded every frame (cache thrashing).
-const thumbCacheCapacity = 1024
+// thumbCacheBudget is the floor on the bytes of decoded pixels the cache keeps
+// across all shards (TC-07). Entries differ sixteen-fold in size — a ½-scale
+// small cell is ~49 KB, a 256 px thumbnail ~196 KB, a 512 px one ~786 KB — so
+// a count cap either starved small cells or let large ones retain close to a
+// gigabyte. When the grid needs more resident than this (a 4K display zoomed
+// out), EnsureBudget raises it to the working set so live cells aren't evicted
+// mid-frame and re-decoded every frame (cache thrashing).
+const thumbCacheBudget = 192 << 20
+
+// thumbCacheMaxEntries bounds the entry count regardless of bytes: entries
+// that are queued or failed hold no pixels but still cost a map slot and a
+// list element each.
+const thumbCacheMaxEntries = 16384
 
 // thumbCacheShards is the number of independent shards. Sharding lets the
 // Gio render goroutine call Get() for every visible cell while decode
@@ -59,12 +65,43 @@ const thumbStackCap = 2048
 // LargeThumbSize tier instead of the 256 px one (G5).
 const LargeThumbCellPx = 300
 
+// HalfThumbCellPx is the cell size in pixels at or below which the grid draws
+// the 256 px thumbnail decoded at ½ DCT scale (TC-07): a quarter of the
+// memory, half the decode time, and less aliasing than letting the GPU
+// minify a full-size texture without mipmaps.
+const HalfThumbCellPx = 128
+
 type thumbTier uint8
 
 const (
 	tierSmall thumbTier = iota
 	tierLarge
+	// tierHalf is the tierSmall file decoded at ½ scale.
+	tierHalf
 )
+
+// tierForCell returns the tier a cell of cellPx pixels draws.
+func tierForCell(cellPx int) thumbTier {
+	switch {
+	case cellPx > LargeThumbCellPx:
+		return tierLarge
+	case cellPx <= HalfThumbCellPx:
+		return tierHalf
+	}
+	return tierSmall
+}
+
+// tierBytes is an upper bound of one decoded entry of the tier, for sizing
+// the budget to a working set.
+func tierBytes(t thumbTier) int64 {
+	switch t {
+	case tierLarge:
+		return int64(cache.LargeThumbSize) * cache.LargeThumbSize * 4
+	case tierHalf:
+		return int64(cache.ThumbSize/2) * (cache.ThumbSize / 2) * 4
+	}
+	return int64(cache.ThumbSize) * cache.ThumbSize * 4
+}
 
 // thumbKey is the thumbnail cache key: a path plus the tier it is cached at.
 // A struct key avoids the path+"\x00large" string allocation that every
@@ -156,10 +193,17 @@ type thumbCache struct {
 	// large is the LargeThumbSize tier, nil if it couldn't be created.
 	large      *cache.ThumbStore
 	invalidate func()
-	// capPerShard is the per-shard LRU ceiling. Read under each shard's mutex
-	// during eviction but written from the Gio layout goroutine via
-	// EnsureCapacity, so it's atomic to avoid a data race.
+	// capPerShard is the per-shard entry-count ceiling. Read under each
+	// shard's mutex during eviction; atomic because tests and construction
+	// set it from other goroutines.
 	capPerShard atomic.Int64
+	// budget is the byte ceiling on decoded pixels across all shards (0 =
+	// none), written by EnsureBudget from the layout goroutine; resident is
+	// the bytes currently held. An insertion over budget evicts from its own
+	// shard's LRU tail: shards fill evenly, so their tails are about equally
+	// old, and no global lock is needed.
+	budget   atomic.Int64
+	resident atomic.Int64
 
 	// frame counts grid layouts (BeginFrame); requests remember the frame
 	// they were last wanted in.
@@ -187,6 +231,7 @@ type thumbEntry struct {
 	ready  bool
 	op     paint.ImageOp
 	size   image.Point
+	bytes  int64 // decoded pixel bytes held by op, counted in resident
 	queued bool
 	// working is set while a worker is decoding or generating the entry, so a
 	// duplicate request (a prefetch promoted to visible) isn't run twice.
@@ -215,7 +260,8 @@ func newThumbCache(store *cache.ThumbStore, invalidate func()) *thumbCache {
 			tc.large = large
 		}
 	}
-	tc.capPerShard.Store((thumbCacheCapacity + thumbCacheShards - 1) / thumbCacheShards)
+	tc.capPerShard.Store((thumbCacheMaxEntries + thumbCacheShards - 1) / thumbCacheShards)
+	tc.budget.Store(thumbCacheBudget)
 	for i := range tc.shards {
 		tc.shards[i].entries = make(map[thumbKey]*list.Element)
 		tc.shards[i].lru = list.New()
@@ -234,16 +280,20 @@ func newThumbCache(store *cache.ThumbStore, invalidate func()) *thumbCache {
 // layout; requests not renewed within thumbStaleFrames frames are dropped.
 func (tc *thumbCache) BeginFrame() { tc.frame.Add(1) }
 
-// EnsureCapacity sets the total LRU ceiling to accommodate at least `working`
-// decoded thumbnails — the count the grid currently needs resident (visible
-// cells plus a scroll buffer). Called once per layout frame from the single
-// Gio layout goroutine, so a plain Store is safe. The cap is floored at
-// thumbCacheCapacity; it shrinks freely so zooming back in after a 4K zoom-out
-// lets the LRU reclaim the enlarged resident set as new entries push old ones out.
-func (tc *thumbCache) EnsureCapacity(working int) {
-	working = max(working, thumbCacheCapacity)
-	per := int64((working + thumbCacheShards - 1) / thumbCacheShards)
-	tc.capPerShard.Store(per)
+// EnsureCapacity sizes the byte budget for `working` cells of the given tier
+// resident at once — the cells the grid currently needs (visible plus a
+// scroll buffer). A large-tier cell also keeps its 256 px placeholder. Called
+// once per layout frame from the single Gio layout goroutine. The budget is
+// floored at thumbCacheBudget and shrinks freely, so zooming back in after a
+// 4K zoom-out lets the LRU reclaim the enlarged resident set as new entries
+// push old ones out.
+func (tc *thumbCache) EnsureCapacity(working int, tier thumbTier) {
+	per := tierBytes(tier)
+	if tier == tierLarge {
+		per += tierBytes(tierSmall)
+	}
+	tc.budget.Store(max(int64(working)*per, thumbCacheBudget))
+	tc.capPerShard.Store(int64(max(working*2, thumbCacheMaxEntries)+thumbCacheShards-1) / thumbCacheShards)
 }
 
 // shardFor returns the shard responsible for key. FNV-1a over the path is
@@ -261,6 +311,8 @@ func (tc *thumbCache) shardFor(key thumbKey) *thumbCacheShard {
 	return &tc.shards[h%thumbCacheShards]
 }
 
+// storeFor returns the store holding the tier's files; tierHalf decodes the
+// 256 px file.
 func (tc *thumbCache) storeFor(tier thumbTier) *cache.ThumbStore {
 	if tier == tierLarge && tc.large != nil {
 		return tc.large
@@ -300,12 +352,47 @@ func (tc *thumbCache) GetLarge(e cache.Entry) (paint.ImageOp, image.Point, bool)
 	return tc.get(e, tierSmall, prioVisible)
 }
 
-// Prefetch requests e's thumbnail at low priority: it is decoded only when no
-// on-screen request is waiting (G3).
-func (tc *thumbCache) Prefetch(e cache.Entry, large bool) {
-	tier := tierSmall
-	if large && tc.large != nil {
-		tier = tierLarge
+// GetHalf is Get for small cells (≤ HalfThumbCellPx): it returns the 256 px
+// thumbnail decoded at ½ scale, or meanwhile the full-size one if it happens
+// to be resident already (just zoomed out) — without queueing that.
+func (tc *thumbCache) GetHalf(e cache.Entry) (paint.ImageOp, image.Point, bool) {
+	if op, sz, ok := tc.get(e, tierHalf, prioVisible); ok {
+		return op, sz, true
+	}
+	return tc.peek(e, tierSmall)
+}
+
+// GetForCell returns e's thumbnail for a cell of cellPx pixels.
+func (tc *thumbCache) GetForCell(e cache.Entry, cellPx int) (paint.ImageOp, image.Point, bool) {
+	switch tierForCell(cellPx) {
+	case tierLarge:
+		return tc.GetLarge(e)
+	case tierHalf:
+		return tc.GetHalf(e)
+	}
+	return tc.Get(e)
+}
+
+// peek returns the tier's op when it is ready, without queueing anything.
+func (tc *thumbCache) peek(e cache.Entry, tier thumbTier) (paint.ImageOp, image.Point, bool) {
+	key := thumbKey{path: e.Path, tier: tier}
+	sh := tc.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if el, ok := sh.entries[key]; ok {
+		if te := el.Value.(*thumbEntry); te.ready {
+			return te.op, te.size, true
+		}
+	}
+	return paint.ImageOp{}, image.Point{}, false
+}
+
+// Prefetch requests e's thumbnail for a cell of cellPx pixels at low priority:
+// it is decoded only when no on-screen request is waiting (G3).
+func (tc *thumbCache) Prefetch(e cache.Entry, cellPx int) {
+	tier := tierForCell(cellPx)
+	if tier == tierLarge && tc.large == nil {
+		tier = tierSmall
 	}
 	tc.get(e, tier, prioPrefetch)
 }
@@ -411,42 +498,41 @@ func (tc *thumbCache) touchOrCreate(sh *thumbCacheShard, key thumbKey) *thumbEnt
 	return te
 }
 
-// evictIfNeeded drops the least-recently-used ready entries from sh until
-// it's within capacity. Caller must hold sh.mu.
+// evictIfNeeded drops the least-recently-used evictable entries from sh while
+// it holds more entries than capPerShard, or the cache holds more decoded
+// bytes than budget. The most-recently-used entry is never evicted — it is the
+// one being inserted or just finished — and neither is an entry whose decode
+// hasn't landed yet (the worker would store into a stale *thumbEntry). Caller
+// must hold sh.mu.
 func (tc *thumbCache) evictIfNeeded(sh *thumbCacheShard) {
 	limit := int(tc.capPerShard.Load())
-	for sh.lru.Len() > limit {
-		oldest := sh.lru.Back()
-		if oldest == nil {
-			return
+	budget := tc.budget.Load()
+	over := func() bool {
+		return sh.lru.Len() > limit || (budget > 0 && tc.resident.Load() > budget)
+	}
+	for el := sh.lru.Back(); el != nil && el != sh.lru.Front() && over(); {
+		prev := el.Prev()
+		te := el.Value.(*thumbEntry)
+		if !te.queued || te.ready {
+			tc.drop(sh, el, te)
 		}
-		te := oldest.Value.(*thumbEntry)
-		if te.queued && !te.ready {
-			// Don't evict an entry whose decode hasn't landed yet — when it
-			// does, the worker will store into a stale *thumbEntry. Walk
-			// back from the oldest to find an evictable candidate instead.
-			prev := oldest.Prev()
-			for prev != nil {
-				cand := prev.Value.(*thumbEntry)
-				if !cand.queued || cand.ready {
-					sh.lru.Remove(prev)
-					delete(sh.entries, cand.key)
-					break
-				}
-				prev = prev.Prev()
-			}
-			if prev == nil {
-				return // nothing evictable
-			}
-			continue
-		}
-		sh.lru.Remove(oldest)
-		delete(sh.entries, te.key)
+		el = prev
+	}
+}
+
+// drop removes an entry from sh and releases its bytes. Caller holds sh.mu.
+func (tc *thumbCache) drop(sh *thumbCacheShard, el *list.Element, te *thumbEntry) {
+	sh.lru.Remove(el)
+	delete(sh.entries, te.key)
+	if te.bytes != 0 {
+		tc.resident.Add(-te.bytes)
+		te.bytes = 0
 	}
 }
 
 // fastWorker serves the fast lane: decode thumbnails already on disk, and hand
-// anything missing, stale or unreadable to the generation lane.
+// anything missing, stale or unreadable to the generation lane. OpenFresh
+// opens, fstats and checks freshness in one go (TC-12).
 func (tc *thumbCache) fastWorker() {
 	for {
 		j := tc.fast.pop()
@@ -454,8 +540,10 @@ func (tc *thumbCache) fastWorker() {
 			continue
 		}
 		store := tc.storeFor(j.key.tier)
-		if store.Has(j.e) {
-			if op, sz, ok := decodeThumbFile(store, j.e); ok {
+		if f, info, err := store.OpenFresh(j.e); err == nil {
+			op, sz, ok := decodeThumbOpen(f, info, j.key.tier)
+			f.Close()
+			if ok {
 				tc.finish(j, op, sz, true)
 				continue
 			}
@@ -477,10 +565,10 @@ func (tc *thumbCache) genWorker() {
 			continue
 		}
 		store := tc.storeFor(j.key.tier)
-		op, sz, ok := decodeThumbFile(store, j.e)
+		op, sz, ok := decodeThumbFile(store, j.e, j.key.tier)
 		if !ok && store.Has(j.e) {
 			store.Discard(j.e.ThumbID)
-			op, sz, ok = decodeThumbFile(store, j.e)
+			op, sz, ok = decodeThumbFile(store, j.e, j.key.tier)
 		}
 		tc.finish(j, op, sz, ok)
 	}
@@ -508,6 +596,13 @@ func (tc *thumbCache) finish(j thumbJob, op paint.ImageOp, sz image.Point, ok bo
 		te.size = sz
 		te.ready = true
 		te.failCount = 0
+		n := int64(sz.X) * int64(sz.Y) * 4
+		tc.resident.Add(n - te.bytes)
+		te.bytes = n
+		if sh.lru.Front() != el {
+			sh.lru.MoveToFront(el)
+		}
+		tc.evictIfNeeded(sh)
 	} else {
 		te.failCount++
 		te.retryAfter = time.Now().Add(thumbBackoff(te.failCount))
@@ -539,7 +634,7 @@ func thumbBackoff(failCount int) time.Duration {
 // decodeThumbFile returns e's thumbnail from store, generating it first if it
 // is missing or stale. Thumbnails are JPEGs, so libjpeg-turbo decodes them
 // straight to RGBA and Gio uploads them without another copy.
-func decodeThumbFile(store *cache.ThumbStore, e cache.Entry) (paint.ImageOp, image.Point, bool) {
+func decodeThumbFile(store *cache.ThumbStore, e cache.Entry, tier thumbTier) (paint.ImageOp, image.Point, bool) {
 	path, err := store.Path(e)
 	if err != nil || path == "" {
 		return paint.ImageOp{}, image.Point{}, false
@@ -548,7 +643,26 @@ func decodeThumbFile(store *cache.ThumbStore, e cache.Entry) (paint.ImageOp, ima
 	if err != nil {
 		return paint.ImageOp{}, image.Point{}, false
 	}
-	img, err := thumb.DecodeScaled(context.Background(), data, 0, 0)
+	return decodeThumbBytes(data, tier)
+}
+
+// decodeThumbOpen reads and decodes an already-open fresh thumbnail file.
+func decodeThumbOpen(f *os.File, info os.FileInfo, tier thumbTier) (paint.ImageOp, image.Point, bool) {
+	data := make([]byte, info.Size())
+	if _, err := io.ReadFull(f, data); err != nil {
+		return paint.ImageOp{}, image.Point{}, false
+	}
+	return decodeThumbBytes(data, tier)
+}
+
+// decodeThumbBytes decodes thumbnail JPEG bytes for tier: full size, or ½
+// DCT scale for tierHalf (TC-07).
+func decodeThumbBytes(data []byte, tier thumbTier) (paint.ImageOp, image.Point, bool) {
+	fit := func(int, int) (int, int) { return 0, 0 }
+	if tier == tierHalf {
+		fit = func(w, h int) (int, int) { return (w + 1) / 2, (h + 1) / 2 }
+	}
+	img, _, err := thumb.DecodeFitFunc(context.Background(), data, fit)
 	if err != nil {
 		return paint.ImageOp{}, image.Point{}, false
 	}
