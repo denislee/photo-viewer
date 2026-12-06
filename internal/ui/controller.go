@@ -556,7 +556,7 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 	fromDirView := false
 	switch {
 	case dir == FavoritesView:
-		entries = c.index.ListPage(cache.View{Kind: "favorites", Filter: filter, ShowRAW: showRAW}, 0, 0)
+		entries = dropMissing(c.index.ListPage(cache.View{Kind: "favorites", Filter: filter, ShowRAW: showRAW}, 0, 0))
 	case dir == TrashView:
 		entries = cache.ListTrash(c.trashDir)
 		needGoFilter = true
@@ -680,7 +680,13 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 			counts[s] = childCounts[s]
 		}
 	}
-	counts[FavoritesView] = c.index.CountFavorites(filter, showRAW)
+	// Count what the Favorites grid shows: favorites whose file is gone are
+	// hidden there, so a SQL COUNT would overstate it.
+	if dir == FavoritesView {
+		counts[FavoritesView] = len(filtered)
+	} else {
+		counts[FavoritesView] = len(dropMissing(c.index.ListPage(cache.View{Kind: "favorites", Filter: filter, ShowRAW: showRAW}, 0, 0)))
+	}
 	counts[PeopleView] = c.index.CountPeople()
 	if c.trashDir != "" {
 		// Cached mirror — no per-refresh os.ReadDir + stat over the trash

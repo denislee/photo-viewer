@@ -126,6 +126,15 @@ func main() {
 	// against a quiet database.
 	defer closeIndex(idx)
 
+	if n, err := idx.RelinkMovedFavorites(func(p string) bool {
+		_, err := os.Lstat(p)
+		return err == nil
+	}); err != nil {
+		log.Printf("pv-scan: relink favorites: %v", err)
+	} else if n > 0 {
+		fmt.Printf("favorites: relinked %d moved file(s)\n", n)
+	}
+
 	fmt.Println("faces: detected by the photo-viewer GUI (People), not pv-scan")
 }
 

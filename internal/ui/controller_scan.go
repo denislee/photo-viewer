@@ -185,6 +185,15 @@ func (c *Controller) scanInto(ctx context.Context, dir string) {
 		}
 	}
 	flush(true)
+	// Re-attach favorites whose files moved outside the app (pv-organize, a
+	// file manager) to their new rows, so the Favorites view doesn't keep
+	// pointing at paths that are gone.
+	if n, err := c.index.RelinkMovedFavorites(fileExists); err != nil {
+		log.Printf("relink favorites: %v", err)
+	} else if n > 0 {
+		log.Printf("relinked %d moved favorite(s)", n)
+		c.scheduleRefreshRecount(c.activeDir())
+	}
 }
 
 // WarmUp iterates over every entry in the index and ensures its thumbnail
