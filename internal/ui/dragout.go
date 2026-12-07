@@ -69,22 +69,38 @@ func fileURI(p string) string {
 
 // dragOffers returns the data of a drag of entries: a text/uri-list of file
 // URIs (RFC 2483: CRLF-terminated lines), which browsers turn into file
-// uploads and file managers into copies, then the plain paths for text
-// targets such as a terminal.
+// uploads and file managers into copies, then the paths as shell words for
+// text targets such as a terminal. A terminal types a drop as input, so each
+// path is single-quoted, and the text offer is left out when any path holds
+// a control character: a newline in a file name would otherwise press Enter.
 func dragOffers(entries []cache.Entry) []app.DragOffer {
-	var uris, paths strings.Builder
+	var uris, words strings.Builder
+	safe := true
 	for i, e := range entries {
 		uris.WriteString(fileURI(e.Path))
 		uris.WriteString("\r\n")
 		if i > 0 {
-			paths.WriteByte('\n')
+			words.WriteByte(' ')
 		}
-		paths.WriteString(e.Path)
+		words.WriteString(shellQuote(e.Path))
+		safe = safe && !hasControl(e.Path)
 	}
-	return []app.DragOffer{
-		{MIME: "text/uri-list", Data: []byte(uris.String())},
-		{MIME: "text/plain;charset=utf-8", Data: []byte(paths.String())},
+	offers := []app.DragOffer{{MIME: "text/uri-list", Data: []byte(uris.String())}}
+	if safe {
+		offers = append(offers, app.DragOffer{MIME: "text/plain;charset=utf-8", Data: []byte(words.String())})
 	}
+	return offers
+}
+
+// shellQuote returns p as one POSIX shell word: single-quoted, with each
+// embedded quote written as '\”.
+func shellQuote(p string) string {
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+}
+
+// hasControl reports whether s contains a C0 control character or DEL.
+func hasControl(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
 }
 
 // dragIcon returns e's grid thumbnail scaled to fit maxPx, or nil when the

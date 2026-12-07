@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,10 +50,10 @@ func TestDragOutDetector(t *testing.T) {
 }
 
 func TestDragOffers(t *testing.T) {
-	offers := dragOffers([]cache.Entry{{Path: "/photos/2024-01-02/a b#1.jpg"}, {Path: "/photos/ç.mp4"}})
+	offers := dragOffers([]cache.Entry{{Path: "/photos/2024-01-02/a b#1.jpg"}, {Path: "/photos/ç's.mp4"}})
 	want := map[string]string{
-		"text/uri-list":            "file:///photos/2024-01-02/a%20b%231.jpg\r\nfile:///photos/%C3%A7.mp4\r\n",
-		"text/plain;charset=utf-8": "/photos/2024-01-02/a b#1.jpg\n/photos/ç.mp4",
+		"text/uri-list":            "file:///photos/2024-01-02/a%20b%231.jpg\r\nfile:///photos/%C3%A7%27s.mp4\r\n",
+		"text/plain;charset=utf-8": `'/photos/2024-01-02/a b#1.jpg' '/photos/ç'\''s.mp4'`,
 	}
 	if len(offers) != len(want) || offers[0].MIME != "text/uri-list" {
 		t.Fatalf("offers = %+v, want text/uri-list first of %d", offers, len(want))
@@ -60,6 +61,20 @@ func TestDragOffers(t *testing.T) {
 	for _, o := range offers {
 		if got := string(o.Data); got != want[o.MIME] {
 			t.Errorf("%s = %q, want %q", o.MIME, got, want[o.MIME])
+		}
+	}
+}
+
+// A newline in a file name must never reach a terminal as typed input.
+func TestDragOffersDropTextForControlChars(t *testing.T) {
+	for _, name := range []string{"/p/a\nrm -rf ~.jpg", "/p/b\r.jpg", "/p/c\x1b[2J.jpg", "/p/d\x7f.jpg"} {
+		offers := dragOffers([]cache.Entry{{Path: "/p/ok.jpg"}, {Path: name}})
+		if len(offers) != 1 || offers[0].MIME != "text/uri-list" {
+			t.Errorf("%q: offers = %+v, want only text/uri-list", name, offers)
+		}
+		if strings.ContainsAny(string(offers[0].Data[:len(offers[0].Data)-2]), "\x1b\x7f") ||
+			strings.Count(string(offers[0].Data), "\n") != 2 {
+			t.Errorf("%q: uri-list %q carries a raw control character", name, offers[0].Data)
 		}
 	}
 }
