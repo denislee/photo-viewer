@@ -152,6 +152,14 @@ type wlSeat struct {
 	source *C.struct_wl_data_source
 	// content is the data belonging to source.
 	content []byte
+
+	// Local fork addition (os_wayland_dnd.go): buttonSerial is the serial of
+	// the most recent pointer button press, the one wl_data_device.start_drag
+	// needs; drags are the outgoing drags in flight.
+	buttonSerial C.uint32_t
+	drags        map[*C.struct_wl_data_source]*wlDrag
+	// dndOffer is the offer of the drag over one of our surfaces, if any.
+	dndOffer *C.struct_wl_data_offer
 }
 
 type repeatState struct {
@@ -484,7 +492,9 @@ func gio_onSeatCapabilities(data unsafe.Pointer, seat *C.struct_wl_seat, caps C.
 // content.
 func (s *wlSeat) flushOffers() {
 	for o := range s.offers {
-		if o == s.clipboard {
+		// Local fork addition: the drag and drop offer lives until the drag
+		// leaves (see dropDNDOffer).
+		if o == s.clipboard || o == s.dndOffer {
 			continue
 		}
 		// We're only interested in clipboard offers.
@@ -499,6 +509,8 @@ func (s *wlSeat) destroy() {
 		C.wl_data_source_destroy(s.source)
 		s.source = nil
 	}
+	s.destroyDrags()
+	s.dropDNDOffer()
 	if s.im != nil {
 		C.zwp_text_input_v3_destroy(s.im)
 		s.im = nil
@@ -828,11 +840,15 @@ func gio_onDataDeviceOffer(data unsafe.Pointer, dataDev *C.struct_wl_data_device
 func gio_onDataDeviceEnter(data unsafe.Pointer, dataDev *C.struct_wl_data_device, serial C.uint32_t, surf *C.struct_wl_surface, x, y C.wl_fixed_t, id *C.struct_wl_data_offer) {
 	s := callbackLoad(data).(*wlSeat)
 	s.serial = serial
+	s.dropDNDOffer()
+	// Keep the new offer before flushing, or flushOffers destroys it.
+	s.keepDNDOffer(id)
 	s.flushOffers()
 }
 
 //export gio_onDataDeviceLeave
 func gio_onDataDeviceLeave(data unsafe.Pointer, dataDev *C.struct_wl_data_device) {
+	callbackLoad(data).(*wlSeat).dropDNDOffer()
 }
 
 //export gio_onDataDeviceMotion
@@ -841,6 +857,7 @@ func gio_onDataDeviceMotion(data unsafe.Pointer, dataDev *C.struct_wl_data_devic
 
 //export gio_onDataDeviceDrop
 func gio_onDataDeviceDrop(data unsafe.Pointer, dataDev *C.struct_wl_data_device) {
+	callbackLoad(data).(*wlSeat).dropDNDOffer()
 }
 
 //export gio_onDataDeviceSelection
@@ -1031,6 +1048,7 @@ func gio_onPointerButton(data unsafe.Pointer, p *C.struct_wl_pointer, serial, t,
 	case 1:
 		w.pointerBtns |= btn
 		kind = pointer.Press
+		s.buttonSerial = serial
 	}
 	w.flushScroll()
 	w.resetFling()
@@ -1696,6 +1714,9 @@ func gio_onDataSourceTarget(data unsafe.Pointer, source *C.struct_wl_data_source
 //export gio_onDataSourceSend
 func gio_onDataSourceSend(data unsafe.Pointer, source *C.struct_wl_data_source, mime *C.char, fd C.int32_t) {
 	s := callbackLoad(data).(*wlSeat)
+	if s.dragSend(source, C.GoString(mime), int(fd)) {
+		return
+	}
 	content := s.content
 	go func() {
 		defer syscall.Close(int(fd))
@@ -1706,6 +1727,9 @@ func gio_onDataSourceSend(data unsafe.Pointer, source *C.struct_wl_data_source, 
 //export gio_onDataSourceCancelled
 func gio_onDataSourceCancelled(data unsafe.Pointer, source *C.struct_wl_data_source) {
 	s := callbackLoad(data).(*wlSeat)
+	if s.dragEnd(source) {
+		return
+	}
 	if s.source == source {
 		s.content = nil
 		s.source = nil
@@ -1719,6 +1743,7 @@ func gio_onDataSourceDNDDropPerformed(data unsafe.Pointer, source *C.struct_wl_d
 
 //export gio_onDataSourceDNDFinished
 func gio_onDataSourceDNDFinished(data unsafe.Pointer, source *C.struct_wl_data_source) {
+	callbackLoad(data).(*wlSeat).dragEnd(source)
 }
 
 //export gio_onDataSourceAction

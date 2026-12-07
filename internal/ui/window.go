@@ -248,6 +248,15 @@ func wireSidebar(sidebar *Sidebar, search *FuzzySearchView, grid *Grid, viewer *
 		viewer.Show(entries, idx)
 		w.Invalidate()
 	}
+	// Drag and drop out of the window (into a browser upload area, a file
+	// manager…): the grid drags the pressed cell or the whole selection, the
+	// viewer the shown file.
+	grid.OnDragOut = func(entries []cache.Entry, iconPx int) bool {
+		return startDragOut(w, ctrl.Store(), entries, iconPx)
+	}
+	viewer.OnDragOut = func(e cache.Entry, iconPx int) bool {
+		return startDragOut(w, ctrl.Store(), []cache.Entry{e}, iconPx)
+	}
 }
 
 // wireToolbar wires every toolbar button to the view or controller action it

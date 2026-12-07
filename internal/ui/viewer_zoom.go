@@ -167,14 +167,25 @@ func (v *Viewer) handleZoomPointer(gtx layout.Context, area image.Rectangle) {
 				z.dragging = true
 				z.dragLast = pe.Position
 			}
+			// Unzoomed, dragging the image carries its file out of the
+			// window (a zoomed drag pans instead).
+			if !zoomed && pe.Source == pointer.Mouse && pe.Buttons == pointer.ButtonPrimary {
+				v.dragOut.press(pe.Position)
+			} else {
+				v.dragOut.release()
+			}
 		case pointer.Drag:
 			z.hover, z.hovering = pe.Position, true
 			if z.dragging {
 				v.panBy(pe.Position.Sub(z.dragLast))
 				z.dragLast = pe.Position
+			} else if v.OnDragOut != nil && v.dragOut.drag(pe.Position, float32(gtx.Dp(dragOutSlopDp))) &&
+				v.Index >= 0 && v.Index < len(v.entries) {
+				v.OnDragOut(v.entries[v.Index], gtx.Dp(dragIconDp))
 			}
 		case pointer.Release, pointer.Cancel:
 			z.dragging = false
+			v.dragOut.release()
 		case pointer.Scroll:
 			if zoomed {
 				v.panBy(pe.Scroll.Mul(-1))

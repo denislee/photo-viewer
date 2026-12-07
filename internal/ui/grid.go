@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"gioui.org/f32"
+	"gioui.org/io/event"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -37,6 +39,14 @@ type Grid struct {
 	cellSize unit.Dp
 	cells    []*widget.Clickable
 	OnOpen   func(index int)
+
+	// OnDragOut, when set, starts a drag of entries out of the window (into
+	// a browser, a file manager…) with an icon of at most iconPx pixels, and
+	// reports whether it started. dragOut detects the gesture; dragTag is the
+	// pointer handler on the whole grid that feeds it.
+	OnDragOut func(entries []cache.Entry, iconPx int) bool
+	dragOut   dragOut
+	dragTag   struct{}
 
 	// Selection (set by Controller / window key handlers).
 	Selected     int
@@ -376,13 +386,74 @@ func (g *Grid) Layout(gtx layout.Context, th *Theme, entries []cache.Entry, ctrl
 		}
 	}
 
+	g.handleDragOut(gtx, entries, selectionMode, selectedSnap, clickStart, clickEnd)
+
 	g.missing = 0
+	// The drag-out handler covers the whole grid; the cells' clickables are
+	// nested inside it, so a press on a cell reaches both.
+	area := clip.Rect{Max: gtx.Constraints.Max}.Push(gtx.Ops)
+	event.Op(gtx.Ops, &g.dragTag)
 	dims := listStyle.Layout(gtx, rowCount, func(gtx layout.Context, row int) layout.Dimensions {
 		return g.layoutRow(gtx, th, entries, thumbs, selectionMode, selectedSnap, row, cols, cellPx, gapPx)
 	})
+	area.Pop()
 	g.prefetchBeyondViewport(thumbs, entries, cols, rowCount, cellPx)
 	g.logFill()
 	return dims
+}
+
+// handleDragOut turns a mouse press on a cell followed by a move past
+// dragOutSlopDp into a drag of that cell's file out of the window — of every
+// selected file when the cell is part of the multi-selection. The cells
+// visible last frame ([from, to)) are the only ones that can hold the press.
+func (g *Grid) handleDragOut(gtx layout.Context, entries []cache.Entry, selectionMode bool, selected map[string]bool, from, to int) {
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target: &g.dragTag,
+			Kinds:  pointer.Press | pointer.Drag | pointer.Release | pointer.Cancel,
+		})
+		if !ok {
+			break
+		}
+		pe, ok := ev.(pointer.Event)
+		if !ok {
+			continue
+		}
+		switch pe.Kind {
+		case pointer.Press:
+			if pe.Source == pointer.Mouse && pe.Buttons == pointer.ButtonPrimary {
+				g.dragOut.press(pe.Position)
+			} else {
+				g.dragOut.release()
+			}
+		case pointer.Drag:
+			if g.OnDragOut == nil || !g.dragOut.drag(pe.Position, float32(gtx.Dp(dragOutSlopDp))) {
+				continue
+			}
+			idx := -1
+			for i := from; i < min(to, len(entries)); i++ {
+				if g.cells[i] != nil && g.cells[i].Pressed() {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				continue
+			}
+			drag := []cache.Entry{entries[idx]}
+			if selectionMode && selected[entries[idx].Path] {
+				// The pressed cell first: its thumbnail is the icon.
+				for _, e := range entries {
+					if selected[e.Path] && e.Path != entries[idx].Path {
+						drag = append(drag, e)
+					}
+				}
+			}
+			g.OnDragOut(drag, gtx.Dp(dragIconDp))
+		case pointer.Release, pointer.Cancel:
+			g.dragOut.release()
+		}
+	}
 }
 
 // prefetchBeyondViewport requests, at low priority, the thumbnails of the rows

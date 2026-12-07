@@ -69,6 +69,12 @@ type Viewer struct {
 	entries      []cache.Entry
 	entriesOwned bool
 
+	// OnDragOut, when set, starts a drag of the shown file out of the
+	// window with an icon of at most iconPx pixels (dragout.go); dragOut
+	// detects the gesture on the unzoomed image. UI goroutine only.
+	OnDragOut func(e cache.Entry, iconPx int) bool
+	dragOut   dragOut
+
 	// loadingPath/loadingTarget identify the main (visible-image) decode in
 	// flight, so Layout doesn't restart it every frame. UI goroutine only.
 	loadingPath      string
