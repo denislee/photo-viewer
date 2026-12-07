@@ -464,6 +464,13 @@ func (i *Index) GetEntryByThumbID(id string) (Entry, bool) {
 	return i.getOne(entrySelect+" WHERE thumb_id = ? LIMIT 1", id)
 }
 
+// FaceScanParked reports whether a Rebuild left face-scan freshness parked
+// for RestoreFaceScan.
+func (i *Index) FaceScanParked() bool {
+	var one int
+	return i.db.QueryRow("SELECT 1 FROM face_scan_keep LIMIT 1").Scan(&one) == nil
+}
+
 // RestoreFaceScan finishes the face side of a Rebuild (FR-02). It puts the
 // face-scan freshness Clear parked back on the rescanned rows that have
 // none, so the detection pass skips every unchanged photo. With complete set

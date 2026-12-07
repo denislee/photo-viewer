@@ -245,10 +245,18 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 	}
 	// Rows rescanned after a Rebuild whose face step never ran (cancelled,
 	// app closed) get their face-scan freshness back, so the next detection
-	// pass doesn't re-detect them (FR-02). A no-op unless a Rebuild left
-	// parked rows.
-	if _, err := c.index.RestoreFaceScan(false); err != nil {
-		log.Printf("restore face scan: %v", err)
+	// pass doesn't re-detect them (FR-02). Once a scan of the whole library
+	// completes, the faces of files that did not come back are dropped too,
+	// so a cancelled Rebuild cannot keep faces (and their /face crops) of
+	// deleted photos alive. A no-op unless a Rebuild left parked rows.
+	if c.index.FaceScanParked() {
+		whole := len(dirs) == 1 && filepath.Clean(dirs[0]) == filepath.Clean(c.libraryRoot)
+		if _, err := c.index.RestoreFaceScan(whole); err != nil {
+			log.Printf("restore face scan: %v", err)
+		} else if p := c.facePipe(); whole && p != nil {
+			p.InvalidateClusters()
+			c.bumpPeople()
+		}
 	}
 	c.tidyRenditions(ctx, proc)
 }
