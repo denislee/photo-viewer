@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"gioui.org/app"
 	"gioui.org/f32"
@@ -70,9 +72,10 @@ func fileURI(p string) string {
 // dragOffers returns the data of a drag of entries: a text/uri-list of file
 // URIs (RFC 2483: CRLF-terminated lines), which browsers turn into file
 // uploads and file managers into copies, then the paths as shell words for
-// text targets such as a terminal. A terminal types a drop as input, so each
-// path is single-quoted, and the text offer is left out when any path holds
-// a control character: a newline in a file name would otherwise press Enter.
+// text targets such as a terminal. A terminal types a drop as input in a shell
+// we cannot know, so the text offer is only made when every path passes
+// shellSafe, and then each is single-quoted; otherwise the drag carries the
+// uri-list alone (a newline in a file name would otherwise press Enter).
 func dragOffers(entries []cache.Entry) []app.DragOffer {
 	var uris, words strings.Builder
 	safe := true
@@ -82,8 +85,8 @@ func dragOffers(entries []cache.Entry) []app.DragOffer {
 		if i > 0 {
 			words.WriteByte(' ')
 		}
-		words.WriteString(shellQuote(e.Path))
-		safe = safe && !hasControl(e.Path)
+		words.WriteString("'" + e.Path + "'")
+		safe = safe && shellSafe(e.Path)
 	}
 	offers := []app.DragOffer{{MIME: "text/uri-list", Data: []byte(uris.String())}}
 	if safe {
@@ -92,15 +95,21 @@ func dragOffers(entries []cache.Entry) []app.DragOffer {
 	return offers
 }
 
-// shellQuote returns p as one POSIX shell word: single-quoted, with each
-// embedded quote written as '\”.
-func shellQuote(p string) string {
-	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
-}
-
-// hasControl reports whether s contains a C0 control character or DEL.
-func hasControl(s string) bool {
-	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
+// shellSafe reports whether s, wrapped in single quotes, is one literal word
+// in every common shell (sh, bash, zsh, fish, csh) and types no terminal
+// control: valid UTF-8 of printable runes (no C0/C1 controls, DEL, or format
+// characters such as bidi overrides), without ' (ends the quote), \ (an
+// escape inside fish's single quotes) or ! (csh history expansion).
+func shellSafe(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsPrint(r) || r == '\'' || r == '\\' || r == '!' {
+			return false
+		}
+	}
+	return true
 }
 
 // dragIcon returns e's grid thumbnail scaled to fit maxPx, or nil when the

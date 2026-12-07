@@ -50,10 +50,10 @@ func TestDragOutDetector(t *testing.T) {
 }
 
 func TestDragOffers(t *testing.T) {
-	offers := dragOffers([]cache.Entry{{Path: "/photos/2024-01-02/a b#1.jpg"}, {Path: "/photos/ç's.mp4"}})
+	offers := dragOffers([]cache.Entry{{Path: "/photos/2024-01-02/a b#1 $HOME;`x`.jpg"}, {Path: "/photos/ç (1).mp4"}})
 	want := map[string]string{
-		"text/uri-list":            "file:///photos/2024-01-02/a%20b%231.jpg\r\nfile:///photos/%C3%A7%27s.mp4\r\n",
-		"text/plain;charset=utf-8": `'/photos/2024-01-02/a b#1.jpg' '/photos/ç'\''s.mp4'`,
+		"text/uri-list":            "file:///photos/2024-01-02/a%20b%231%20$HOME;%60x%60.jpg\r\nfile:///photos/%C3%A7%20%281%29.mp4\r\n",
+		"text/plain;charset=utf-8": "'/photos/2024-01-02/a b#1 $HOME;`x`.jpg' '/photos/ç (1).mp4'",
 	}
 	if len(offers) != len(want) || offers[0].MIME != "text/uri-list" {
 		t.Fatalf("offers = %+v, want text/uri-list first of %d", offers, len(want))
@@ -65,16 +65,30 @@ func TestDragOffers(t *testing.T) {
 	}
 }
 
-// A newline in a file name must never reach a terminal as typed input.
-func TestDragOffersDropTextForControlChars(t *testing.T) {
-	for _, name := range []string{"/p/a\nrm -rf ~.jpg", "/p/b\r.jpg", "/p/c\x1b[2J.jpg", "/p/d\x7f.jpg"} {
+// A file name that a terminal could act on, or that some shell would not take
+// literally inside single quotes, must never be typed into a terminal: the
+// drag then carries the uri-list alone.
+func TestDragOffersDropTextForUnsafeNames(t *testing.T) {
+	for _, name := range []string{
+		"/p/a\nrm -rf ~.jpg", "/p/b\r.jpg", "/p/c\x1b[2J.jpg", "/p/d\x7f.jpg", // C0, DEL
+		"/p/e\u009b2J.jpg", "/p/f\u0085.jpg", // C1 (8-bit CSI, NEL)
+		"/p/g\xff\x9b.jpg",                       // invalid UTF-8
+		"/p/h\u202egpj.exe",                      // bidi override (format char)
+		"/p/i's.jpg", `/p/j\'.jpg`, "/p/k!!.jpg", // quote, fish escape, csh history
+	} {
 		offers := dragOffers([]cache.Entry{{Path: "/p/ok.jpg"}, {Path: name}})
 		if len(offers) != 1 || offers[0].MIME != "text/uri-list" {
 			t.Errorf("%q: offers = %+v, want only text/uri-list", name, offers)
+			continue
 		}
-		if strings.ContainsAny(string(offers[0].Data[:len(offers[0].Data)-2]), "\x1b\x7f") ||
-			strings.Count(string(offers[0].Data), "\n") != 2 {
-			t.Errorf("%q: uri-list %q carries a raw control character", name, offers[0].Data)
+		for _, b := range offers[0].Data[:len(offers[0].Data)-2] {
+			if b < 0x20 && b != '\r' && b != '\n' || b >= 0x7f {
+				t.Errorf("%q: uri-list %q carries a raw byte %#x", name, offers[0].Data, b)
+				break
+			}
+		}
+		if strings.Count(string(offers[0].Data), "\n") != 2 {
+			t.Errorf("%q: uri-list %q is not two CRLF lines", name, offers[0].Data)
 		}
 	}
 }
