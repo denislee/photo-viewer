@@ -51,12 +51,12 @@ func TestOrganizeCachesMediaDate(t *testing.T) {
 	// results synchronously, so calling it directly blocks until the pass ends.
 	v := NewOrganizeView(func() {})
 
-	v.scanForMismatched(context.Background(), func() {}, idx)
+	v.scanRefile(context.Background(), func() {}, idx, "")
 	if got := probes.Load(); got != nVideos {
 		t.Fatalf("first pass probed %d videos, want %d (every row is a cache miss)", got, nVideos)
 	}
 
-	v.scanForMismatched(context.Background(), func() {}, idx)
+	v.scanRefile(context.Background(), func() {}, idx, "")
 	if got := probes.Load(); got != nVideos {
 		t.Fatalf("second pass raised probe count to %d, want it stable at %d (all cache hits)", got, nVideos)
 	}
@@ -160,13 +160,14 @@ func TestOrganizeCollisionNeverOverwrites(t *testing.T) {
 
 	var movedTo atomic.Value
 	v := &OrganizeView{
-		mismatched: []MismatchedVideo{{Entry: cache.Entry{Path: src, Type: scan.TypeVideo}, ExpectedDate: want}},
+		plan: []*refileGroup{{Paths: []string{src}, DestDir: rightDir, Date: want}},
 		applyMove: func(oldPath, newPath string) error {
 			movedTo.Store(newPath)
 			return nil
 		},
 	}
-	v.startOrganize(root)
+	includeAll(v.plan)
+	v.startRefile()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		v.mu.Lock()
@@ -210,20 +211,21 @@ func TestOrganizeReportsFailures(t *testing.T) {
 	gone := filepath.Join(wrongDir, "gone.mov") // never created: the move fails
 
 	v := &OrganizeView{
-		mismatched: []MismatchedVideo{
-			{Entry: cache.Entry{Path: gone, Type: scan.TypeVideo}, ExpectedDate: want},
-			{Entry: cache.Entry{Path: ok, Type: scan.TypeVideo}, ExpectedDate: want},
+		plan: []*refileGroup{
+			{Paths: []string{gone}, DestDir: filepath.Join(root, want.Format("2006-01-02")), Date: want},
+			{Paths: []string{ok}, DestDir: filepath.Join(root, want.Format("2006-01-02")), Date: want},
 		},
 		applyMove: func(oldPath, newPath string) error { return errors.New("index busy") },
 	}
-	v.startOrganize(root)
+	includeAll(v.plan)
+	v.startRefile()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		v.mu.Lock()
 		running, status := v.running, v.statusMsg
 		v.mu.Unlock()
 		if !running {
-			const wantStatus = "Organization finished. Moved 1 • 1 error(s) • 1 warning(s) — see log."
+			const wantStatus = "Re-filing finished. Moved 1 • 1 error(s) • 1 warning(s) — see log."
 			if status != wantStatus {
 				t.Errorf("status = %q, want %q", status, wantStatus)
 			}
@@ -235,7 +237,14 @@ func TestOrganizeReportsFailures(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	if got := organizeSummary(3, 0, 0); got != "Organization complete. Moved 3." {
+	if got := organizeSummary(3, 0, 0, 0); got != "Re-filing complete. Moved 3." {
 		t.Errorf("clean summary = %q", got)
+	}
+}
+
+// includeAll ticks every preview row, as the scan does.
+func includeAll(plan []*refileGroup) {
+	for _, g := range plan {
+		g.include.Value = true
 	}
 }

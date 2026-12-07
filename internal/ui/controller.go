@@ -90,6 +90,13 @@ type Controller struct {
 	// its own context when it exits.
 	warmUpGen int
 
+	// backfillOn gates the idle-time backfill pass (LIB-06): the GUI calls
+	// EnableBackfill to turn it on, while tests leave it off so a Controller
+	// built for a test performs no background I/O. backfillRunning dedupes
+	// concurrent maybeBackfill calls.
+	backfillOn      atomic.Bool // set by EnableBackfill (the GUI); off in tests
+	backfillRunning atomic.Bool
+
 	thumbs *thumbCache
 
 	// dirCounts maps absolute path → file count (recursive, current filter
@@ -452,43 +459,78 @@ func (c *Controller) ApplyMove(oldPath, newPath string) error {
 	return c.index.RemoveEntry(oldPath)
 }
 
-// IndexImported indexes what an import just filed into outbox, so the new
-// files show up in the grid and sidebar without a manual rescan (I-03 step 4).
-// Only dirs — the date folders the import filed into — are scanned, not the
-// whole outbox, and the post-scan relink/sweep is skipped: an import only adds
-// files (OPT-07). With no dirs the outbox is scanned. The scan registers in the
-// process bar like any other and refreshes the active directory as it commits;
-// newly indexed photos then get their faces detected. A dir outside the
-// library root is ignored: the index only covers the library.
-func (c *Controller) IndexImported(outbox string, dirs []string) {
-	if len(dirs) == 0 {
-		if outbox == "" {
-			return
-		}
-		dirs = []string{outbox}
-	}
+// IndexImported indexes what an import filed into outbox, so the new files
+// show up in the grid and sidebar without a manual rescan (I-03 step 4). A
+// running import calls it every so often and once more at the end (final),
+// so a long import fills the grid as it goes (OPT-14). Only dirs — the date
+// folders filed into since the last call — are scanned, and the post-scan
+// relink/sweep is skipped: an import only adds files (OPT-07). Once the rows
+// exist, dates (filed path → the capture date the import read) is cached as
+// their media_date, so Organize never re-probes them (OPT-14). The scan
+// registers in the process bar like any other and refreshes the active
+// directory as it commits; the final call then detects faces. A dir outside
+// the library root is ignored: the index only covers the library.
+func (c *Controller) IndexImported(outbox string, dirs []string, dates map[string]time.Time, final bool) {
 	var inLib []string
 	for _, d := range dirs {
-		abs, err := filepath.Abs(d)
-		if err != nil {
-			continue
+		if abs, ok := c.inLibrary(d); ok {
+			inLib = append(inLib, abs)
 		}
-		rel, err := filepath.Rel(c.libraryRoot, abs)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		inLib = append(inLib, abs)
 	}
-	if len(inLib) == 0 {
+	if len(inLib) == 0 && !final {
 		return
 	}
 	go func() {
-		ctx := context.Background()
-		c.scanDirs(ctx, inLib, false)
-		if c.facesRunning() {
+		if len(inLib) > 0 {
+			c.scanDirs(context.Background(), inLib, false)
+			if err := c.index.SetProbedMediaDates(dates); err != nil {
+				log.Printf("import: cache media dates: %v", err)
+			}
+		}
+		if final && c.facesRunning() {
 			c.DetectFaces()
 		}
 	}()
+}
+
+// inLibrary returns p's absolute path and whether it lies inside the library
+// root.
+func (c *Controller) inLibrary(p string) (string, bool) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(c.libraryRoot, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return abs, true
+}
+
+// LooseVideoTarget is where Re-file by date files loose videos: the Outbox
+// when it lies inside the library (import's date tree), else the library root.
+func (c *Controller) LooseVideoTarget() string {
+	if abs, ok := c.inLibrary(GetConfig().OutboxDir); ok && GetConfig().OutboxDir != "" {
+		return abs
+	}
+	return c.libraryRoot
+}
+
+// LibraryTwins lists the indexed files of exactly size, for the import's
+// library-wide duplicate check (IMP-21). It returns nil when outbox is outside
+// the library: a file being already in the library must not keep it out of an
+// Outbox the index does not cover. A query error also returns nil, which
+// only means "file it": an extra copy is the safe side.
+func (c *Controller) LibraryTwins(outbox string, size int64) []cache.SizedPath {
+	if _, ok := c.inLibrary(outbox); !ok {
+		return nil
+	}
+	paths, err := c.index.PathsBySize(size)
+	if err != nil {
+		log.Printf("import: library lookup: %v", err)
+		return nil
+	}
+	return paths
 }
 
 // RefreshActive re-queries the index for the directory currently shown in the

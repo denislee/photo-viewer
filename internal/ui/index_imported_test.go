@@ -24,8 +24,8 @@ func TestIndexImportedScansOutboxInsideLibrary(t *testing.T) {
 	}
 	c := newTestController(t, root, filepath.Join(t.TempDir(), "cache"))
 
-	c.IndexImported(outside, nil)
-	c.IndexImported(filepath.Join(root, "Imported"), nil)
+	c.IndexImported(outside, []string{outside}, nil, false)
+	c.IndexImported(filepath.Join(root, "Imported"), []string{outbox}, nil, false)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, ok := c.index.GetEntry(filepath.Join(outbox, "a.jpg")); ok {
@@ -59,7 +59,7 @@ func TestIndexImportedScansOnlyFiledDirs(t *testing.T) {
 		}
 	}
 	c := newTestController(t, root, filepath.Join(t.TempDir(), "cache"))
-	c.IndexImported(outbox, []string{filepath.Dir(filed)})
+	c.IndexImported(outbox, []string{filepath.Dir(filed)}, nil, false)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, ok := c.index.GetEntry(filed); ok {

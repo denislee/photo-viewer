@@ -189,7 +189,7 @@ func TestExtractZipCancelledIsIncomplete(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		v := &ImportView{}
-		if _, _, complete := v.extractZip(ctx, zipPath, t.TempDir()); complete {
+		if v.extractZip(ctx, zipPath, t.TempDir(), "").complete {
 			t.Error("complete = true for a cancelled extraction, want false")
 		}
 	})
@@ -200,7 +200,7 @@ func TestExtractZipCancelledIsIncomplete(t *testing.T) {
 			{name: "notes.txt", body: "y", modified: zipAuditDay},
 		})
 		v := &ImportView{}
-		if _, _, complete := v.extractZip(context.Background(), zipPath, t.TempDir()); complete {
+		if v.extractZip(context.Background(), zipPath, t.TempDir(), "").complete {
 			t.Error("complete = true with a non-media entry, want false")
 		}
 	})
@@ -208,7 +208,7 @@ func TestExtractZipCancelledIsIncomplete(t *testing.T) {
 	t.Run("all media", func(t *testing.T) {
 		zipPath := zipWith(t, []zipEntry{{name: "one.jpg", body: "x", modified: zipAuditDay}})
 		v := &ImportView{}
-		if _, _, complete := v.extractZip(context.Background(), zipPath, t.TempDir()); !complete {
+		if !v.extractZip(context.Background(), zipPath, t.TempDir(), "").complete {
 			t.Error("complete = false for an all-media ZIP, want true")
 		}
 	})
@@ -602,7 +602,8 @@ func TestZipBackslashNames(t *testing.T) {
 	makeZip(t, zipPath, []zipEntry{{name: `DCIM\100\IMG.jpg`, body: "payload", modified: zipAuditDay}})
 	inbox := t.TempDir()
 	v := &ImportView{}
-	extracted, stageDir, complete := v.extractZip(context.Background(), zipPath, inbox)
+	res := v.extractZip(context.Background(), zipPath, inbox, "")
+	extracted, stageDir, complete := res.files, res.stageDir, res.complete
 	if !complete {
 		t.Error("complete = false for a backslash-named media entry, want true")
 	}

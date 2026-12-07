@@ -48,7 +48,7 @@ func Run(w *app.Window, ctrl *Controller) error {
 	viewer.SetInvalidate(w.Invalidate)
 	viewer.SetDisplayStore(ctrl.DisplayStore())
 	dups := NewDuplicatesView(ctrl.Index(), ctrl.Store(), ctrl.Thumbs(), w.Invalidate)
-	dups.SetBatchDeleter(ctrl.DeletePaths)
+	dups.SetResolver(ctrl.ResolveDuplicates)
 	imports := NewImportView(w.Invalidate)
 	organize := NewOrganizeView(w.Invalidate)
 	// Wire the organize move pass to the controller's index/thumbnail
@@ -57,15 +57,19 @@ func Run(w *app.Window, ctrl *Controller) error {
 	// files but leaves the grid showing broken/stale entries until a rebuild.
 	organize.SetMover(ctrl.ApplyMove)
 	organize.SetRefresh(ctrl.RefreshActive)
+	organize.SetTwinResolver(ctrl.ResolveDuplicates)
+	organize.SetLooseTarget(ctrl.LooseVideoTarget)
 
 	// Process registry surfaces background work (scan, warm-up, import,
 	// duplicate hash, organize) in the main-screen process bar so the user
 	// can pause / resume / cancel without keeping the modal open.
 	processes := NewProcessRegistry(w.Invalidate)
 	ctrl.SetProcessRegistry(processes)
+	ctrl.EnableBackfill()
 	dups.SetProcessRegistry(processes)
 	imports.SetProcessRegistry(processes)
-	imports.OnFinished = ctrl.IndexImported
+	imports.OnFiled = ctrl.IndexImported
+	imports.LibraryTwins = ctrl.LibraryTwins
 	organize.SetProcessRegistry(processes)
 	processBar := NewProcessBar(processes)
 	processBar.OnOpen = func(kind ProcKind) {

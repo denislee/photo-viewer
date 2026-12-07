@@ -242,7 +242,7 @@ func (t *Toolbar) Layout(gtx layout.Context, th *Theme, path string, count int) 
 			layout.Rigid(iconGap.Layout),
 			icon(&t.duplicatesBtn, th.Icons.Duplicates, "Find duplicates", false, false),
 			layout.Rigid(iconGap.Layout),
-			icon(&t.organizeBtn, th.Icons.Organize, "Organize", false, false),
+			icon(&t.organizeBtn, th.Icons.Organize, "Re-file by date", false, false),
 			layout.Rigid(iconGap.Layout),
 			icon(&t.exportFavBtn, th.Icons.ExportFav, "Export favorites to folder…", false, false),
 

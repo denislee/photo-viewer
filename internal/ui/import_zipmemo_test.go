@@ -95,14 +95,14 @@ func TestImportedZipsRoundTrip(t *testing.T) {
 	}
 	z := filepath.Join(t.TempDir(), "x.zip")
 	makeZip(t, z, []zipEntry{{name: "x.jpg", body: "x", modified: zipAuditDay}})
-	if !m.add(z) {
+	if !m.add(z, "/outbox", false) {
 		t.Fatal("add of an existing ZIP returned false")
 	}
 	saveImportedZips(m)
-	if _, ok := loadImportedZips().lookup(z); !ok {
+	if _, ok := loadImportedZips().lookup(z, "/outbox"); !ok {
 		t.Error("remembered ZIP not found after a reload")
 	}
-	if m.add(filepath.Join(filepath.Dir(z), "gone.zip")) {
+	if m.add(filepath.Join(filepath.Dir(z), "gone.zip"), "/outbox", false) {
 		t.Error("add of a missing ZIP returned true")
 	}
 }
@@ -127,8 +127,9 @@ func TestRunImportForgetsZipWithErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := &ImportView{}
-	v.runImport(context.Background(), Config{InboxDir: t.TempDir(), OutboxDir: t.TempDir()}, []string{src}, nil, false)
-	if _, ok := loadImportedZips().lookup(zipPath); ok {
+	outbox := t.TempDir()
+	v.runImport(context.Background(), Config{InboxDir: t.TempDir(), OutboxDir: outbox}, []string{src}, nil, false)
+	if _, ok := loadImportedZips().lookup(zipPath, outbox); ok {
 		t.Error("a ZIP with a failed entry was remembered as imported")
 	}
 }

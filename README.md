@@ -14,9 +14,12 @@ with a SQLite index, inline video playback through libmpv, and an optional web g
   regenerates it from scratch.
 - Workflows:
   - **Import**: files everything from an Inbox (or an SD card, which can be auto-detected)
-    into `Outbox/YYYY-MM-DD/`.
-  - **Organize**: sorts files into dated folders.
-  - **Duplicates**: finds duplicate files by content hash.
+    into `Outbox/YYYY-MM-DD/`. A file already anywhere in the library is skipped, and a card
+    you import again is checked without reading every old photo in full.
+  - **Re-file by date**: moves files whose capture date disagrees with their date folder
+    to the right one, after a preview where each move can be unticked.
+  - **Duplicates**: finds duplicate files by content hash. It keeps the copy in the correct
+    date folder and moves its favorite and face names to it.
   - **Export favorites**: can re-compress the exported copies.
 - **People**: faces are detected in the background (with the optional `pv-face-detect`
   helper, all on this computer) and grouped by likeness. Name a group to name every face in

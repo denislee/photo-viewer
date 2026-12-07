@@ -34,11 +34,12 @@ type DuplicatesView struct {
 	store  *cache.ThumbStore
 	thumbs *thumbCache
 
-	// batchDeleter is the bulk variant — used by "Delete all newer"
-	// confirmations so 100 duplicates pay for one in-memory patch + one
-	// index transaction instead of N. Nil falls back to repeated calls
-	// to removeOne so tests can exercise the view without a Controller.
-	batchDeleter func(paths []string)
+	// resolver keeps each group's first entry (FindDuplicates ranks the
+	// copy to keep first), carries its favorite and face names over and
+	// trashes the rest in one batch (Controller.ResolveDuplicates, LIB-05).
+	// Nil falls back to removeOne per copy so tests can exercise the view
+	// without a Controller.
+	resolver func(sets []DupResolution)
 	// removeEntries is the index-side bulk removal used by pruneMissing to
 	// drop vanished rows in one transaction. Nil falls back to
 	// idx.RemoveEntries; tests swap it in to count how many batches a prune
@@ -98,11 +99,10 @@ func NewDuplicatesView(idx *cache.Index, store *cache.ThumbStore, thumbs *thumbC
 // the modal open.
 func (d *DuplicatesView) SetProcessRegistry(r *ProcessRegistry) { d.scope.reg = r }
 
-// SetBatchDeleter wires the bulk soft-delete callback. The bulk variant
-// matters for the "delete all newer" flow where dozens of duplicates need
-// removing — without it, each path goes through removeOne and pays for a
-// separate index DELETE and UI patch.
-func (d *DuplicatesView) SetBatchDeleter(f func(paths []string)) { d.batchDeleter = f }
+// SetResolver wires the bulk resolve callback (Controller.ResolveDuplicates):
+// one in-memory patch and one index transaction for a whole "Delete all
+// duplicates", with favorites and face names carried to the kept copy.
+func (d *DuplicatesView) SetResolver(f func(sets []DupResolution)) { d.resolver = f }
 
 // removeOne removes path with a direct unlink, then drops the index row and
 // forgets the thumb. Returns true when the on-disk operation succeeded (or
@@ -390,7 +390,8 @@ func (d *DuplicatesView) Activate() {
 	d.mu.Unlock()
 }
 
-// deleteNewer removes every entry in the selected group except the oldest.
+// deleteNewer removes every entry in the selected group except the copy to
+// keep (Entries[0], see cache.FindDuplicates).
 func (d *DuplicatesView) deleteNewer() {
 	d.mu.Lock()
 	if d.selected < 0 || d.selected >= len(d.groups) {
@@ -403,11 +404,9 @@ func (d *DuplicatesView) deleteNewer() {
 	if len(g.Entries) < 2 {
 		return
 	}
-	paths := make([]string, 0, len(g.Entries)-1)
-	for _, v := range g.Entries[1:] {
-		paths = append(paths, v.Path)
-	}
-	d.removeBatch(paths)
+	set := resolutionFor(g)
+	paths := set.Drop
+	d.removeBatch([]DupResolution{set})
 	// Patch the in-memory groups directly instead of re-querying
 	// FindDuplicates. The controller does the actual index DELETE on a
 	// background goroutine, so an immediate re-query races ahead of it and
@@ -463,42 +462,54 @@ func (d *DuplicatesView) applyDeletion(paths []string) {
 	}
 }
 
-// deleteAllNewer removes every entry in every group except the oldest.
+// deleteAllNewer removes every entry in every group except the copy to keep.
 func (d *DuplicatesView) deleteAllNewer() {
 	d.mu.Lock()
 	groups := d.groups
 	d.confirmingAll = false
 	d.mu.Unlock()
 
+	var sets []DupResolution
 	var paths []string
 	for _, g := range groups {
 		if len(g.Entries) < 2 {
 			continue
 		}
-		for _, v := range g.Entries[1:] {
-			paths = append(paths, v.Path)
-		}
+		set := resolutionFor(g)
+		sets = append(sets, set)
+		paths = append(paths, set.Drop...)
 	}
-	d.removeBatch(paths)
+	d.removeBatch(sets)
 	// In-memory patch rather than a re-query — see deleteNewer/applyDeletion.
 	// Removing every newer copy drops each group to its single oldest member,
 	// so applyDeletion empties the list; a fresh scan only runs on Rescan.
 	d.applyDeletion(paths)
 }
 
-// removeBatch routes through batchDeleter when wired so the Controller can
+// resolutionFor keeps a group's first entry and drops the rest.
+func resolutionFor(g cache.DuplicateGroup) DupResolution {
+	set := DupResolution{Keep: g.Entries[0].Path}
+	for _, e := range g.Entries[1:] {
+		set.Drop = append(set.Drop, e.Path)
+	}
+	return set
+}
+
+// removeBatch routes through the resolver when wired so the Controller can
 // do one in-memory patch + one index transaction; falls back to per-item
 // removeOne otherwise (tests and standalone use of the view).
-func (d *DuplicatesView) removeBatch(paths []string) {
-	if len(paths) == 0 {
+func (d *DuplicatesView) removeBatch(sets []DupResolution) {
+	if len(sets) == 0 {
 		return
 	}
-	if d.batchDeleter != nil {
-		d.batchDeleter(paths)
+	if d.resolver != nil {
+		d.resolver(sets)
 		return
 	}
-	for _, p := range paths {
-		d.removeOne(p)
+	for _, set := range sets {
+		for _, p := range set.Drop {
+			d.removeOne(p)
+		}
 	}
 }
 
@@ -592,7 +603,7 @@ func (d *DuplicatesView) Layout(gtx layout.Context, th *Theme) layout.Dimensions
 			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				if confirmingAll {
-					lbl := material.Label(th.Theme, unit.Sp(13), "Move ALL newer copies to the trash?")
+					lbl := material.Label(th.Theme, unit.Sp(13), "Move every extra copy to the trash? Each group keeps the copy marked KEEP (in its correct date folder, without a _N suffix, favorited or named, then oldest); favorites and face names move to it.")
 					lbl.Color = color.NRGBA{R: 0xc0, G: 0x40, B: 0x40, A: 0xff}
 					lbl.Font.Weight = 700
 					yes := material.Button(th.Theme, &d.confirmAllBtn, "Yes, Trash All")
@@ -618,7 +629,7 @@ func (d *DuplicatesView) Layout(gtx layout.Context, th *Theme) layout.Dimensions
 						if len(groups) == 0 {
 							return layout.Dimensions{}
 						}
-						return material.Button(th.Theme, &d.acceptAllBtn, "Delete All Newer").Layout(gtx)
+						return material.Button(th.Theme, &d.acceptAllBtn, "Delete All Duplicates").Layout(gtx)
 					}),
 				)
 			}),
@@ -797,7 +808,7 @@ func (d *DuplicatesView) layoutDetail(gtx layout.Context, th *Theme, groups []ca
 		newer := len(g.Entries) - 1
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Label(th.Theme, unit.Sp(13),
-				fmt.Sprintf("Move %d newer copies to the trash? The oldest one will be kept.", newer))
+				fmt.Sprintf("Move %d copies to the trash? The copy marked KEEP stays, with their favorite and face names.", newer))
 			lbl.Color = th.Foreground
 			lbl.Font.Weight = 600
 			return lbl.Layout(gtx)
@@ -815,7 +826,7 @@ func (d *DuplicatesView) layoutDetail(gtx layout.Context, th *Theme, groups []ca
 		}))
 	} else if len(g.Entries) >= 2 {
 		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			btn := material.Button(th.Theme, &d.deleteBtn, fmt.Sprintf("Delete %d newer (keep oldest)", len(g.Entries)-1))
+			btn := material.Button(th.Theme, &d.deleteBtn, fmt.Sprintf("Delete %d copies (keep marked)", len(g.Entries)-1))
 			return btn.Layout(gtx)
 		}))
 	}
@@ -824,7 +835,7 @@ func (d *DuplicatesView) layoutDetail(gtx layout.Context, th *Theme, groups []ca
 }
 
 // layoutEntryCard draws a single duplicate-entry row with thumbnail, path,
-// mtime, and a "KEEP" tag on the oldest copy.
+// mtime, and a "KEEP" tag on the copy to keep (Entries[0]).
 func (d *DuplicatesView) layoutEntryCard(gtx layout.Context, th *Theme, e cache.Entry, oldest bool, thumbPx int) layout.Dimensions {
 	pad := layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8)}
 	macro := op.Record(gtx.Ops)
@@ -842,7 +853,7 @@ func (d *DuplicatesView) layoutEntryCard(gtx layout.Context, th *Theme, e cache.
 								tag := "NEWER"
 								col := color.NRGBA{R: 0xb0, G: 0x60, B: 0x40, A: 0xff}
 								if oldest {
-									tag = "KEEP (oldest)"
+									tag = "KEEP"
 									col = color.NRGBA{R: 0x40, G: 0x90, B: 0x50, A: 0xff}
 								}
 								return drawTagPill(gtx, th, tag, col)

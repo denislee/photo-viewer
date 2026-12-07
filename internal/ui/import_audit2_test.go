@@ -427,9 +427,9 @@ func TestImportSubdirProgressCompletesOnCopyFailure(t *testing.T) {
 	}
 }
 
-// TestOnFinishedGetsFiledDirs is the OPT-07 guard on the import side: the
+// TestOnFiledGetsFiledDirs is the OPT-07 guard on the import side: the
 // re-index callback gets exactly the date folders the run filed into.
-func TestOnFinishedGetsFiledDirs(t *testing.T) {
+func TestOnFiledGetsFiledDirs(t *testing.T) {
 	mtimeProber(t)
 	card := t.TempDir()
 	writeAt(t, filepath.Join(card, "a.jpg"), "a", zipAuditDay)
@@ -437,13 +437,17 @@ func TestOnFinishedGetsFiledDirs(t *testing.T) {
 	outbox := t.TempDir()
 	got := make(chan []string, 1)
 	v := NewImportView(func() {})
-	v.OnFinished = func(_ string, dirs []string) { got <- dirs }
+	v.OnFiled = func(_ string, dirs []string, _ map[string]time.Time, final bool) {
+		if final {
+			got <- dirs
+		}
+	}
 	v.startImport(Config{InboxDir: t.TempDir(), OutboxDir: outbox})
-	// No sources were set: nothing filed, OnFinished not called.
+	// No sources were set: nothing filed, OnFiled not called.
 	waitNotRunning(t, v)
 	select {
 	case d := <-got:
-		t.Fatalf("OnFinished called for an empty run with %v", d)
+		t.Fatalf("OnFiled called for an empty run with %v", d)
 	default:
 	}
 	v.mu.Lock()
@@ -455,10 +459,10 @@ func TestOnFinishedGetsFiledDirs(t *testing.T) {
 	select {
 	case d := <-got:
 		if !slices.Equal(d, want) {
-			t.Errorf("OnFinished dirs = %v, want %v", d, want)
+			t.Errorf("OnFiled dirs = %v, want %v", d, want)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("OnFinished not called")
+		t.Fatal("OnFiled not called")
 	}
 }
 

@@ -259,6 +259,11 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 		}
 	}
 	c.tidyRenditions(ctx, proc)
+	// A completed scan of the whole library starts the idle-time backfill of
+	// quick hashes and capture dates (LIB-06; GUI only, once at a time).
+	if ctx.Err() == nil && len(dirs) == 1 && filepath.Clean(dirs[0]) == filepath.Clean(c.libraryRoot) {
+		c.maybeBackfill()
+	}
 }
 
 // tidyRenditions runs after a completed scan: renditions of files moved

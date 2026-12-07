@@ -264,6 +264,8 @@ const configFixture = `{
   "outbox_dir": "/out",
   "import_delete_source": true,
   "sd_card_auto_detect": true,
+  "import_verify_duplicates": true,
+  "import_skip_copy_verify": true,
   "show_shortcut_hints": true,
   "group_by_year": true,
   "sidebar_width_dp": 240,

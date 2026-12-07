@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -11,10 +12,15 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/dns/photo-viewer/internal/scan"
 )
 
 // DuplicateGroup is a set of entries that share identical content.
@@ -242,6 +248,21 @@ func (i *Index) hashPass(
 // the hashing pass without restarting it. It must be cheap and safe to
 // call from any goroutine.
 func (i *Index) EnsureHashes(ctx context.Context, progress func(done, total int), waitIfPaused func()) error {
+	return i.ensureHashes(ctx, progress, waitIfPaused, true)
+}
+
+// EnsureQuickHashes fills the cached quick_hash of size-collision rows only
+// (LIB-06), which the import duplicate check (IMP-21) reads instead of hashing
+// the library copy. It runs EnsureHashes' phase 1 and stops before the full
+// SHA-256 pass.
+func (i *Index) EnsureQuickHashes(ctx context.Context, progress func(done, total int), waitIfPaused func()) error {
+	return i.ensureHashes(ctx, progress, waitIfPaused, false)
+}
+
+// ensureHashes is the shared implementation behind EnsureHashes and
+// EnsureQuickHashes. With full=false it returns right after phase 1 (quick
+// hashes), skipping the full SHA-256 pass.
+func (i *Index) ensureHashes(ctx context.Context, progress func(done, total int), waitIfPaused func(), full bool) error {
 	// Derive a cancellable child context so that every return path — a flush
 	// error in particular — tears the worker pools down before returning.
 	// Without this, an early return leaves the results channel with no reader:
@@ -328,6 +349,10 @@ func (i *Index) EnsureHashes(ctx context.Context, progress func(done, total int)
 		}
 	}
 
+	if !full {
+		return ctx.Err()
+	}
+
 	// Group by quick hash alone. Size is mixed into the digest by quickHash,
 	// so a quick-hash collision already implies same size — no need for a
 	// composite (size, quick) key.
@@ -385,7 +410,8 @@ func (i *Index) EnsureHashes(ctx context.Context, progress func(done, total int)
 // SQLite to build a temp b-tree over every duplicate row before returning the
 // first one.
 const findDuplicatesSQL = `
-		SELECT path, type, size, mtime, thumb_id, content_hash
+		SELECT path, type, size, mtime, thumb_id, content_hash, favorite, media_date,
+			(SELECT COUNT(*) FROM face_tags t WHERE t.path = entries.path AND t.verdict = 'confirmed')
 		FROM entries
 		WHERE content_hash IS NOT NULL AND content_hash != ''
 		AND content_hash IN (
@@ -395,9 +421,26 @@ const findDuplicatesSQL = `
 		)
 	`
 
+// duplicateSuffixRe matches the collision suffix RenameUnique appends
+// ("x_1.jpg"): a stem ending this way was produced by a name clash, not by a
+// user.
+var duplicateSuffixRe = regexp.MustCompile(`_[1-9][0-9]*$`)
+
+// dupRank holds the fields FindDuplicates ranks a group's entries by.
+type dupRank struct {
+	dated  bool // media_date known and matching the file's date folder
+	plain  bool // stem has no collision suffix
+	fav    bool
+	tagged bool // has at least one confirmed tag
+	mtime  time.Time
+	path   string
+}
+
 // FindDuplicates returns groups of entries (size >= 2) that share content
-// hash. Groups are ordered by content hash; within each group, entries are
-// ordered by ModTime ascending (oldest first), ties broken by Path.
+// hash. Groups are ordered by content hash. Within each group Entries[0] is the
+// copy to keep (LIB-05), ordered by, first difference wins: the entry whose
+// media_date is known and matches its date folder; a stem without a collision
+// suffix; favorite; has confirmed face tags; older ModTime; path ascending.
 //
 // The ordering is done here rather than in SQL (see findDuplicatesSQL): the
 // SQLite query would otherwise pay for a temp b-tree across the whole result
@@ -410,16 +453,31 @@ func (i *Index) FindDuplicates() []DuplicateGroup {
 	}
 	defer rows.Close()
 
+	ranks := map[string]dupRank{}
 	groupsByHash := map[string]*DuplicateGroup{}
 	var order []string
 	for rows.Next() {
 		var e Entry
 		var mtimeUnix int64
 		var hash string
-		if err := rows.Scan(&e.Path, &e.Type, &e.Size, &mtimeUnix, &e.ThumbID, &hash); err != nil {
+		var mediaDate sql.NullInt64
+		var fav int
+		var confirmed int
+		if err := rows.Scan(&e.Path, &e.Type, &e.Size, &mtimeUnix, &e.ThumbID, &hash, &fav, &mediaDate, &confirmed); err != nil {
 			continue
 		}
 		e.ModTime = time.Unix(mtimeUnix, 0)
+		e.Favorite = fav != 0
+		stem := strings.TrimSuffix(filepath.Base(e.Path), filepath.Ext(e.Path))
+		ranks[e.Path] = dupRank{
+			dated: mediaDate.Valid &&
+				scan.SameDateFolder(e.Path, time.Unix(mediaDate.Int64, 0).Local()),
+			plain:  !duplicateSuffixRe.MatchString(stem),
+			fav:    e.Favorite,
+			tagged: confirmed > 0,
+			mtime:  e.ModTime,
+			path:   e.Path,
+		}
 		g, ok := groupsByHash[hash]
 		if !ok {
 			g = &DuplicateGroup{Hash: hash}
@@ -437,14 +495,39 @@ func (i *Index) FindDuplicates() []DuplicateGroup {
 	for _, h := range order {
 		g := groupsByHash[h]
 		slices.SortFunc(g.Entries, func(a, b Entry) int {
-			if c := a.ModTime.Compare(b.ModTime); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.Path, b.Path)
+			return compareDupRank(ranks[a.Path], ranks[b.Path])
 		})
 		out = append(out, *g)
 	}
 	return out
+}
+
+// compareDupRank orders two group entries so the copy to keep comes first.
+func compareDupRank(a, b dupRank) int {
+	if c := cmp.Compare(boolRank(a.dated), boolRank(b.dated)); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(boolRank(a.plain), boolRank(b.plain)); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(boolRank(a.fav), boolRank(b.fav)); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(boolRank(a.tagged), boolRank(b.tagged)); c != 0 {
+		return c
+	}
+	if c := a.mtime.Compare(b.mtime); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.path, b.path)
+}
+
+// boolRank makes true sort before false.
+func boolRank(v bool) int {
+	if v {
+		return 0
+	}
+	return 1
 }
 
 // RemoveEntry deletes a single row from the index by path, together with any

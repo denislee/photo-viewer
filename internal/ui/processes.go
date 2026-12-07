@@ -20,6 +20,7 @@ const (
 	ProcExportFavorites
 	ProcExportSelection
 	ProcFaces
+	ProcBackfill
 )
 
 func (k ProcKind) String() string {
@@ -29,7 +30,7 @@ func (k ProcKind) String() string {
 	case ProcDuplicates:
 		return "Duplicates"
 	case ProcOrganize:
-		return "Organize"
+		return "Re-file"
 	case ProcScan:
 		return "Indexing"
 	case ProcWarmUp:
@@ -40,6 +41,8 @@ func (k ProcKind) String() string {
 		return "Export selection"
 	case ProcFaces:
 		return "Faces"
+	case ProcBackfill:
+		return "Dating library"
 	}
 	return "Process"
 }

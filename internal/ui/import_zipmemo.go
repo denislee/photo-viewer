@@ -24,16 +24,31 @@ var importedZipsPath = func() string {
 // maxImportedZips caps the memory; the oldest records are dropped first.
 const maxImportedZips = 2000
 
-// zipRecord identifies one fully imported ZIP version.
+// zipRecord identifies one ZIP version whose media were all imported into
+// one Outbox.
 type zipRecord struct {
 	Size     int64     `json:"size"`
 	ModTime  int64     `json:"mtime_ns"`
 	Imported time.Time `json:"imported"`
+	// NonMedia: the ZIP also holds entries import never extracts (a
+	// Takeout archive's .json sidecars), so Delete source never removes it
+	// and a Delete-source run may skip it too (IMP-24).
+	NonMedia bool `json:"non_media,omitempty"`
 }
 
-// importedZips maps a ZIP's absolute path to the version that was imported.
-// A ZIP that changed since (size or mtime) is imported again.
+// importedZips maps an Outbox + ZIP pair (zipMemoKey) to the ZIP version
+// imported into that Outbox. A ZIP that changed since (size or mtime), or
+// that is imported into another Outbox, is imported again (IMP-25). Records
+// written before IMP-25 are keyed by the ZIP alone and never match.
 type importedZips map[string]zipRecord
+
+// zipMemoKey keys a record by the absolute Outbox and ZIP paths.
+func zipMemoKey(outbox, zipAbs string) string {
+	if abs, err := filepath.Abs(outbox); err == nil {
+		outbox = abs
+	}
+	return outbox + "\x00" + zipAbs
+}
 
 // loadImportedZips reads the memory; a missing or unreadable file is empty.
 func loadImportedZips() importedZips {
@@ -88,27 +103,30 @@ func zipKey(z string) (string, zipRecord, bool) {
 	return abs, zipRecord{Size: fi.Size(), ModTime: fi.ModTime().UnixNano()}, true
 }
 
-// lookup reports when z was imported, if this exact version was.
-func (m importedZips) lookup(z string) (time.Time, bool) {
+// lookup returns the record of z's current version imported into outbox.
+func (m importedZips) lookup(z, outbox string) (zipRecord, bool) {
 	abs, cur, ok := zipKey(z)
 	if !ok {
-		return time.Time{}, false
+		return zipRecord{}, false
 	}
-	rec, ok := m[abs]
+	rec, ok := m[zipMemoKey(outbox, abs)]
 	if !ok || rec.Size != cur.Size || rec.ModTime != cur.ModTime {
-		return time.Time{}, false
+		return zipRecord{}, false
 	}
-	return rec.Imported, true
+	return rec, true
 }
 
-// add remembers z's current version as imported now. It reports whether the
-// memory changed (false when z is gone, e.g. deleted after import).
-func (m importedZips) add(z string) bool {
+// add remembers z's current version as imported into outbox now. nonMedia
+// records that the ZIP also holds entries import never extracts. It reports
+// whether the memory changed (false when z is gone, e.g. deleted after
+// import).
+func (m importedZips) add(z, outbox string, nonMedia bool) bool {
 	abs, cur, ok := zipKey(z)
 	if !ok {
 		return false
 	}
 	cur.Imported = time.Now()
-	m[abs] = cur
+	cur.NonMedia = nonMedia
+	m[zipMemoKey(outbox, abs)] = cur
 	return true
 }

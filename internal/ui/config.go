@@ -32,6 +32,15 @@ type Config struct {
 	// attached removable devices (block-device uevents on Linux, lsblk polling
 	// elsewhere) and prompts the user to import from them.
 	SDCardAutoDetect bool `json:"sd_card_auto_detect"`
+	// ImportVerifyDuplicates makes an import that keeps its source confirm
+	// every duplicate byte by byte instead of by name, size, mtime and the
+	// first and last 64 KiB (OPT-11). Off by default: a re-imported card is
+	// then not read in full. Delete source always compares byte by byte.
+	ImportVerifyDuplicates bool `json:"import_verify_duplicates"`
+	// ImportSkipCopyVerify turns off re-reading a copy from disk before its
+	// source is deleted (SAFE-01). Stored inverted so verification is on by
+	// default.
+	ImportSkipCopyVerify bool `json:"import_skip_copy_verify"`
 
 	// --- Interface, set in Settings (settings_interface.go) ---
 

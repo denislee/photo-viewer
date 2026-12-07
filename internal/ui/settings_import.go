@@ -32,6 +32,8 @@ type importSection struct {
 	// ImportDeleteSource key; ImportView.Show re-reads it).
 	deleteSource widget.Bool
 	sdAutoDetect widget.Bool
+	verifyDups   widget.Bool // ImportVerifyDuplicates
+	verifyCopies widget.Bool // !ImportSkipCopyVerify
 
 	mu     sync.Mutex
 	status string
@@ -54,6 +56,8 @@ func (s *importSection) show(c Config) {
 	s.outboxEditor.SetText(c.OutboxDir)
 	s.deleteSource.Value = c.ImportDeleteSource
 	s.sdAutoDetect.Value = c.SDCardAutoDetect
+	s.verifyDups.Value = c.ImportVerifyDuplicates
+	s.verifyCopies.Value = !c.ImportSkipCopyVerify
 	s.setStatus("")
 }
 
@@ -142,6 +146,14 @@ func (s *importSection) layout(gtx layout.Context, th *Theme) layout.Dimensions 
 		val := s.sdAutoDetect.Value
 		UpdateConfig(func(c *Config) { c.SDCardAutoDetect = val })
 	}
+	if s.verifyDups.Update(gtx) {
+		val := s.verifyDups.Value
+		UpdateConfig(func(c *Config) { c.ImportVerifyDuplicates = val })
+	}
+	if s.verifyCopies.Update(gtx) {
+		val := s.verifyCopies.Value
+		UpdateConfig(func(c *Config) { c.ImportSkipCopyVerify = !val })
+	}
 
 	return column(gtx,
 		layout.Rigid(sectionHeader(th, "Import",
@@ -168,6 +180,10 @@ func (s *importSection) layout(gtx layout.Context, th *Theme) layout.Dimensions 
 		layout.Rigid(checkbox(th, &s.deleteSource, "Delete source files after a successful import")),
 		vspace(4),
 		layout.Rigid(checkbox(th, &s.sdAutoDetect, "Suggest import when a USB drive or SD card is connected")),
+		vspace(4),
+		layout.Rigid(checkbox(th, &s.verifyCopies, "Verify copies before deleting source files")),
+		vspace(4),
+		layout.Rigid(checkbox(th, &s.verifyDups, "Verify duplicates byte by byte when the source is kept (slower re-imports)")),
 	)
 }
 

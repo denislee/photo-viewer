@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -250,9 +251,16 @@ func (c *Controller) patchLocalDeletion(paths []string, intoTrash bool) (allLoca
 // failure forces one too, so the next paint resurfaces the index's truth
 // instead of phantom rows with broken cells.
 func (c *Controller) performDeletion(paths []string, recount bool) {
-	// failed collects the paths that must be unlinked: every path when there
-	// is no trash dir, otherwise those whose rename into the trash failed
-	// (e.g. EXDEV).
+	c.deleteBatch(paths, recount, false)
+}
+
+// deleteBatch is performDeletion. A path whose rename into the trash fails
+// (e.g. EXDEV) is unlinked, unless keepOnFail is set: then it stays on disk
+// and in the index, and a recount resurfaces it (LIB-05: a bulk dedupe must
+// stay undoable).
+func (c *Controller) deleteBatch(paths []string, recount, keepOnFail bool) {
+	// failed collects the paths whose rename into the trash failed (every
+	// path when there is no trash dir).
 	failed := paths
 	if c.trashDir != "" {
 		failed = nil
@@ -264,7 +272,11 @@ func (c *Controller) performDeletion(paths []string, recount bool) {
 				}
 				continue
 			}
-			log.Printf("trash: rename failed for %s (%v); falling back to remove", p, err)
+			if keepOnFail {
+				log.Printf("trash: rename failed for %s (%v); left in place", p, err)
+			} else {
+				log.Printf("trash: rename failed for %s (%v); falling back to remove", p, err)
+			}
 			failed = append(failed, p)
 		}
 		if len(failed) > 0 {
@@ -272,6 +284,21 @@ func (c *Controller) performDeletion(paths []string, recount bool) {
 			// actually make it into the trash dir.
 			c.bumpTrashCount(-len(failed))
 		}
+	}
+	gone := paths
+	if keepOnFail && len(failed) > 0 {
+		kept := make(map[string]bool, len(failed))
+		for _, p := range failed {
+			kept[p] = true
+		}
+		gone = nil
+		for _, p := range paths {
+			if !kept[p] {
+				gone = append(gone, p)
+			}
+		}
+		failed = nil
+		recount = true // the local patch already dropped the kept paths
 	}
 	for _, p := range failed {
 		if c.store != nil {
@@ -281,13 +308,59 @@ func (c *Controller) performDeletion(paths []string, recount bool) {
 			log.Printf("delete: remove failed for %s: %v", p, rmErr)
 		}
 	}
-	if err := c.index.RemoveEntries(paths); err != nil {
-		log.Printf("delete: index cleanup failed for %d path(s): %v", len(paths), err)
+	if err := c.index.RemoveEntries(gone); err != nil {
+		log.Printf("delete: index cleanup failed for %d path(s): %v", len(gone), err)
 		recount = true
 	}
 	if recount {
 		c.scheduleRefreshRecount(c.activeDir())
 	}
+}
+
+// DupResolution resolves one set of identical files: Keep stays, Drop goes to
+// the trash.
+type DupResolution struct {
+	Keep string
+	Drop []string
+}
+
+// ResolveDuplicates carries each set's favorite flag and face decisions onto
+// the copy it keeps, then moves the other copies to the trash (LIB-05). A
+// copy that cannot be moved into the trash is left in place, never unlinked,
+// so a bulk dedupe can always be undone; a set whose carry-over fails is
+// left alone entirely. Used by the Duplicates view and by Re-file by date.
+// The work runs off the caller's goroutine (the people-op lock and the index
+// writes may block); DrainDeletions waits for it.
+func (c *Controller) ResolveDuplicates(sets []DupResolution) {
+	if len(sets) == 0 {
+		return
+	}
+	sets = slices.Clone(sets)
+	c.deletions.Go(func() { c.resolveDuplicates(sets) })
+}
+
+func (c *Controller) resolveDuplicates(sets []DupResolution) {
+	var drop []string
+	c.faces.ops.Lock()
+	for _, r := range sets {
+		if r.Keep == "" || len(r.Drop) == 0 {
+			continue
+		}
+		err := c.mutate(func(idx *cache.Index) error { return idx.MergeDuplicateInto(r.Keep, r.Drop) })
+		if err != nil {
+			log.Printf("duplicates: keep %s: carry favorite/face names over: %v (copies left in place)", r.Keep, err)
+			continue
+		}
+		drop = append(drop, r.Drop...)
+	}
+	c.faces.ops.Unlock()
+	if len(drop) == 0 {
+		return
+	}
+	c.bumpPeople()
+	c.patchLocalDeletion(drop, c.trashDir != "")
+	// Always recount: the kept copies may have just become favorites.
+	c.deleteBatch(drop, true, true)
 }
 
 // isInTrash reports whether path lives under the trash dir. Used so a
