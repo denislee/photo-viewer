@@ -50,11 +50,15 @@ var (
 // far to the indexer (OPT-14). A var so tests can flush after every unit.
 var indexFlushEvery = 30 * time.Second
 
-// mountDeviceFn / unmountDeviceFn are the udisksctl calls the SD-card picker
-// makes, indirected so tests can stub them.
+// mountDeviceFn / unmountDeviceFn are the udisksctl calls the device picker
+// makes, and mountAsRootFn / unmountAsRootFn the sudo fallback for a device
+// polkit will not mount without an administrator; indirected so tests can
+// stub them.
 var (
 	mountDeviceFn   = mountDevice
 	unmountDeviceFn = unmountDevice
+	mountAsRootFn   = mountDeviceAsRoot
+	unmountAsRootFn = unmountDeviceAsRoot
 )
 
 // inboxProbe reports whether the Inbox holds at least one importable file,
@@ -120,11 +124,12 @@ type ImportView struct {
 	// an older check landing late (U5-08). Guarded by mu.
 	showGen int
 
-	// SD-card picker state. sdShown toggles the inline device list under the
+	// Device picker state. sdShown toggles the inline device list under the
 	// add row; sdDevices is the last lsblk snapshot; sdError surfaces a
 	// detection or mount failure. sdMounts records devices we mounted
 	// ourselves so they can be unmounted automatically when the import
-	// finishes (or the overlay is closed).
+	// finishes (or the overlay is closed). sdAuthDev is the device waiting for
+	// an administrator password (polkit refused to mount it), nil otherwise.
 	sdShown    bool
 	sdDevices  []removableDevice
 	sdError    string
@@ -132,6 +137,7 @@ type ImportView struct {
 	sdBusyDev  string // device path currently being mounted, "" otherwise
 	sdMounts   []sdMount
 	sdBtns     []widget.Clickable
+	sdAuthDev  *removableDevice
 
 	// UI state.
 	closeBtn      widget.Clickable
@@ -142,16 +148,21 @@ type ImportView struct {
 	addSDBtn      widget.Clickable
 	sdRefreshBtn  widget.Clickable
 	sdHideBtn     widget.Clickable
+	sdAuthBtn     widget.Clickable
+	sdAuthCancel  widget.Clickable
+	sdPassEditor  widget.Editor
 	deleteCheck   widget.Bool
 	addPathEditor widget.Editor
 }
 
-// sdMount tracks a removable device that the import view mounted itself.
-// After the import completes (or the user closes the overlay) the mount is
-// released via udisksctl so the user can safely pull the card.
+// sdMount tracks a device that the import view mounted itself. After the
+// import completes (or the user closes the overlay) the mount is released —
+// via udisksctl, or via sudo with the password it was mounted with (auth) —
+// so the user can safely pull the card.
 type sdMount struct {
 	DevicePath string
-	MountPath  string // where it is mounted: the import source it backs
+	MountPath  string    // where it is mounted: the import source it backs
+	auth       *rootAuth // non-nil when mounted with sudo
 }
 
 // NewImportView wires the import overlay.
@@ -160,6 +171,9 @@ func NewImportView(invalidate func()) *ImportView {
 	v.initTaskView(invalidate)
 	v.addPathEditor.SingleLine = true
 	v.addPathEditor.Submit = true
+	v.sdPassEditor.SingleLine = true
+	v.sdPassEditor.Submit = true
+	v.sdPassEditor.Mask = '•'
 	return v
 }
 
@@ -187,6 +201,7 @@ func (v *ImportView) Show() {
 	v.sdError = ""
 	v.sdScanning = false
 	v.sdBusyDev = ""
+	v.sdAuthDev = nil
 	// Nothing should be left here (Close and the run's cleanup release their
 	// mounts), but a mount that landed after the overlay closed must still be
 	// released rather than forgotten (IMP-18).
@@ -236,7 +251,7 @@ func (v *ImportView) Show() {
 // ShowForDevice opens the overlay and queues the given removable device as
 // the sole import source, optionally toggling "delete source after import"
 // to the requested value. Used by the SD-card prompt to skip the manual
-// "click SD Card → click device" dance.
+// "click Devices → click device" dance.
 func (v *ImportView) ShowForDevice(dev removableDevice, deleteSource bool) {
 	v.Show()
 	v.mu.Lock()
@@ -278,7 +293,14 @@ func (v *ImportView) Close() {
 func (v *ImportView) unmountAll(mounts []sdMount) {
 	for _, m := range mounts {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := unmountDeviceFn(ctx, m.DevicePath); err != nil {
+		var err error
+		if m.auth != nil {
+			err = unmountAsRootFn(ctx, m.MountPath, m.auth.pw)
+			m.auth.wipe()
+		} else {
+			err = unmountDeviceFn(ctx, m.DevicePath)
+		}
+		if err != nil {
 			v.appendLog("[WARN] Could not unmount " + m.DevicePath + ": " + err.Error())
 		} else {
 			v.appendLog("Unmounted " + m.DevicePath + ".")
@@ -301,7 +323,7 @@ func (v *ImportView) refreshSDDevices() {
 	if v.invalidate != nil {
 		v.invalidate()
 	}
-	devices, err := listRemovableDevices()
+	devices, err := listMountableDevices()
 	v.mu.Lock()
 	v.sdScanning = false
 	if err != nil {
@@ -319,15 +341,24 @@ func (v *ImportView) refreshSDDevices() {
 
 // handleSDDeviceClick mounts the selected device (if not already mounted) and
 // adds the mount path to importDirs. Devices we mounted ourselves are tracked
-// in sdMounts so they get unmounted after the import finishes.
-func (v *ImportView) handleSDDeviceClick(dev removableDevice) {
+// in sdMounts so they get unmounted after the import finishes. When polkit
+// refuses the mount the picker asks for an administrator password instead.
+func (v *ImportView) handleSDDeviceClick(dev removableDevice) { v.mountAndAdd(dev, nil) }
+
+// mountAndAdd is handleSDDeviceClick with an optional sudo password: nil
+// mounts through udisks, non-nil through sudo. The password is kept (for the
+// unmount) only when the mount succeeds, and wiped otherwise.
+func (v *ImportView) mountAndAdd(dev removableDevice, password []byte) {
+	auth := &rootAuth{pw: password}
 	v.mu.Lock()
 	if v.sdBusyDev != "" {
 		v.mu.Unlock()
+		auth.wipe()
 		return
 	}
 	v.sdBusyDev = dev.Path
 	v.sdError = ""
+	v.sdAuthDev = nil
 	v.mu.Unlock()
 	if v.invalidate != nil {
 		v.invalidate()
@@ -337,14 +368,33 @@ func (v *ImportView) handleSDDeviceClick(dev removableDevice) {
 	mountedByUs := false
 	if mountPath == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		path, err := mountDeviceFn(ctx, dev.Path)
+		var path string
+		var err error
+		if password != nil {
+			path, err = mountAsRootFn(ctx, dev, password)
+		} else {
+			path, err = mountDeviceFn(ctx, dev.Path)
+		}
 		cancel()
 		if err != nil {
+			auth.wipe()
+			needsAuth := errors.Is(err, errMountNeedsAuth) || errors.Is(err, errBadPassword)
 			v.mu.Lock()
 			v.sdBusyDev = ""
 			v.sdError = err.Error()
+			if needsAuth {
+				// Open the picker too: a card from the SD prompt
+				// (ShowForDevice) gets here without it.
+				d := dev
+				v.sdAuthDev = &d
+				v.sdShown = true
+			}
 			v.mu.Unlock()
-			v.appendLog("[ERROR] Mount " + dev.Path + ": " + err.Error())
+			if needsAuth {
+				v.appendLog(dev.Path + ": " + err.Error() + " — enter it above to mount with sudo.")
+			} else {
+				v.appendLog("[ERROR] Mount " + dev.Path + ": " + err.Error())
+			}
 			if v.invalidate != nil {
 				v.invalidate()
 			}
@@ -352,11 +402,21 @@ func (v *ImportView) handleSDDeviceClick(dev removableDevice) {
 		}
 		mountPath = path
 		mountedByUs = true
-		v.appendLog("Mounted " + dev.Path + " at " + mountPath + ".")
+		how := ""
+		if password != nil {
+			how = " (with sudo)"
+		}
+		v.appendLog("Mounted " + dev.Path + " at " + mountPath + how + ".")
 	} else {
 		v.appendLog("Using already-mounted " + dev.Path + " at " + mountPath + ".")
 	}
 
+	m := sdMount{DevicePath: dev.Path, MountPath: mountPath}
+	if mountedByUs && password != nil {
+		m.auth = auth
+	} else {
+		auth.wipe()
+	}
 	v.mu.Lock()
 	v.sdBusyDev = ""
 	if mountedByUs && !v.Open && !v.running {
@@ -364,7 +424,7 @@ func (v *ImportView) handleSDDeviceClick(dev removableDevice) {
 		// already released the mounts it knew about, so release this one now
 		// instead of leaving the card mounted (IMP-18).
 		v.mu.Unlock()
-		v.unmountAll([]sdMount{{DevicePath: dev.Path, MountPath: mountPath}})
+		v.unmountAll([]sdMount{m})
 		return
 	}
 	running := v.running
@@ -373,7 +433,7 @@ func (v *ImportView) handleSDDeviceClick(dev removableDevice) {
 		v.importDirs = append(v.importDirs, mountPath)
 	}
 	if mountedByUs {
-		v.sdMounts = append(v.sdMounts, sdMount{DevicePath: dev.Path, MountPath: mountPath})
+		v.sdMounts = append(v.sdMounts, m)
 	}
 	// Refresh the device's mount state in the picker.
 	for i := range v.sdDevices {
@@ -438,8 +498,10 @@ func (v *ImportView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	if v.sdHideBtn.Clicked(gtx) {
 		v.mu.Lock()
 		v.sdShown = false
+		v.sdAuthDev = nil
 		v.mu.Unlock()
 	}
+	v.updateSDAuth(gtx)
 	v.mu.Lock()
 	devSnapshot := append([]removableDevice(nil), v.sdDevices...)
 	if len(v.sdBtns) < len(devSnapshot) {
@@ -493,6 +555,7 @@ func (v *ImportView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	sdError := v.sdError
 	sdScanning := v.sdScanning
 	sdBusyDev := v.sdBusyDev
+	sdAuthDev := v.sdAuthDev
 	v.mu.Unlock()
 
 	pad := layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(12), Right: unit.Dp(12)}
@@ -516,7 +579,7 @@ func (v *ImportView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 					return layout.Dimensions{}
 				}
 				return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return v.layoutSDPicker(gtx, th, devSnapshot, sdError, sdScanning, sdBusyDev)
+					return v.layoutSDPicker(gtx, th, devSnapshot, sdError, sdScanning, sdBusyDev, sdAuthDev)
 				})
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
@@ -563,25 +626,62 @@ func (v *ImportView) layoutAddRow(gtx layout.Context, th *Theme) layout.Dimensio
 		layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 		layout.Rigid(material.Button(th.Theme, &v.addZipBtn, "Add ZIP").Layout),
 		layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-		layout.Rigid(material.Button(th.Theme, &v.addSDBtn, "SD Card").Layout),
+		layout.Rigid(material.Button(th.Theme, &v.addSDBtn, "Devices").Layout),
 	)
 }
 
-// layoutSDPicker renders the inline removable-device picker shown after the
-// user clicks the "SD Card" button. Each device is a clickable row; clicking
-// one mounts it (in the background) and adds the mount point as an import
-// source. The header row exposes Refresh and Hide.
-func (v *ImportView) layoutSDPicker(gtx layout.Context, th *Theme, devices []removableDevice, errMsg string, scanning bool, busyDev string) layout.Dimensions {
+// updateSDAuth handles the password row: Mount (or Enter) hands the typed
+// password to a sudo mount of the waiting device, Cancel drops the request.
+// The editor is emptied as soon as nothing waits for it, so a typed password
+// never outlives its request.
+func (v *ImportView) updateSDAuth(gtx layout.Context) {
+	submit := v.sdAuthBtn.Clicked(gtx)
+	for {
+		ev, ok := v.sdPassEditor.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, ok := ev.(widget.SubmitEvent); ok {
+			submit = true
+		}
+	}
+	cancel := v.sdAuthCancel.Clicked(gtx)
+	v.mu.Lock()
+	dev := v.sdAuthDev
+	if cancel {
+		v.sdAuthDev, v.sdError, dev = nil, "", nil
+	}
+	v.mu.Unlock()
+	if dev == nil {
+		if v.sdPassEditor.Len() > 0 {
+			v.sdPassEditor.SetText("")
+		}
+		return
+	}
+	if submit && v.sdPassEditor.Len() > 0 {
+		pw := []byte(v.sdPassEditor.Text())
+		v.sdPassEditor.SetText("")
+		go v.mountAndAdd(*dev, pw)
+	}
+}
+
+// layoutSDPicker renders the inline device picker shown after the user clicks
+// the "Devices" button: removable cards and drives plus unmounted internal
+// filesystems. Each device is a clickable row; clicking one mounts it (in the
+// background) and adds the mount point as an import source. A device polkit
+// will not mount without an administrator gets a password row (sudo). The
+// header row exposes Refresh and Hide.
+func (v *ImportView) layoutSDPicker(gtx layout.Context, th *Theme, devices []removableDevice, errMsg string, scanning bool, busyDev string, authDev *removableDevice) layout.Dimensions {
 	header := func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				msg := "Removable devices — click one to mount and add as a source."
+				msg := "Devices — click one to mount it and add it as a source."
 				if scanning {
-					msg = "Scanning for removable devices…"
+					msg = "Scanning for devices…"
 				} else if errMsg != "" {
 					msg = "Error: " + errMsg
 				} else if len(devices) == 0 {
-					msg = "No removable devices found. Insert an SD card or USB drive and click Refresh."
+					msg = "No unmounted or removable devices found. Connect an SD card, phone or drive and click Refresh."
 				}
 				lbl := material.Label(th.Theme, unit.Sp(12), msg)
 				lbl.Color = th.Foreground
@@ -594,12 +694,19 @@ func (v *ImportView) layoutSDPicker(gtx layout.Context, th *Theme, devices []rem
 		)
 	}
 	rows := []layout.FlexChild{layout.Rigid(header)}
+	if authDev != nil {
+		rows = append(rows,
+			layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return v.layoutSDAuth(gtx, th, *authDev)
+			}),
+		)
+	}
 	for i, dev := range devices {
 		if i >= len(v.sdBtns) {
 			break
 		}
 		btn := &v.sdBtns[i]
-		dev := dev
 		label := dev.Display()
 		if dev.Path == busyDev {
 			label = "⏳ " + label + " — mounting…"
@@ -619,6 +726,34 @@ func (v *ImportView) layoutSDPicker(gtx layout.Context, th *Theme, devices []rem
 	return layout.UniformInset(unit.Dp(8)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 	})
+}
+
+// layoutSDAuth draws the password row for a device that needs an
+// administrator to mount.
+func (v *ImportView) layoutSDAuth(gtx layout.Context, th *Theme, dev removableDevice) layout.Dimensions {
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			lbl := material.Label(th.Theme, unit.Sp(12), "🔒 sudo password to mount "+dev.Path+":")
+			lbl.Color = th.Foreground
+			lbl.MaxLines = 1
+			return lbl.Layout(gtx)
+		}),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			ed := material.Editor(th.Theme, &v.sdPassEditor, "Password")
+			ed.Color = th.Foreground
+			ed.HintColor = th.Muted
+			return drawEditorBox(gtx, th.CellBG, layout.UniformInset(unit.Dp(8)), ed.Layout)
+		}),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			b := material.Button(th.Theme, &v.sdAuthBtn, "Mount")
+			b.Background = th.Accent
+			return b.Layout(gtx)
+		}),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+		layout.Rigid(material.Button(th.Theme, &v.sdAuthCancel, "Cancel").Layout),
+	)
 }
 
 func (v *ImportView) layoutSources(gtx layout.Context, th *Theme, dirs, zips []string) layout.Dimensions {
@@ -656,8 +791,14 @@ func (v *ImportView) layoutButtons(gtx layout.Context, th *Theme, running, start
 	} else if starting {
 		startLabel = "Checking…"
 	}
+	// Closing never stops a run: the import keeps going in the background,
+	// in the process bar, while the library stays usable.
+	closeLabel := "Close (esc)"
+	if running {
+		closeLabel = "Continue in background (esc)"
+	}
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-		layout.Rigid(material.Button(th.Theme, &v.closeBtn, "Close (esc)").Layout),
+		layout.Rigid(material.Button(th.Theme, &v.closeBtn, closeLabel).Layout),
 		layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			b := material.Button(th.Theme, &v.startBtn, startLabel)

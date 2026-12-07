@@ -98,8 +98,7 @@ func TestTopSearchResultsMatchesSortThenTruncate(t *testing.T) {
 func BenchmarkTopSearchResults(b *testing.B) {
 	candidates := topKTestCandidates(100000)
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		topSearchResults("i", candidates, searchResultCap)
 	}
 }

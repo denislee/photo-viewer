@@ -26,7 +26,7 @@ func TestExportSelectionNeverOverwrites(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := filepath.Join(dir, "IMG_0001.jpg")
-		if err := os.WriteFile(p, []byte(fmt.Sprintf("selected %d", i)), 0o644); err != nil {
+		if err := os.WriteFile(p, fmt.Appendf(nil, "selected %d", i), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		paths = append(paths, p)

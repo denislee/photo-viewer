@@ -108,8 +108,7 @@ func BenchmarkDrawGlyphBadge(b *testing.B) {
 	cell := image.Rect(0, 0, 160, 160)
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		ops.Reset()
 		beginBadgeFrame()
 		for j := 0; j < 300; j++ {

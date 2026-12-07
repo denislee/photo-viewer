@@ -67,7 +67,8 @@ func exportSelectionSummary(copied, total int, target string, errs []error) stri
 			fmt.Fprintf(&b, "\n… and %d more (see the log)", len(errs)-maxShown)
 			break
 		}
-		b.WriteString("\n• " + err.Error())
+		b.WriteString("\n• ")
+		b.WriteString(err.Error())
 	}
 	return b.String()
 }
