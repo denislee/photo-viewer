@@ -24,8 +24,8 @@ func TestIndexImportedScansOutboxInsideLibrary(t *testing.T) {
 	}
 	c := newTestController(t, root, filepath.Join(t.TempDir(), "cache"))
 
-	c.IndexImported(outside)
-	c.IndexImported(filepath.Join(root, "Imported"))
+	c.IndexImported(outside, nil)
+	c.IndexImported(filepath.Join(root, "Imported"), nil)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, ok := c.index.GetEntry(filepath.Join(outbox, "a.jpg")); ok {
@@ -39,5 +39,40 @@ func TestIndexImportedScansOutboxInsideLibrary(t *testing.T) {
 	waitRefreshSettled(t, c)
 	if _, ok := c.index.GetEntry(filepath.Join(outside, "b.jpg")); ok {
 		t.Error("a file outside the library root was indexed")
+	}
+}
+
+// TestIndexImportedScansOnlyFiledDirs is the OPT-07 guard: given the date
+// folders an import filed into, only those are indexed — not the rest of the
+// outbox.
+func TestIndexImportedScansOnlyFiledDirs(t *testing.T) {
+	root := t.TempDir()
+	outbox := filepath.Join(root, "Imported")
+	filed := filepath.Join(outbox, "2024-03-05", "a.jpg")
+	other := filepath.Join(outbox, "2019-01-01", "b.jpg")
+	for _, p := range []string{filed, other} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := newTestController(t, root, filepath.Join(t.TempDir(), "cache"))
+	c.IndexImported(outbox, []string{filepath.Dir(filed)})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, ok := c.index.GetEntry(filed); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("filed file was not indexed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitRefreshSettled(t, c)
+	// Negative control: the untouched date folder was not walked.
+	if _, ok := c.index.GetEntry(other); ok {
+		t.Error("a date folder the import did not touch was indexed")
 	}
 }

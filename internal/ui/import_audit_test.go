@@ -189,7 +189,7 @@ func TestExtractZipCancelledIsIncomplete(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		v := &ImportView{}
-		if _, complete := v.extractZipToInbox(ctx, zipPath, t.TempDir()); complete {
+		if _, _, complete := v.extractZip(ctx, zipPath, t.TempDir()); complete {
 			t.Error("complete = true for a cancelled extraction, want false")
 		}
 	})
@@ -200,7 +200,7 @@ func TestExtractZipCancelledIsIncomplete(t *testing.T) {
 			{name: "notes.txt", body: "y", modified: zipAuditDay},
 		})
 		v := &ImportView{}
-		if _, complete := v.extractZipToInbox(context.Background(), zipPath, t.TempDir()); complete {
+		if _, _, complete := v.extractZip(context.Background(), zipPath, t.TempDir()); complete {
 			t.Error("complete = true with a non-media entry, want false")
 		}
 	})
@@ -208,7 +208,7 @@ func TestExtractZipCancelledIsIncomplete(t *testing.T) {
 	t.Run("all media", func(t *testing.T) {
 		zipPath := zipWith(t, []zipEntry{{name: "one.jpg", body: "x", modified: zipAuditDay}})
 		v := &ImportView{}
-		if _, complete := v.extractZipToInbox(context.Background(), zipPath, t.TempDir()); !complete {
+		if _, _, complete := v.extractZip(context.Background(), zipPath, t.TempDir()); !complete {
 			t.Error("complete = false for an all-media ZIP, want true")
 		}
 	})
@@ -584,8 +584,8 @@ func TestProcessBatchPairSharesSuffix(t *testing.T) {
 }
 
 // TestZipBackslashNames is the IMP-12 guard: Windows-style entry names split on
-// "\" for the junk filter and extract under their base name, so a
-// `DCIM\100\IMG.jpg` entry lands as IMG.jpg instead of failing or escaping.
+// "\" for the junk filter and keep their folders, so a `DCIM\100\IMG.jpg`
+// entry lands as <zip>/DCIM/100/IMG.jpg instead of failing or escaping.
 func TestZipBackslashNames(t *testing.T) {
 	junk := map[string]bool{
 		`__MACOSX\IMG.jpg`:   true,
@@ -602,18 +602,21 @@ func TestZipBackslashNames(t *testing.T) {
 	makeZip(t, zipPath, []zipEntry{{name: `DCIM\100\IMG.jpg`, body: "payload", modified: zipAuditDay}})
 	inbox := t.TempDir()
 	v := &ImportView{}
-	extracted, complete := v.extractZipToInbox(context.Background(), zipPath, inbox)
+	extracted, stageDir, complete := v.extractZip(context.Background(), zipPath, inbox)
 	if !complete {
 		t.Error("complete = false for a backslash-named media entry, want true")
 	}
 	if len(extracted) != 1 {
 		t.Fatalf("extracted %d files, want 1: %v", len(extracted), extracted)
 	}
-	if base := filepath.Base(extracted[0]); base != "IMG.jpg" {
-		t.Errorf("extracted base name = %q, want IMG.jpg", base)
+	if extracted[0].name != "IMG.jpg" || filepath.Base(extracted[0].path) != "IMG.jpg" {
+		t.Errorf("extracted %+v, want base name IMG.jpg", extracted[0])
 	}
-	if got := filepath.Dir(extracted[0]); got != inbox {
-		t.Errorf("extracted into %q, want the Inbox %q", got, inbox)
+	if want := filepath.Join(inbox, "win"); stageDir != want {
+		t.Errorf("stageDir = %q, want %q", stageDir, want)
+	}
+	if want := filepath.Join(inbox, "win", "DCIM", "100", "IMG.jpg"); extracted[0].path != want {
+		t.Errorf("extracted to %q, want %q (entry dirs kept, IMP-15)", extracted[0].path, want)
 	}
 }
 

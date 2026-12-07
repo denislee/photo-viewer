@@ -110,7 +110,24 @@ func (c *Controller) ClearThumbnailCache(done func(error)) {
 	}()
 }
 
+// scanInto incrementally scans dir into the index, then re-links moved
+// favorites and thumbnails and sweeps orphaned renditions.
 func (c *Controller) scanInto(ctx context.Context, dir string) {
+	c.scanDirs(ctx, []string{dir}, true)
+}
+
+// scanDirs incrementally scans each of dirs into the index under one process
+// bar entry. With tidy it then runs the post-scan housekeeping (favorite and
+// thumbnail relinks, orphan sweep); a scan that only adds files — the date
+// folders an import filed into (OPT-07) — skips it.
+func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
+	if len(dirs) == 0 {
+		return
+	}
+	dir := dirs[0]
+	if len(dirs) > 1 {
+		dir = filepath.Dir(dirs[0])
+	}
 	// Give this scan its own cancellable context so the process bar's Cancel
 	// (and the pause-gate release) only aborts this scan: it can't take down
 	// the Thumbnails warm-up or a newer scan that has since started (U5-03).
@@ -135,9 +152,15 @@ func (c *Controller) scanInto(ctx context.Context, dir string) {
 	// stat/ffprobe work; until then the bar stays indeterminate.
 	if proc != nil {
 		go func() {
-			if n, err := scan.Count(ctx, dir); err == nil { // err: cancelled with the scan
-				proc.SetTotal(int64(n))
+			total := 0
+			for _, d := range dirs {
+				n, err := scan.Count(ctx, d)
+				if err != nil { // cancelled with the scan
+					return
+				}
+				total += n
 			}
+			proc.SetTotal(int64(total))
 		}()
 	}
 
@@ -145,9 +168,18 @@ func (c *Controller) scanInto(ctx context.Context, dir string) {
 	// stored duration_ms skip the ffprobe fork on incremental rescans. The
 	// index only trusts the stored duration when the file's size and mtime
 	// still match the indexed version.
-	results := scan.WalkWith(ctx, dir, scan.WalkOptions{
-		KnownDurationMs: c.index.KnownDurationMs,
-	})
+	results := make(chan scan.Result)
+	go func() {
+		defer close(results)
+		for _, d := range dirs {
+			for r := range scan.WalkWith(ctx, d, scan.WalkOptions{KnownDurationMs: c.index.KnownDurationMs}) {
+				select {
+				case results <- r:
+				case <-ctx.Done():
+				}
+			}
+		}
+	}()
 	var batch []scan.Result
 	flushAt := time.Now().Add(time.Second)
 	// refreshPending records that some batch since the last scheduled refresh
@@ -199,6 +231,9 @@ func (c *Controller) scanInto(ctx context.Context, dir string) {
 		}
 	}
 	flush(true)
+	if !tidy {
+		return
+	}
 	// Re-attach favorites whose files moved outside the app (pv-organize, a
 	// file manager) to their new rows, so the Favorites view doesn't keep
 	// pointing at paths that are gone.

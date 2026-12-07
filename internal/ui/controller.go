@@ -452,24 +452,43 @@ func (c *Controller) ApplyMove(oldPath, newPath string) error {
 	return c.index.RemoveEntry(oldPath)
 }
 
-// IndexImported incrementally scans dir, an import's outbox, so the files an
-// import just filed show up in the grid and sidebar without a manual rescan
-// (I-03 step 4). The scan registers in the process bar like any other and
-// refreshes the active directory as it commits. A dir outside the library
-// root is ignored: the index only covers the library.
-func (c *Controller) IndexImported(dir string) {
-	if dir == "" {
+// IndexImported indexes what an import just filed into outbox, so the new
+// files show up in the grid and sidebar without a manual rescan (I-03 step 4).
+// Only dirs — the date folders the import filed into — are scanned, not the
+// whole outbox, and the post-scan relink/sweep is skipped: an import only adds
+// files (OPT-07). With no dirs the outbox is scanned. The scan registers in the
+// process bar like any other and refreshes the active directory as it commits;
+// newly indexed photos then get their faces detected. A dir outside the
+// library root is ignored: the index only covers the library.
+func (c *Controller) IndexImported(outbox string, dirs []string) {
+	if len(dirs) == 0 {
+		if outbox == "" {
+			return
+		}
+		dirs = []string{outbox}
+	}
+	var inLib []string
+	for _, d := range dirs {
+		abs, err := filepath.Abs(d)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(c.libraryRoot, abs)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		inLib = append(inLib, abs)
+	}
+	if len(inLib) == 0 {
 		return
 	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return
-	}
-	rel, err := filepath.Rel(c.libraryRoot, abs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return
-	}
-	go c.scanInto(context.Background(), abs)
+	go func() {
+		ctx := context.Background()
+		c.scanDirs(ctx, inLib, false)
+		if c.facesRunning() {
+			c.DetectFaces()
+		}
+	}()
 }
 
 // RefreshActive re-queries the index for the directory currently shown in the

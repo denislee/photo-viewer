@@ -541,7 +541,7 @@ func TestCopyToInboxSyncsOnceThenRemovesSources(t *testing.T) {
 	})
 
 	v := &ImportView{}
-	batch := v.copyToInbox(context.Background(), files, inbox, true)
+	_, batch := v.copyToInboxPairs(context.Background(), files, inbox, true)
 
 	if len(batch) != nFiles {
 		t.Fatalf("len(batch) = %d, want %d", len(batch), nFiles)
@@ -582,7 +582,7 @@ func TestCopyToInboxKeepsSourcesWhenSyncFails(t *testing.T) {
 	stubSyncDir(t, func(string) error { return errors.New("eio") })
 
 	v := &ImportView{}
-	batch := v.copyToInbox(context.Background(), files, inbox, true)
+	_, batch := v.copyToInboxPairs(context.Background(), files, inbox, true)
 
 	for _, p := range files {
 		if _, err := os.Stat(p); err != nil {
@@ -618,7 +618,7 @@ func TestCopyToInboxNoDeleteNoSync(t *testing.T) {
 	})
 
 	v := &ImportView{}
-	batch := v.copyToInbox(context.Background(), files, inbox, false)
+	_, batch := v.copyToInboxPairs(context.Background(), files, inbox, false)
 
 	if got := syncCalls.Load(); got != 0 {
 		t.Errorf("syncDir calls = %d, want 0", got)

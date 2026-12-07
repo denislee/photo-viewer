@@ -29,3 +29,20 @@ func WalkMediaPaths(ctx context.Context, root string, fn func(path string, t Med
 func WalkVisibleFiles(ctx context.Context, root string, fn func(path string) error) error {
 	return walkVisible(ctx, root, nil, func(p string, _ fs.DirEntry) error { return fn(p) })
 }
+
+// WalkMediaPathsErr is WalkMediaPaths that reports every walk error — a root
+// that does not exist, an unreadable subdirectory, an I/O error on a failing
+// card — to onErr instead of dropping it. The walk still continues into
+// sibling paths after onErr returns.
+func WalkMediaPathsErr(ctx context.Context, root string, onErr func(path string, err error), fn func(path string, t MediaType) error) error {
+	return walkMedia(ctx, root, onErr, func(p string, t MediaType, _ fs.DirEntry) error {
+		return fn(p, t)
+	})
+}
+
+// WalkVisibleFilesErr is WalkVisibleFiles that reports every walk error to
+// onErr (see WalkMediaPathsErr), so an importer can tell "nothing here" from
+// "could not read it".
+func WalkVisibleFilesErr(ctx context.Context, root string, onErr func(path string, err error), fn func(path string) error) error {
+	return walkVisible(ctx, root, onErr, func(p string, _ fs.DirEntry) error { return fn(p) })
+}
