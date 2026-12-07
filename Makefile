@@ -83,11 +83,15 @@ check-face: $(FACE_BIN)
 # that build fails to import when the driver lags the toolkit ("CUDA driver
 # version is insufficient"); the helper runs the CPU HOG detector, so CUDA is
 # off unless DLIB_USE_CUDA=1. The last step tests the venv's own interpreter:
-# a working system Python must not mask a broken venv.
+# a working system Python must not mask a broken venv. dlib links whatever
+# LP64 BLAS pkg-config finds, so the recipe prints which one, and --check
+# reports the BLAS it actually linked: the netlib reference BLAS makes face
+# encoding ~5x slower.
 FACE_VENV ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)/photo-viewer/face-venv
 DLIB_USE_CUDA ?= 0
 face-deps: $(FACE_BIN)
 	@for t in cmake c++; do command -v $$t >/dev/null || { echo "face-deps: $$t not found; dlib builds from source (Arch: sudo pacman -S --needed cmake base-devel)"; exit 1; }; done
+	@if pkg-config --exists openblas || readlink -f "$$(pkg-config --variable=libdir blas 2>/dev/null)/libblas.so" 2>/dev/null | grep -q openblas; then echo "face-deps: dlib will build against OpenBLAS"; else echo "face-deps: no LP64 OpenBLAS found (pkg-config openblas); dlib will link the reference BLAS and encode faces ~5x slower. On Arch, installing blas-openblas (replaces blas/cblas/lapack) fixes it; check-face reports the BLAS dlib linked."; fi
 	python3 -m venv --clear "$(FACE_VENV)"
 	DLIB_USE_CUDA=$(DLIB_USE_CUDA) CMAKE_BUILD_PARALLEL_LEVEL=$$(nproc) \
 		"$(FACE_VENV)/bin/python" -m pip install --no-cache-dir 'setuptools<81' face_recognition

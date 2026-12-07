@@ -84,17 +84,33 @@ func TestFaceCheckText(t *testing.T) {
 		name      string
 		probed    bool
 		checking  bool
+		slowBLAS  bool
 		checkedAt time.Time
 		want      string
 	}{
-		{"checking", true, true, at, "Checking the face helper…"},
-		{"startup probe, no recheck", true, false, time.Time{}, "Helper: OK (/bin/pv-face-detect)"},
-		{"after recheck", true, false, at, "Helper: OK (/bin/pv-face-detect) · checked 14:03:07"},
-		{"not probed", false, false, at, "Checking the face helper…"},
+		{"checking", true, true, false, at, "Checking the face helper…"},
+		{"startup probe, no recheck", true, false, false, time.Time{}, "Helper: OK (/bin/pv-face-detect)"},
+		{"after recheck", true, false, false, at, "Helper: OK (/bin/pv-face-detect) · checked 14:03:07"},
+		{"not probed", false, false, false, at, "Checking the face helper…"},
+		{
+			name:     "slow BLAS suffix",
+			probed:   true,
+			slowBLAS: true,
+			want:     "Helper: OK (/bin/pv-face-detect) · slow BLAS: detection ~5× slower (see README › face-deps)",
+		},
+		{
+			name:      "slow BLAS before the recheck time",
+			probed:    true,
+			slowBLAS:  true,
+			checkedAt: at,
+			want:      "Helper: OK (/bin/pv-face-detect) · slow BLAS: detection ~5× slower (see README › face-deps) · checked 14:03:07",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := faceCheckText(ok, tc.probed, tc.checking, tc.checkedAt); got != tc.want {
+			st := ok
+			st.SlowBLAS = tc.slowBLAS
+			if got := faceCheckText(st, tc.probed, tc.checking, tc.checkedAt); got != tc.want {
 				t.Errorf("faceCheckText = %q, want %q", got, tc.want)
 			}
 		})
@@ -118,11 +134,11 @@ func TestFaceTaskText(t *testing.T) {
 }
 
 func TestPeopleCountText(t *testing.T) {
-	one := PeopleSnapshot{People: []cache.Person{{}}, SmallGroups: []cache.Group{{}}}
+	one := PeopleSnapshot{All: []cache.Person{{}}, GroupCount: 1}
 	if got, want := peopleCountText(one), "1 person · 1 unnamed group"; got != want {
 		t.Errorf("peopleCountText(one) = %q, want %q", got, want)
 	}
-	many := PeopleSnapshot{People: []cache.Person{{}}, Hidden: []cache.Person{{}}, Groups: []cache.Group{{}, {}}, SmallGroups: []cache.Group{{}}}
+	many := PeopleSnapshot{All: []cache.Person{{}, {}}, GroupCount: 3}
 	if got, want := peopleCountText(many), "2 people · 3 unnamed groups"; got != want {
 		t.Errorf("peopleCountText(many) = %q, want %q", got, want)
 	}

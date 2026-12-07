@@ -25,6 +25,7 @@ func (p *Pipeline) Mutate(fn func(*cache.Index) error) error {
 	err := fn(p.idx)
 	p.cachedClusters = nil
 	p.exemplars = nil
+	p.assigner = nil
 	p.clusterCacheOK = false
 	return err
 }
@@ -56,7 +57,10 @@ func Retag(idx *cache.Index, maxSq float64, faceIDs []int64, verdict cache.Verdi
 	if err != nil || verdict == cache.VerdictNone {
 		return undo, err
 	}
-	clusters := idx.AllClusters()
+	// Clusters are loaded once and then kept in step with each move in
+	// memory, as assignAndPersist does, instead of re-reading every cluster
+	// after every face (FR-06).
+	clusters := allClusters(idx)
 	ex, err := idx.Exemplars()
 	if err != nil {
 		return undo, err
@@ -88,17 +92,13 @@ func Retag(idx *cache.Index, maxSq float64, faceIDs []int64, verdict cache.Verdi
 			// the rejection alone already un-attributes it.
 			continue
 		}
-		// Decide against the clusters without this face in them.
-		others := clusters
-		if cur >= 0 {
-			others = append(append([]cache.Cluster(nil), clusters[:cur]...), clusters[cur+1:]...)
-		}
-		d := as.Decide(f.Embedding, f.Quality, hint, others)
+		// Decide against the clusters without this face's own.
+		d := as.DecideSkip(f.Embedding, f.Quality, hint, clusters, cur)
 		to := int64(-1)
 		newPerson := int64(0)
 		switch {
 		case d.Cluster >= 0:
-			to = others[d.Cluster].ID
+			to = clusters[d.Cluster].ID
 		case d.New:
 			to, newPerson = 0, d.Person
 		}
@@ -106,13 +106,44 @@ func Retag(idx *cache.Index, maxSq float64, faceIDs []int64, verdict cache.Verdi
 		if to == from && to > 0 {
 			continue
 		}
-		if _, err := idx.ReassignFace(id, to, newPerson); err != nil {
+		newID, err := idx.ReassignFace(id, to, newPerson)
+		if err != nil {
 			return undo, err
 		}
 		undo.AddMove(id, from)
-		clusters = idx.AllClusters() // counts/centroids changed
+		clusters = applyMove(clusters, cur, d.Cluster, newID, newPerson, f.Embedding)
 	}
 	return undo, nil
+}
+
+// allClusters is idx.AllClusters; tests count the calls through it.
+var allClusters = (*cache.Index).AllClusters
+
+// applyMove mirrors ReassignFace on the in-memory clusters: the face leaves
+// clusters[from] (dropped when it was the last member), joins clusters[to],
+// or seeds a new cluster newID (to < 0, newID > 0). It returns the slice.
+func applyMove(clusters []cache.Cluster, from, to int, newID, newPerson int64, emb []float32) []cache.Cluster {
+	if to >= 0 {
+		c := &clusters[to]
+		c.Centroid = UpdatedCentroid(c.Centroid, emb, c.Count)
+		c.Count++
+	} else if newID > 0 {
+		c := cache.Cluster{ID: newID, Centroid: append([]float32(nil), emb...), Count: 1}
+		if newPerson > 0 {
+			c.PersonID.Int64, c.PersonID.Valid = newPerson, true
+		}
+		clusters = append(clusters, c)
+	}
+	if from >= 0 {
+		c := &clusters[from]
+		if c.Count <= 1 {
+			clusters = append(clusters[:from], clusters[from+1:]...)
+		} else {
+			c.Centroid = cache.CentroidWithout(c.Centroid, emb, c.Count)
+			c.Count--
+		}
+	}
+	return clusters
 }
 
 // Regroup runs face.Regroup under Mutate, with the pipeline's strictness

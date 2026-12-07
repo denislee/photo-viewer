@@ -2,6 +2,7 @@ package cache
 
 import (
 	"database/sql"
+	"slices"
 	"sort"
 )
 
@@ -19,7 +20,6 @@ type Undo struct {
 	tags     []tagRow
 
 	clusters map[int64]sql.NullInt64 // face_clusters.person_id before
-	all      bool                    // op touched rows beyond tagPaths/clusters
 
 	moves []faceMove // cluster moves made after the tag write (face.Retag)
 }
@@ -154,7 +154,22 @@ func (u *undoBuilder) affectClusters(ids ...int64) {
 	}
 }
 
-func (u *undoBuilder) affectAll() error { u.all = true; return nil }
+func queryInt64s(tx *sql.Tx, q string, args ...any) ([]int64, error) {
+	rows, err := tx.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
 
 func queryStrings(tx *sql.Tx, q string, args ...any) ([]string, error) {
 	rows, err := tx.Query(q, args...)
@@ -195,14 +210,10 @@ func (i *Index) peopleTx(label string, fn func(*sql.Tx, *undoBuilder) error) (*U
 	return &out, nil
 }
 
+// finish drops the links to tags the op deleted and re-derives the op's
+// scope: the faces of its tag paths and of its clusters (FR-08). Every op
+// records both before writing, so the scope is complete without a full pass.
 func (u *Undo) finish(tx *sql.Tx) error {
-	if u.all {
-		if _, err := tx.Exec("DELETE FROM face_tag_links WHERE tag_id NOT IN (SELECT id FROM face_tags)"); err != nil {
-			return err
-		}
-		_, err := tx.Exec(rederiveSQL)
-		return err
-	}
 	for _, p := range u.tagPaths {
 		if _, err := tx.Exec(`DELETE FROM face_tag_links WHERE face_id IN (SELECT id FROM faces WHERE path = ?)
 			AND tag_id NOT IN (SELECT id FROM face_tags WHERE path = ?)`, p, p); err != nil {
@@ -247,7 +258,19 @@ func (i *Index) ApplyUndo(u *Undo) error {
 		return err
 	}
 	defer tx.Rollback()
+	// The re-derive below covers what the undo touches (FR-08): the faces it
+	// moved back, its tag paths, its snapshotted clusters, and the clusters
+	// of the people it deletes.
+	clusters := make([]int64, 0, len(u.clusters))
+	for id := range u.clusters {
+		clusters = append(clusters, id)
+	}
 	for _, id := range u.created {
+		named, err := queryInt64s(tx, "SELECT id FROM face_clusters WHERE person_id = ?", id)
+		if err != nil {
+			return err
+		}
+		clusters = append(clusters, named...)
 		if _, err := tx.Exec("DELETE FROM people WHERE id = ?", id); err != nil {
 			return err
 		}
@@ -283,12 +306,21 @@ func (i *Index) ApplyUndo(u *Undo) error {
 			return err
 		}
 	}
-	// Undo touches people/clusters broadly enough that a full re-derive is
-	// the safe choice; it is one UPDATE.
 	if _, err := tx.Exec("DELETE FROM face_tag_links WHERE tag_id NOT IN (SELECT id FROM face_tags)"); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(rederiveSQL); err != nil {
+	moved := make([]int64, len(u.moves))
+	for k, m := range u.moves {
+		moved[k] = m.face
+	}
+	if err := rederiveFacesTx(tx, moved...); err != nil {
+		return err
+	}
+	if err := rederivePathsTx(tx, u.tagPaths...); err != nil {
+		return err
+	}
+	slices.Sort(clusters)
+	if err := rederiveClustersTx(tx, slices.Compact(clusters)...); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -357,6 +389,5 @@ func (u *Undo) Merge(o *Undo) {
 			u.clusters[id] = p
 		}
 	}
-	u.all = u.all || o.all
 	u.moves = append(u.moves, o.moves...)
 }

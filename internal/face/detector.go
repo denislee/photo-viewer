@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,14 @@ type Status struct {
 	// "ok "), "" if unknown. Daemons are re-launched under it directly so the
 	// helper doesn't repeat its pipx probe in every process.
 	Python string
+	// BLAS is the BLAS library dlib linked, from --check's blas= line ("" when
+	// unknown).
+	BLAS string
+	// SlowBLAS is true when BLAS is the netlib reference implementation, whose
+	// face encoding is several times slower than an optimized one (FR-01).
+	SlowBLAS bool
+	// EncodeMs is one timed face encode from --check, 0 if unknown.
+	EncodeMs int
 }
 
 // isPythonScript reports whether path looks like a Python script: its first
@@ -137,7 +146,29 @@ func Probe() Status {
 		return s
 	}
 	s.Working = true
-	s.Python = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(stdout.String()), "ok"))
+	// --check prints "ok <python>" first, then optional "blas=<lib> <kind>"
+	// and "encode=<ms>ms" lines (helpers predating them print only the first).
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	s.Python = strings.TrimSpace(strings.TrimPrefix(lines[0], "ok"))
+	for _, line := range lines[1:] {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "blas=") {
+			v := strings.TrimPrefix(line, "blas=")
+			if v != "unknown" {
+				lib, _, _ := strings.Cut(v, " ")
+				s.BLAS = lib
+				s.SlowBLAS = strings.HasSuffix(v, " netlib")
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "encode=") {
+			v := strings.TrimPrefix(line, "encode=")
+			// Older helpers omit the line; a malformed one is just unknown.
+			if ms, err := strconv.Atoi(strings.TrimSuffix(v, "ms")); err == nil {
+				s.EncodeMs = ms
+			}
+		}
+	}
 	return s
 }
 
@@ -225,7 +256,10 @@ func spawnDaemon() (*daemon, error) {
 	// per daemon instead of two); PV_FACE_REEXECED=1 tells the script not to
 	// look for pipx again.
 	name, args := bin, []string{"--server"}
-	env := append(os.Environ(), "OMP_NUM_THREADS=1")
+	// Pin the child to a single BLAS thread. OMP_NUM_THREADS covers the
+	// OpenMP builds; OpenBLAS built without OpenMP reads its own variable
+	// first. One BLAS thread per daemon either way.
+	env := append(os.Environ(), "OMP_NUM_THREADS=1", "OPENBLAS_NUM_THREADS=1")
 	if py := cachedProbe().Python; py != "" && isPythonScript(bin) {
 		if st, err := os.Stat(py); err == nil && !st.IsDir() {
 			name, args = py, []string{bin, "--server"}

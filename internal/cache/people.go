@@ -1,10 +1,13 @@
 package cache
 
 import (
+	"crypto/sha1"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,6 +105,14 @@ const faceCols = `f.id, f.path, f.thumb_mtime, f.bbox_x, f.bbox_y, f.bbox_w, f.b
 	f.embedding, f.cluster_id, f.person_id, f.assign, f.quality,
 	f.nx, f.ny, f.nw, f.nh`
 
+// faceColsLite is faceCols without the embedding (UI-09): display paths
+// (avatars, the viewer's boxes, group samples, covers) never use it, and
+// decoding 512 bytes per row was most of their cost. Rows read through it
+// have a nil Embedding.
+const faceColsLite = `f.id, f.path, f.thumb_mtime, f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h,
+	NULL, f.cluster_id, f.person_id, f.assign, f.quality,
+	f.nx, f.ny, f.nw, f.nh`
+
 func scanFace(r rowScanner, f *Face) error {
 	var blob []byte
 	var q, nx, ny, nw, nh sql.NullFloat64
@@ -109,7 +120,9 @@ func scanFace(r rowScanner, f *Face) error {
 		&blob, &f.ClusterID, &f.PersonID, &f.Assign, &q, &nx, &ny, &nw, &nh); err != nil {
 		return err
 	}
-	f.Embedding = DecodeEmbedding(blob)
+	if blob != nil {
+		f.Embedding = DecodeEmbedding(blob)
+	}
 	f.Quality = q.Float64
 	if nx.Valid && ny.Valid && nw.Valid && nh.Valid {
 		f.NBox = [4]float64{nx.Float64, ny.Float64, nw.Float64, nh.Float64}
@@ -256,7 +269,9 @@ func (i *Index) MergePeople(srcID, dstID int64) (*Undo, error) {
 		if _, err := tx.Exec("DELETE FROM people WHERE id = ?", srcID); err != nil {
 			return err
 		}
-		return u.affectAll()
+		// The clusters and tag paths recorded above are the whole scope
+		// (FR-08): no face can change identity outside them.
+		return nil
 	})
 }
 
@@ -283,7 +298,9 @@ func (i *Index) DeletePerson(id int64) (*Undo, error) {
 				return err
 			}
 		}
-		return u.affectAll()
+		// The clusters and tag paths recorded above are the whole scope
+		// (FR-08): no face can change identity outside them.
+		return nil
 	})
 }
 
@@ -442,32 +459,58 @@ func (i *Index) Face(id int64) (Face, bool) {
 	return f, true
 }
 
-// rederiveSQL recomputes person_id/assign from links and clusters (see the
-// file comment for the rule). The caller appends a WHERE clause.
-const rederiveSQL = `UPDATE faces SET
-	assign = CASE
-		WHEN EXISTS (SELECT 1 FROM face_tag_links l JOIN face_tags t ON t.id = l.tag_id
-			WHERE l.face_id = faces.id AND t.verdict = 'confirmed') THEN 'user'
-		WHEN EXISTS (SELECT 1 FROM face_tag_links l JOIN face_tags t ON t.id = l.tag_id
-			WHERE l.face_id = faces.id AND t.verdict = 'ignored') THEN 'ignored'
-		ELSE 'cluster' END,
-	person_id = CASE
-		WHEN EXISTS (SELECT 1 FROM face_tag_links l JOIN face_tags t ON t.id = l.tag_id
-			WHERE l.face_id = faces.id AND t.verdict = 'confirmed')
-		THEN (SELECT t.person_id FROM face_tag_links l JOIN face_tags t ON t.id = l.tag_id
-			WHERE l.face_id = faces.id AND t.verdict = 'confirmed'
-			ORDER BY t.updated_at DESC, t.id DESC LIMIT 1)
-		WHEN EXISTS (SELECT 1 FROM face_tag_links l JOIN face_tags t ON t.id = l.tag_id
-			WHERE l.face_id = faces.id AND t.verdict = 'ignored') THEN NULL
-		ELSE (SELECT c.person_id FROM face_clusters c WHERE c.id = faces.cluster_id
-			AND NOT EXISTS (SELECT 1 FROM face_tag_links l JOIN face_tags t ON t.id = l.tag_id
-				WHERE l.face_id = faces.id AND t.verdict = 'rejected' AND t.person_id = c.person_id))
-		END `
+// FaceLite is Face without the embedding, for display paths.
+func (i *Index) FaceLite(id int64) (Face, bool) {
+	var f Face
+	if err := scanFace(i.db.QueryRow("SELECT "+faceColsLite+" FROM faces f WHERE f.id = ?", id), &f); err != nil {
+		return Face{}, false
+	}
+	return f, true
+}
+
+// execer is the Exec of a *sql.DB or *sql.Tx.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// rederiveTx recomputes person_id/assign from links and clusters (see the
+// file comment for the rule) for the faces matching where (a condition on
+// faces' own columns, "" for all of them). Each tag lookup runs once per row
+// and only rows whose identity actually changes are written (FR-08), so an
+// unchanged scope costs reads, not WAL. It returns the rows written.
+func rederiveTx(db execer, where string, args ...any) (int64, error) {
+	if where == "" {
+		where = "1"
+	}
+	res, err := db.Exec(`WITH d AS (
+		SELECT f.id AS id,
+			EXISTS (SELECT 1 FROM face_tag_links l JOIN face_tags t ON t.id = l.tag_id
+				WHERE l.face_id = f.id AND t.verdict = 'confirmed') AS hc,
+			(SELECT t.person_id FROM face_tag_links l JOIN face_tags t ON t.id = l.tag_id
+				WHERE l.face_id = f.id AND t.verdict = 'confirmed'
+				ORDER BY t.updated_at DESC, t.id DESC LIMIT 1) AS cp,
+			EXISTS (SELECT 1 FROM face_tag_links l JOIN face_tags t ON t.id = l.tag_id
+				WHERE l.face_id = f.id AND t.verdict = 'ignored') AS ig,
+			(SELECT c.person_id FROM face_clusters c WHERE c.id = f.cluster_id
+				AND NOT EXISTS (SELECT 1 FROM face_tag_links l JOIN face_tags t ON t.id = l.tag_id
+					WHERE l.face_id = f.id AND t.verdict = 'rejected' AND t.person_id = c.person_id)) AS clp
+		FROM faces f WHERE `+where+`)
+	UPDATE faces SET assign = n.a, person_id = n.p
+	FROM (SELECT id,
+			CASE WHEN hc THEN 'user' WHEN ig THEN 'ignored' ELSE 'cluster' END AS a,
+			CASE WHEN hc THEN cp WHEN ig THEN NULL ELSE clp END AS p
+		FROM d) n
+	WHERE n.id = faces.id AND (faces.assign IS NOT n.a OR faces.person_id IS NOT n.p)`, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
 
 // rederivePathsTx re-derives every face of the given paths.
 func rederivePathsTx(tx *sql.Tx, paths ...string) error {
 	for _, p := range paths {
-		if _, err := tx.Exec(rederiveSQL+"WHERE path = ?", p); err != nil {
+		if _, err := rederiveTx(tx, "path = ?", p); err != nil {
 			return err
 		}
 	}
@@ -477,152 +520,241 @@ func rederivePathsTx(tx *sql.Tx, paths ...string) error {
 // rederiveClustersTx re-derives every face of the given clusters.
 func rederiveClustersTx(tx *sql.Tx, ids ...int64) error {
 	for _, id := range ids {
-		if _, err := tx.Exec(rederiveSQL+"WHERE cluster_id = ?", id); err != nil {
+		if _, err := rederiveTx(tx, "cluster_id = ?", id); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// RederiveAll recomputes every face's identity. Used after bulk cluster
-// rewrites (regroup).
-func (i *Index) RederiveAll() error {
-	_, err := i.db.Exec(rederiveSQL)
-	return err
+// rederiveFacesTx re-derives the given faces.
+func rederiveFacesTx(tx *sql.Tx, ids ...int64) error {
+	for _, id := range ids {
+		if _, err := rederiveTx(tx, "id = ?", id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RederiveAll recomputes every face's identity and returns how many rows
+// changed. Every scoped op must leave it at 0 (the scope-completeness check
+// the people tests run).
+func (i *Index) RederiveAll() (int64, error) {
+	return rederiveTx(i.db, "")
 }
 
 // ListPeople returns every person with photo/face counts and a cover face,
 // sorted by photo count (descending), then name.
-func (i *Index) ListPeople() ([]Person, error) {
+func (i *Index) ListPeople() ([]Person, error) { return i.listPeople(true) }
+
+// ListVisiblePeople is ListPeople without the hidden people, whose covers it
+// never resolves (the web /people page).
+func (i *Index) ListVisiblePeople() ([]Person, error) { return i.listPeople(false) }
+
+func (i *Index) listPeople(withHidden bool) ([]Person, error) {
+	where := ""
+	if !withHidden {
+		where = "WHERE p.hidden = 0"
+	}
 	rows, err := i.db.Query(`
-		SELECT p.id, p.name, p.hidden, p.cover_path, p.cover_bbox,
-			COALESCE(s.photos, 0), COALESCE(s.faces, 0)
+		SELECT p.id, p.name, p.hidden, p.cover_bbox, COALESCE(s.photos, 0), COALESCE(s.faces, 0)
 		FROM people p
 		LEFT JOIN (SELECT person_id, COUNT(DISTINCT path) AS photos, COUNT(*) AS faces
 			FROM faces WHERE person_id IS NOT NULL GROUP BY person_id) s ON s.person_id = p.id
-		ORDER BY 6 DESC, p.name COLLATE NOCASE`)
+		` + where + `
+		ORDER BY 5 DESC, p.name COLLATE NOCASE`)
 	if err != nil {
 		return nil, err
 	}
-	type cover struct {
-		path sql.NullString
-		bbox sql.NullString
-	}
+	defer rows.Close()
 	var out []Person
-	var covers []cover
+	boxes := map[int64]sql.NullString{}
 	for rows.Next() {
 		var p Person
-		var c cover
 		var hidden int
-		if err := rows.Scan(&p.ID, &p.Name, &hidden, &c.path, &c.bbox, &p.Photos, &p.Faces); err != nil {
-			rows.Close()
+		var box sql.NullString
+		if err := rows.Scan(&p.ID, &p.Name, &hidden, &box, &p.Photos, &p.Faces); err != nil {
 			return nil, err
 		}
 		p.Hidden = hidden != 0
+		boxes[p.ID] = box
 		out = append(out, p)
-		covers = append(covers, c)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	covers, err := i.coverFaces(boxes)
+	if err != nil {
+		return nil, err
+	}
 	for k := range out {
-		out[k].Cover = i.coverFace(out[k].ID, covers[k].path, covers[k].bbox)
+		out[k].Cover = covers[out[k].ID]
 	}
 	return out, nil
 }
 
-// coverFace resolves a person's avatar: the stored cover when a face of the
-// person still matches it, else the most recently confirmed face, else the
-// highest-quality face.
-func (i *Index) coverFace(personID int64, path, bbox sql.NullString) Face {
-	if path.Valid {
-		want, ok := parseNBox(bbox.String)
-		rows, err := i.db.Query("SELECT "+faceCols+" FROM faces f WHERE f.path = ? AND f.person_id = ?", path.String, personID)
-		if err == nil {
-			var best Face
-			bestIoU := -1.0
-			for rows.Next() {
-				var f Face
-				if scanFace(rows, &f) != nil {
-					continue
-				}
-				s := 0.0
-				if ok {
-					s = NBoxIoU(f.NBox, want)
-				}
-				if s > bestIoU {
-					best, bestIoU = f, s
-				}
-			}
-			iterErr := rows.Err()
-			rows.Close()
-			if iterErr == nil && best.ID != 0 {
-				return best
-			}
-		}
-	}
-	var f Face
-	err := scanFace(i.db.QueryRow(`SELECT `+faceCols+` FROM faces f
-		LEFT JOIN face_tag_links l ON l.face_id = f.id
-		LEFT JOIN face_tags t ON t.id = l.tag_id AND t.verdict = 'confirmed'
-		WHERE f.person_id = ?
-		ORDER BY t.updated_at IS NULL, t.updated_at DESC, f.quality IS NULL, f.quality DESC, f.id
-		LIMIT 1`, personID), &f)
-	if err != nil {
-		return Face{}
-	}
-	return f
+// prefixScanner hands scanFace the face columns of a row that starts with
+// extra columns (scanned into pre).
+type prefixScanner struct {
+	rows *sql.Rows
+	pre  []any
 }
 
-// ListGroups returns the unnamed clusters (person_id IS NULL) with at least
-// minFaces clusterable faces, largest first.
-func (i *Index) ListGroups(minFaces int) ([]Group, error) {
-	rows, err := i.db.Query(`
-		SELECT c.id, COUNT(f.id), COUNT(DISTINCT f.path),
-			COALESCE(c.sample_face_id, MIN(f.id))
-		FROM face_clusters c JOIN faces f ON f.cluster_id = c.id AND f.assign = 'cluster' AND f.person_id IS NULL
-		WHERE c.person_id IS NULL
-		GROUP BY c.id HAVING COUNT(f.id) >= ?
-		ORDER BY 2 DESC, c.id`, max(minFaces, 1))
+func (s prefixScanner) Scan(dest ...any) error {
+	return s.rows.Scan(append(append([]any(nil), s.pre...), dest...)...)
+}
+
+// coverFaces resolves the avatars of the given people (person id → stored
+// cover_bbox) in two statements instead of one or two per person (UI-07):
+// the stored cover when a face of the person on cover_path still matches it
+// (best box overlap), else the most recently confirmed face, else the
+// highest-quality face. People without faces get no entry.
+func (i *Index) coverFaces(boxes map[int64]sql.NullString) (map[int64]Face, error) {
+	out := make(map[int64]Face, len(boxes))
+	if len(boxes) == 0 {
+		return out, nil
+	}
+	rows, err := i.db.Query(`SELECT f.person_id, ` + faceColsLite + `
+		FROM people p JOIN faces f ON f.path = p.cover_path AND f.person_id = p.id
+		WHERE p.cover_path IS NOT NULL ORDER BY f.person_id, f.id`)
 	if err != nil {
 		return nil, err
 	}
-	var out []Group
-	var samples []int64
+	bestIoU := map[int64]float64{}
 	for rows.Next() {
-		var g Group
-		var sample int64
-		if err := rows.Scan(&g.ClusterID, &g.Faces, &g.Photos, &sample); err != nil {
+		var pid int64
+		var f Face
+		if err := scanFace(prefixScanner{rows, []any{&pid}}, &f); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		out = append(out, g)
-		samples = append(samples, sample)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
+		box, wanted := boxes[pid]
+		if !wanted {
+			continue
+		}
+		score := 0.0
+		if want, ok := parseNBox(box.String); box.Valid && ok {
+			score = NBoxIoU(f.NBox, want)
+		}
+		if best, seen := bestIoU[pid]; !seen || score > best {
+			bestIoU[pid] = score
+			out[pid] = f
+		}
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	for k := range out {
-		if f, ok := i.Face(samples[k]); ok && f.ClusterID.Int64 == out[k].ClusterID {
-			out[k].Sample = f
-		} else {
-			// sample_face_id went stale (that face moved or was re-detected).
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var missing []any
+	for pid := range boxes {
+		if _, ok := out[pid]; !ok {
+			missing = append(missing, pid)
+		}
+	}
+	const chunk = 500
+	for len(missing) > 0 {
+		n := min(len(missing), chunk)
+		ids := missing[:n]
+		missing = missing[n:]
+		rows, err := i.db.Query(`SELECT * FROM (
+			SELECT f.person_id, `+faceColsLite+`,
+				ROW_NUMBER() OVER (PARTITION BY f.person_id ORDER BY
+					t.updated_at IS NULL, t.updated_at DESC, f.quality IS NULL, f.quality DESC, f.id) AS rn
+			FROM faces f
+			LEFT JOIN face_tag_links l ON l.face_id = f.id
+			LEFT JOIN face_tags t ON t.id = l.tag_id AND t.verdict = 'confirmed'
+			WHERE f.person_id IN (?`+strings.Repeat(", ?", len(ids)-1)+`)
+		) WHERE rn = 1`, ids...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var pid, rn int64
 			var f Face
-			if scanFace(i.db.QueryRow("SELECT "+faceCols+" FROM faces f WHERE f.cluster_id = ? ORDER BY f.quality IS NULL, f.quality DESC, f.id LIMIT 1",
-				out[k].ClusterID), &f) == nil {
-				out[k].Sample = f
+			sc := prefixScanner{rows, []any{&pid}}
+			if err := scanFace(scanWithSuffix{sc, &rn}, &f); err != nil {
+				rows.Close()
+				return nil, err
 			}
+			out[pid] = f
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
+}
+
+// scanWithSuffix appends one trailing column (the window's row number).
+type scanWithSuffix struct {
+	inner  prefixScanner
+	suffix any
+}
+
+func (s scanWithSuffix) Scan(dest ...any) error {
+	return s.inner.Scan(append(dest, s.suffix)...)
+}
+
+// ListGroups returns the unnamed clusters (person_id IS NULL) with at least
+// minFaces clusterable faces, largest first, each with its sample face (the
+// stored sample while it is still in the group, else the group's best
+// face). One statement for every group and its sample (FR-07), not one
+// lookup per group; the samples come without embeddings.
+func (i *Index) ListGroups(minFaces int) ([]Group, error) {
+	rows, err := i.db.Query(`
+		SELECT g.id, g.n, g.photos, `+faceColsLite+`
+		FROM (SELECT c.id AS id, COUNT(f.id) AS n, COUNT(DISTINCT f.path) AS photos,
+				COALESCE(c.sample_face_id, MIN(f.id)) AS sid
+			FROM face_clusters c JOIN faces f ON f.cluster_id = c.id AND f.assign = 'cluster' AND f.person_id IS NULL
+			WHERE c.person_id IS NULL
+			GROUP BY c.id HAVING COUNT(f.id) >= ?) g
+		LEFT JOIN faces f ON f.id = COALESCE(
+			(SELECT x.id FROM faces x WHERE x.id = g.sid AND x.cluster_id = g.id),
+			-- sample_face_id went stale (that face moved or was re-detected)
+			(SELECT x.id FROM faces x WHERE x.cluster_id = g.id
+				ORDER BY x.quality IS NULL, x.quality DESC, x.id LIMIT 1))
+		ORDER BY g.n DESC, g.id`, max(minFaces, 1))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Group
+	for rows.Next() {
+		var g Group
+		var sid sql.NullInt64
+		var path sql.NullString
+		var tm, bx, by, bw, bh sql.NullInt64
+		var emb []byte
+		var q, nx, ny, nw, nh sql.NullFloat64
+		var cl, pid sql.NullInt64
+		var assign sql.NullString
+		if err := rows.Scan(&g.ClusterID, &g.Faces, &g.Photos, &sid, &path, &tm, &bx, &by, &bw, &bh,
+			&emb, &cl, &pid, &assign, &q, &nx, &ny, &nw, &nh); err != nil {
+			return nil, err
+		}
+		if sid.Valid {
+			f := &g.Sample
+			f.ID, f.Path, f.ThumbMtime = sid.Int64, path.String, tm.Int64
+			f.BBox = [4]int{int(bx.Int64), int(by.Int64), int(bw.Int64), int(bh.Int64)}
+			f.ClusterID, f.PersonID, f.Assign, f.Quality = cl, pid, assign.String, q.Float64
+			f.NBox = NoNBox
+			if nx.Valid && ny.Valid && nw.Valid && nh.Valid {
+				f.NBox = [4]float64{nx.Float64, ny.Float64, nw.Float64, nh.Float64}
+			}
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
 }
 
 // CountGroups returns how many unnamed groups have at least minFaces faces.
@@ -658,7 +790,9 @@ func (i *Index) queryFaceInfos(q string, args ...any) ([]FaceInfo, error) {
 			&blob, &f.ClusterID, &f.PersonID, &f.Assign, &qual, &nx, &ny, &nw, &nh, &name); err != nil {
 			return nil, err
 		}
-		f.Embedding = DecodeEmbedding(blob)
+		if blob != nil {
+			f.Embedding = DecodeEmbedding(blob)
+		}
 		f.Quality = qual.Float64
 		if nx.Valid && ny.Valid && nw.Valid && nh.Valid {
 			f.NBox = [4]float64{nx.Float64, ny.Float64, nw.Float64, nh.Float64}
@@ -672,6 +806,9 @@ func (i *Index) queryFaceInfos(q string, args ...any) ([]FaceInfo, error) {
 }
 
 const faceInfoSelect = "SELECT " + faceCols + ", p.name FROM faces f LEFT JOIN people p ON p.id = f.person_id "
+
+// faceInfoSelectLite is faceInfoSelect without the embedding (UI-09).
+const faceInfoSelectLite = "SELECT " + faceColsLite + ", p.name FROM faces f LEFT JOIN people p ON p.id = f.person_id "
 
 // FacesOfPerson lists a person's faces with their distance to the person's
 // centroid (the mean of those faces' embeddings).
@@ -702,7 +839,7 @@ func (i *Index) FacesOfCluster(clusterID int64, order FaceOrder) ([]FaceInfo, er
 // FacesInPhoto lists every face detected in path (ignored ones included, so
 // the viewer can still show and un-ignore them), left to right.
 func (i *Index) FacesInPhoto(path string) ([]FaceInfo, error) {
-	fs, err := i.queryFaceInfos(faceInfoSelect+"WHERE f.path = ?", path)
+	fs, err := i.queryFaceInfos(faceInfoSelectLite+"WHERE f.path = ?", path)
 	if err != nil {
 		return nil, err
 	}
@@ -779,16 +916,51 @@ func orderFaces(fs []FaceInfo, centroid []float32, order FaceOrder) []FaceInfo {
 
 // sqDist is squared-Euclidean distance; +Inf for mismatched/empty vectors.
 // (face.SquaredEuclidean is the same function; cache cannot import face.)
-func sqDist(a, b []float32) float64 {
-	if len(a) == 0 || len(a) != len(b) {
+func sqDist(a, b []float32) float64 { return SqDistBelow(a, b, math.Inf(1)) }
+
+// abandonStride is how many dimensions SqDistBelow sums between checks of
+// the running total against its limit.
+const abandonStride = 16
+
+// SqDistBelow is the squared-Euclidean distance with early abandon (FR-03):
+// it returns the exact distance whenever that is below limit, and some value
+// >= limit otherwise. The partial sum of non-negative terms never shrinks
+// (float addition is monotone), so stopping once it reaches the limit can
+// never change an argmin taken with a strict "<": callers stay exact and
+// deterministic. With limit +Inf it is the plain distance, so a result under
+// any limit is bit-identical to it. +Inf for empty or mismatched vectors.
+func SqDistBelow(a, b []float32, limit float64) float64 {
+	n := len(a)
+	if n == 0 || n != len(b) {
 		return math.Inf(1)
 	}
-	var s float64
-	for k := range a {
-		d := float64(a[k]) - float64(b[k])
-		s += d * d
+	b = b[:n]
+	var sum float64
+	i := 0
+	// Four independent accumulators per stride keep the FPU pipelines busy;
+	// the order is fixed, so the result is still deterministic.
+	for ; i+abandonStride <= n; i += abandonStride {
+		var s0, s1, s2, s3 float64
+		for j := i; j < i+abandonStride; j += 4 {
+			d0 := float64(a[j]) - float64(b[j])
+			d1 := float64(a[j+1]) - float64(b[j+1])
+			d2 := float64(a[j+2]) - float64(b[j+2])
+			d3 := float64(a[j+3]) - float64(b[j+3])
+			s0 += d0 * d0
+			s1 += d1 * d1
+			s2 += d2 * d2
+			s3 += d3 * d3
+		}
+		sum += (s0 + s1) + (s2 + s3)
+		if sum >= limit {
+			return sum
+		}
 	}
-	return s
+	for ; i < n; i++ {
+		d := float64(a[i]) - float64(b[i])
+		sum += d * d
+	}
+	return sum
 }
 
 // Exemplar is one confirmed face: an anchor for its person.
@@ -847,9 +1019,29 @@ const SuggestionMaxSqDistance = 0.36
 // that person within SuggestionMaxSqDistance, skipping faces that rejected
 // that person. Nothing is assigned: the UI asks the user first.
 func (i *Index) Suggestions() (map[int64][]FaceInfo, error) {
+	return i.suggestions(0)
+}
+
+// SuggestionsFor is Suggestions for one person. It measures the face against
+// that person's exemplars first and only scans the others (abandoning at
+// that distance) to confirm none is nearer, so most faces cost ~10
+// distances, not one per exemplar (FR-04).
+func (i *Index) SuggestionsFor(personID int64) ([]FaceInfo, error) {
+	out, err := i.suggestions(personID)
+	return out[personID], err
+}
+
+// suggestions computes Suggestions, for every person when only is 0, else
+// just for person only. The nearest exemplar is found with early abandon at
+// the best distance so far (starting at the threshold), which is exact: ties
+// still go to the earliest exemplar.
+func (i *Index) suggestions(only int64) (map[int64][]FaceInfo, error) {
 	ex, err := i.Exemplars()
 	if err != nil || len(ex) == 0 {
 		return map[int64][]FaceInfo{}, err
+	}
+	if only > 0 && !slices.ContainsFunc(ex, func(e Exemplar) bool { return e.PersonID == only }) {
+		return map[int64][]FaceInfo{}, nil
 	}
 	rej, err := i.RejectionsByFace()
 	if err != nil {
@@ -861,16 +1053,14 @@ func (i *Index) Suggestions() (map[int64][]FaceInfo, error) {
 	}
 	out := map[int64][]FaceInfo{}
 	for _, f := range fs {
-		best, bestD := int64(0), math.Inf(1)
-		for _, e := range ex {
-			if d := sqDist(f.Embedding, e.Embedding); d < bestD {
-				best, bestD = e.PersonID, d
-			}
+		var best int64
+		var bestD float64
+		if only > 0 {
+			best, bestD = nearestIsPerson(f.Embedding, ex, only)
+		} else {
+			best, bestD = nearestExemplar(f.Embedding, ex)
 		}
-		if best == 0 || bestD >= SuggestionMaxSqDistance {
-			continue
-		}
-		if containsID(rej[f.ID], best) {
+		if best == 0 || containsID(rej[f.ID], best) {
 			continue
 		}
 		f.Dist = bestD
@@ -882,13 +1072,49 @@ func (i *Index) Suggestions() (map[int64][]FaceInfo, error) {
 	return out, nil
 }
 
-// SuggestionsFor is Suggestions for one person.
-func (i *Index) SuggestionsFor(personID int64) ([]FaceInfo, error) {
-	all, err := i.Suggestions()
-	if err != nil {
-		return nil, err
+// nearestExemplar returns the person of the first exemplar nearest to v and
+// its distance, or 0 when none is under SuggestionMaxSqDistance.
+func nearestExemplar(v []float32, ex []Exemplar) (int64, float64) {
+	best, bestD := int64(0), float64(SuggestionMaxSqDistance)
+	for _, e := range ex {
+		if d := SqDistBelow(v, e.Embedding, bestD); d < bestD {
+			best, bestD = e.PersonID, d
+		}
 	}
-	return all[personID], nil
+	return best, bestD
+}
+
+// nearestIsPerson is nearestExemplar restricted to the answer "p or not":
+// p's nearest exemplar is found first, then the others only need checking
+// below that distance. It returns (p, d) exactly when nearestExemplar would.
+func nearestIsPerson(v []float32, ex []Exemplar, p int64) (int64, float64) {
+	at, dP := -1, float64(SuggestionMaxSqDistance)
+	for k, e := range ex {
+		if e.PersonID != p {
+			continue
+		}
+		if d := SqDistBelow(v, e.Embedding, dP); d < dP {
+			at, dP = k, d
+		}
+	}
+	if at < 0 {
+		return 0, 0
+	}
+	for k, e := range ex {
+		if e.PersonID == p {
+			continue
+		}
+		d := SqDistBelow(v, e.Embedding, dP)
+		if d < dP {
+			return 0, 0 // someone else is nearer
+		}
+		// An exact tie goes to the earlier exemplar; an abandoned partial sum
+		// can equal dP, so confirm with the full distance.
+		if d == dP && k < at && sqDist(v, e.Embedding) == dP {
+			return 0, 0
+		}
+	}
+	return p, dP
 }
 
 func containsID(ids []int64, id int64) bool {
@@ -948,6 +1174,21 @@ func formatNBox(b [4]float64) string {
 	return strings.Join(parts, ",")
 }
 
+// FaceCropKey names a face's avatar crop (FR-10): the path plus the
+// normalised box, the same identity the durable tags use, so a crop
+// survives re-detection (which gives the face a new row id). A face without
+// a normalised box (older helper) falls back to its row id.
+func FaceCropKey(path string, nbox [4]float64, id int64) string {
+	k := path + "\x00"
+	if HasNBox(nbox) {
+		k += formatNBox(nbox)
+	} else {
+		k += "id:" + strconv.FormatInt(id, 10)
+	}
+	sum := sha1.Sum([]byte(k))
+	return hex.EncodeToString(sum[:])
+}
+
 func parseNBox(s string) ([4]float64, bool) {
 	parts := strings.Split(s, ",")
 	if len(parts) != 4 {
@@ -978,6 +1219,8 @@ func (i *Index) ForgetFaces(alsoPeople bool) error {
 		"DELETE FROM faces",
 		"DELETE FROM face_clusters",
 		"UPDATE entries SET face_thumb_mtime = NULL WHERE face_thumb_mtime IS NOT NULL",
+		// A Rebuild's parked freshness would mark forgotten paths as scanned.
+		"DELETE FROM face_scan_keep",
 		// Anchors are centroids of face embeddings: biometric data, machine
 		// derived, so they go with the machine layer.
 		"DELETE FROM person_anchors",

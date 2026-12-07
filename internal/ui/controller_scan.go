@@ -243,6 +243,13 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 		log.Printf("relinked %d moved favorite(s)", n)
 		c.scheduleRefreshRecount(c.activeDir())
 	}
+	// Rows rescanned after a Rebuild whose face step never ran (cancelled,
+	// app closed) get their face-scan freshness back, so the next detection
+	// pass doesn't re-detect them (FR-02). A no-op unless a Rebuild left
+	// parked rows.
+	if _, err := c.index.RestoreFaceScan(false); err != nil {
+		log.Printf("restore face scan: %v", err)
+	}
 	c.tidyRenditions(ctx, proc)
 }
 

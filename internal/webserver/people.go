@@ -31,16 +31,16 @@ func (s *Server) handlePeople(w http.ResponseWriter, r *http.Request) {
 // (header, hamburger, sidebar, mobile bar) so moving between the grid and the
 // people list doesn't change the page frame.
 func (s *Server) renderPeoplePage(w http.ResponseWriter, r *http.Request, vi viewInfo) {
-	people, err := s.index.ListPeople()
-	if err != nil {
+	var listErr error
+	visible := s.people.get(struct{}{}, 0, func() []cache.Person {
+		people, err := s.index.ListVisiblePeople()
+		listErr = err
+		return people
+	})
+	if listErr != nil {
+		s.people.clear() // don't serve the failure for the TTL
 		http.Error(w, "failed to list people", http.StatusInternalServerError)
 		return
-	}
-	visible := make([]cache.Person, 0, len(people))
-	for _, p := range people {
-		if !p.Hidden {
-			visible = append(visible, p)
-		}
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -124,12 +124,14 @@ func (s *Server) personViewInfo(id int64, filter string, showRAW bool) viewInfo 
 	return vi
 }
 
-// handleFace serves the cached JPEG crop for /face/<id>. The crop is built from
-// the photo's own cached thumbnail (never the original: the bbox is in
-// thumbnail pixel space), so a browser asking for an avatar never triggers a
-// full-resolution decode. Every miss — no face, no entry for its path, no
-// thumbnail, no crop cache dir — is a 404 rather than a 500: the ids are
-// opaque to clients and a stale index row is the common cause.
+// handleFace serves the cached JPEG crop for /face/<id>. A crop already on
+// disk is served after one light row lookup, which also keeps crops of
+// forgotten faces from being served (privacy); a missing one is cut from the
+// photo's cached renditions (never the original), so a browser asking for an
+// avatar never triggers a full-resolution decode. Every miss — no face, no
+// entry for its path, no thumbnail, no crop cache dir — is a 404 rather than
+// a 500: the ids are opaque to clients and a stale index row is the common
+// cause.
 func (s *Server) handleFace(w http.ResponseWriter, r *http.Request) {
 	if s.faceCacheDir == "" {
 		http.NotFound(w, r)
@@ -140,27 +142,16 @@ func (s *Server) handleFace(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	f, ok := s.index.Face(id)
+	f, ok := s.index.FaceLite(id)
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	entry, ok := s.index.GetEntry(f.Path)
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	src, err := s.store.Path(entry)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	paths, errs := face.EnsureThumbs(s.faceCacheDir, src,
-		[]face.FaceCrop{{ID: id, BBox: f.BBox}})
-	if len(paths) != 1 || len(errs) != 1 || errs[0] != nil || paths[0] == "" {
+	path, err := face.Avatar(s.faceCacheDir, s.index, s.store, f)
+	if err != nil || path == "" {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Cache-Control", faceCacheControl)
-	http.ServeFile(w, r, paths[0])
+	http.ServeFile(w, r, path)
 }

@@ -359,9 +359,14 @@ func TestFacesRebuildKeepsNames(t *testing.T) {
 	if err := c.Rebuild(); err != nil {
 		t.Fatalf("Rebuild: %v", err)
 	}
-	waitForFaces(t, "the rebuild to re-detect and re-group Ana's 2 faces", func() bool {
+	waitForFaces(t, "the rebuild to re-group Ana's 2 faces", func() bool {
 		fs, err := c.Index().FacesOfPerson(anaID, cache.OrderPath)
 		return err == nil && len(fs) == 2
+	})
+	// FR-02: Clear kept the face layer, so the post-rebuild pass finds every
+	// photo fresh and sends none to the helper (the first pass sent them all).
+	waitForFaces(t, "the post-rebuild pass to send nothing", func() bool {
+		return strings.HasSuffix(c.LastFacePass(), ", 0 sent for detection")
 	})
 
 	c.StopFaces()

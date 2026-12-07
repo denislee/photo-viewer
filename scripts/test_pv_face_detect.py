@@ -219,6 +219,55 @@ def test_per_probe_timeout_skips_wedged_to_working():
     assert elapsed < 5.0, elapsed
 
 
+def _fake_ldd(dirpath, target_name):
+    """Create a fake `ldd` in dirpath that reports a libblas.so.3 link whose
+    symlink resolves to dirpath/target_name. Returns the resolved target."""
+    real = os.path.join(dirpath, target_name)
+    with open(real, "w"):
+        pass
+    link = os.path.join(dirpath, "libblas.so.3")
+    os.symlink(real, link)
+    ldd = os.path.join(dirpath, "ldd")
+    with open(ldd, "w") as fh:
+        fh.write("#!/bin/sh\nprintf '\\tlibblas.so.3 => " + link + " (0x0)\\n'\n")
+    os.chmod(ldd, 0o755)
+    return os.path.realpath(real)
+
+
+def _blas_report_run(dirpath, target_name):
+    """Run the script's --blas-report hook with dirpath's fake `ldd` first on
+    PATH. Returns (completed process, resolved BLAS path)."""
+    resolved = _fake_ldd(dirpath, target_name)
+    env = dict(os.environ)
+    env["PATH"] = dirpath + ":" + env.get("PATH", "")
+    proc = subprocess.run(
+        [sys.executable, SCRIPT, "--blas-report", "/x.so"],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    return proc, resolved
+
+
+def test_blas_report_warns_on_netlib():
+    # dlib linked against libblas.so.3 → libblas.so.3.12.0 is the netlib
+    # reference implementation: the report must name it and warn that face
+    # encoding will be several times slower (FR-01).
+    with tempfile.TemporaryDirectory() as dirpath:
+        proc, resolved = _blas_report_run(dirpath, "libblas.so.3.12.0")
+        assert proc.returncode == 0, (proc.returncode, proc.stderr)
+        assert "blas=" + resolved + " netlib" in proc.stdout, proc.stdout
+        assert "warning:" in proc.stdout, proc.stdout
+
+
+def test_blas_report_quiet_on_openblas():
+    # Same link, but resolving to libopenblas: an optimized BLAS, so no warning.
+    with tempfile.TemporaryDirectory() as dirpath:
+        proc, resolved = _blas_report_run(dirpath, "libopenblas.so.0")
+        assert proc.returncode == 0, (proc.returncode, proc.stderr)
+        assert "blas=" + resolved in proc.stdout, proc.stdout
+        assert " openblas" in proc.stdout, proc.stdout
+        assert "warning" not in proc.stdout, proc.stdout
+
+
 def _load_quality_fn():
     """Pull _face_quality out of the script without importing it (importing
     would run the pipx re-exec and the face_recognition import)."""

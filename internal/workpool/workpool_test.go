@@ -22,15 +22,26 @@ func TestRunIndexedVisitsEveryIndexOnce(t *testing.T) {
 
 func TestRunIndexedStopsClaimingOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	var ran atomic.Int64
+	var ran, late atomic.Int64
+	var cancelled atomic.Bool
 	RunIndexed(ctx, 10000, 4, func(i int) {
+		if cancelled.Load() {
+			late.Add(1)
+		}
 		if ran.Add(1) == 10 {
 			cancel()
+			cancelled.Store(true)
 		}
 	})
-	// At most one more index per worker can start after the cancel.
-	if got := ran.Load(); got > 10+4 {
-		t.Errorf("ran %d calls after cancelling at 10, want at most 14", got)
+	// A worker may have passed its ctx check just before cancel returned, so
+	// at most one index per worker starts afterwards. (Counting from the 10th
+	// call instead is timing-dependent: under -race the other workers finish
+	// several calls while cancel runs.)
+	if got := late.Load(); got > 4 {
+		t.Errorf("%d calls started after cancel returned, want at most 4 (one per worker)", got)
+	}
+	if got := ran.Load(); got >= 10000 {
+		t.Errorf("ran all %d calls despite the cancel", got)
 	}
 }
 

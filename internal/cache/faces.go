@@ -463,3 +463,70 @@ func (i *Index) GetEntry(path string) (Entry, bool) {
 func (i *Index) GetEntryByThumbID(id string) (Entry, bool) {
 	return i.getOne(entrySelect+" WHERE thumb_id = ? LIMIT 1", id)
 }
+
+// RestoreFaceScan finishes the face side of a Rebuild (FR-02). It puts the
+// face-scan freshness Clear parked back on the rescanned rows that have
+// none, so the detection pass skips every unchanged photo. With complete set
+// (a Rebuild's rescan finished) it also drops the faces, links and emptied
+// clusters of paths that did not come back, and empties the parking table;
+// without it the parked rows stay, so a later complete restore still knows
+// a Rebuild is unfinished. It returns how many paths got their freshness
+// back. A no-op when nothing is parked.
+func (i *Index) RestoreFaceScan(complete bool) (int, error) {
+	var parked int
+	if err := i.db.QueryRow("SELECT COUNT(*) FROM face_scan_keep").Scan(&parked); err != nil || parked == 0 {
+		return 0, err
+	}
+	tx, err := i.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE entries SET face_thumb_mtime = k.thumb_mtime
+		FROM face_scan_keep k WHERE k.path = entries.path AND entries.face_thumb_mtime IS NULL`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if complete {
+		gone, err := queryStrings(tx, "SELECT DISTINCT path FROM faces WHERE path NOT IN (SELECT path FROM entries)")
+		if err != nil {
+			return 0, err
+		}
+		if err := subtractFacesTx(tx, gone...); err != nil {
+			return 0, err
+		}
+		for _, q := range []string{
+			"DELETE FROM face_tag_links WHERE face_id IN (SELECT id FROM faces WHERE path NOT IN (SELECT path FROM entries))",
+			"DELETE FROM faces WHERE path NOT IN (SELECT path FROM entries)",
+			"DELETE FROM face_clusters WHERE id NOT IN (SELECT cluster_id FROM faces WHERE cluster_id IS NOT NULL)",
+			"UPDATE face_clusters SET sample_face_id = NULL WHERE sample_face_id IS NOT NULL AND sample_face_id NOT IN (SELECT id FROM faces)",
+			"DELETE FROM face_scan_keep",
+		} {
+			if _, err := tx.Exec(q); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return int(n), tx.Commit()
+}
+
+// ResetFaceScan marks every photo's face scan stale, so the next detection
+// pass re-detects the whole library (Settings › "Re-detect all faces").
+// Faces, clusters and tags stay until each re-detection replaces them.
+func (i *Index) ResetFaceScan() error {
+	tx, err := i.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		"UPDATE entries SET face_thumb_mtime = NULL WHERE face_thumb_mtime IS NOT NULL",
+		"DELETE FROM face_scan_keep",
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

@@ -84,8 +84,8 @@ func TestFaceTagDormantOnDifferentFace(t *testing.T) {
 	wantIdentity(t, idx, back, a, AssignUser)
 }
 
-// TestClearKeepsPeopleAndFaceTags guards that a rebuild (Clear) wipes only the
-// machine layer: names and tags survive and re-attach to re-detected faces.
+// TestClearKeepsPeopleAndFaceTags guards that a rebuild (Clear) keeps names
+// and tags, and that they still re-attach to re-detected faces.
 func TestClearKeepsPeopleAndFaceTags(t *testing.T) {
 	idx, cleanup := loadEmpty(t)
 	defer cleanup()
@@ -112,8 +112,8 @@ func TestClearKeepsPeopleAndFaceTags(t *testing.T) {
 	if got := countRows(t, idx, "SELECT COUNT(*) FROM face_tags"); got != tagsBefore {
 		t.Errorf("face_tags after Clear = %d, want %d", got, tagsBefore)
 	}
-	if got := countRows(t, idx, "SELECT COUNT(*) FROM face_tag_links"); got != 0 {
-		t.Errorf("face_tag_links after Clear = %d, want 0", got)
+	if got := countRows(t, idx, "SELECT COUNT(*) FROM face_tag_links"); got != 1 {
+		t.Errorf("face_tag_links after Clear = %d, want 1 (the face layer is kept)", got)
 	}
 
 	// The rescan brings the entry back; the next detection run must get the

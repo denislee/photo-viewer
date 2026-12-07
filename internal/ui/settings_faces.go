@@ -37,6 +37,9 @@ func faceCheckText(st face.Status, probed, checking bool, checkedAt time.Time) s
 		return "Checking the face helper…"
 	}
 	s := faceStatusText(st, probed)
+	if probed && st.Working && st.SlowBLAS {
+		s += " · slow BLAS: detection ~5× slower (see README › face-deps)"
+	}
 	if probed && !checkedAt.IsZero() {
 		s += " · checked " + checkedAt.Format("15:04:05")
 	}
@@ -55,9 +58,10 @@ func faceTaskText(t ProcessSnapshot) string {
 	return s
 }
 
-// peopleCountText is the "N people · M groups" summary line.
+// peopleCountText is the "N people · M groups" summary line, from the cheap
+// snapshot tier (UI-02): the group count, not the groups.
 func peopleCountText(snap PeopleSnapshot) string {
-	n, g := len(snap.People)+len(snap.Hidden), len(snap.Groups)+len(snap.SmallGroups)
+	n, g := len(snap.All), snap.GroupCount
 	people := strconv.Itoa(n) + " people"
 	if n == 1 {
 		people = "1 person"
@@ -96,6 +100,7 @@ type facesSection struct {
 	stopBtn         widget.Clickable
 	strictness      widget.Enum
 	forgetBtn       widget.Clickable
+	redetectBtn     widget.Clickable
 	forgetKeepBtn   widget.Clickable
 	forgetAllBtn    widget.Clickable
 	forgetCancelBtn widget.Clickable
@@ -141,6 +146,9 @@ func (s *facesSection) update(gtx layout.Context, ctrl *Controller) (ProcessSnap
 	}
 	if s.stopBtn.Clicked(gtx) && busy {
 		ctrl.processes.Get(task.ID).Cancel()
+	}
+	if s.redetectBtn.Clicked(gtx) {
+		ctrl.RedetectFaces()
 	}
 	if s.forgetBtn.Clicked(gtx) {
 		s.forgetStage = 1
@@ -247,11 +255,27 @@ func (s *facesSection) groupingBlock(th *Theme) layout.Widget {
 	}
 }
 
-// dangerBlock: "Forget all face data…" and its two-step confirmation.
+// dangerBlock: "Re-detect all faces" (a Rebuild keeps the face layer, so
+// this is how a helper upgrade is applied) and "Forget all face data…" with
+// its two-step confirmation.
 func (s *facesSection) dangerBlock(th *Theme) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
 		if s.forgetStage == 0 {
-			return layout.Flex{}.Layout(gtx, layout.Rigid(material.Button(th.Theme, &s.forgetBtn, "Forget all face data…").Layout))
+			return column(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					running := s.host.ctrl != nil && s.host.ctrl.facesRunning()
+					if !running {
+						gtx = gtx.Disabled()
+					}
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(material.Button(th.Theme, &s.redetectBtn, "Re-detect all faces").Layout),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+						layout.Rigid(material.Button(th.Theme, &s.forgetBtn, "Forget all face data…").Layout),
+					)
+				}),
+				vspace(2),
+				layout.Rigid(mutedText(th, "Re-detect runs every photo through the face helper again (after upgrading it); names and fixes are kept.")),
+			)
 		}
 		return column(gtx,
 			layout.Rigid(mutedText(th, "Delete detected faces and groups? Names and your fixes can be kept or deleted too.")),

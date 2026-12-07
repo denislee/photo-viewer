@@ -7,6 +7,7 @@ import (
 	"image/jpeg"
 	"os"
 	"sync"
+	"time"
 
 	"gioui.org/layout"
 	"gioui.org/op/clip"
@@ -31,8 +32,11 @@ type avatarCache struct {
 	items   map[int64]*list.Element
 	lru     *list.List
 	pending map[int64]bool
-	failed  map[int64]bool
-	jobs    chan cache.Face
+	// failed holds when a load last failed; it is retried after
+	// avatarRetryAfter, since a miss is often transient (an entry not yet
+	// re-indexed during a Rebuild, a thumbnail still being generated).
+	failed map[int64]time.Time
+	jobs   chan cache.Face
 }
 
 type avatarItem struct {
@@ -42,15 +46,16 @@ type avatarItem struct {
 }
 
 const (
-	avatarCacheCap = 600
-	avatarWorkers  = 2
+	avatarCacheCap   = 600
+	avatarWorkers    = 2
+	avatarRetryAfter = 30 * time.Second
 )
 
 func newAvatarCache(idx *cache.Index, store *cache.ThumbStore, cacheDir string, invalidate func()) *avatarCache {
 	a := &avatarCache{
 		idx: idx, store: store, cacheDir: cacheDir, invalidate: invalidate,
 		items: map[int64]*list.Element{}, lru: list.New(),
-		pending: map[int64]bool{}, failed: map[int64]bool{},
+		pending: map[int64]bool{}, failed: map[int64]time.Time{},
 		jobs: make(chan cache.Face, 256),
 	}
 	for range avatarWorkers {
@@ -71,10 +76,11 @@ func (a *avatarCache) Get(f cache.Face) (paint.ImageOp, image.Point, bool) {
 		a.mu.Unlock()
 		return it.op, it.size, true
 	}
-	if a.pending[f.ID] || a.failed[f.ID] {
+	if at, ok := a.failed[f.ID]; ok && time.Since(at) < avatarRetryAfter || a.pending[f.ID] {
 		a.mu.Unlock()
 		return paint.ImageOp{}, image.Point{}, false
 	}
+	delete(a.failed, f.ID)
 	a.pending[f.ID] = true
 	a.mu.Unlock()
 	select {
@@ -100,7 +106,7 @@ func (a *avatarCache) worker() {
 				delete(a.items, old.Value.(*avatarItem).id)
 			}
 		} else {
-			a.failed[f.ID] = true
+			a.failed[f.ID] = time.Now()
 		}
 		a.mu.Unlock()
 		if ok && a.invalidate != nil {
@@ -110,19 +116,11 @@ func (a *avatarCache) worker() {
 }
 
 func (a *avatarCache) load(f cache.Face) (paint.ImageOp, image.Point, bool) {
-	e, ok := a.idx.GetEntry(f.Path)
-	if !ok {
+	path, err := face.Avatar(a.cacheDir, a.idx, a.store, f)
+	if err != nil {
 		return paint.ImageOp{}, image.Point{}, false
 	}
-	src, err := a.store.Path(e)
-	if err != nil || src == "" {
-		return paint.ImageOp{}, image.Point{}, false
-	}
-	paths, errs := face.EnsureThumbs(a.cacheDir, src, []face.FaceCrop{{ID: f.ID, BBox: f.BBox}})
-	if errs[0] != nil {
-		return paint.ImageOp{}, image.Point{}, false
-	}
-	fh, err := os.Open(paths[0])
+	fh, err := os.Open(path)
 	if err != nil {
 		return paint.ImageOp{}, image.Point{}, false
 	}
@@ -169,5 +167,6 @@ func (a *avatarCache) pendingOrQueued(id int64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	_, cached := a.items[id]
-	return !cached && !a.failed[id]
+	_, failed := a.failed[id]
+	return !cached && !failed
 }

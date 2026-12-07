@@ -2,11 +2,11 @@ package cache
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 )
 
@@ -147,20 +147,27 @@ func (i *Index) LiveThumbIDs() (map[string]struct{}, error) {
 	return out, rows.Err()
 }
 
-// LiveFaceIDs returns the id of every face row, which names its avatar crop.
-func (i *Index) LiveFaceIDs() (map[int64]struct{}, error) {
-	rows, err := i.db.Query("SELECT id FROM faces")
+// LiveFaceCropKeys returns the crop key (FaceCropKey) of every face row,
+// which names its avatar crop.
+func (i *Index) LiveFaceCropKeys() (map[string]struct{}, error) {
+	rows, err := i.db.Query("SELECT id, path, nx, ny, nw, nh FROM faces")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make(map[int64]struct{}, 1024)
+	out := make(map[string]struct{}, 1024)
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var path string
+		var nx, ny, nw, nh sql.NullFloat64
+		if err := rows.Scan(&id, &path, &nx, &ny, &nw, &nh); err != nil {
 			return nil, err
 		}
-		out[id] = struct{}{}
+		nb := NoNBox
+		if nx.Valid && ny.Valid && nw.Valid && nh.Valid {
+			nb = [4]float64{nx.Float64, ny.Float64, nw.Float64, nh.Float64}
+		}
+		out[FaceCropKey(path, nb, id)] = struct{}{}
 	}
 	return out, rows.Err()
 }
@@ -227,17 +234,15 @@ func SweepOrphans(ctx context.Context, idx *Index, store *ThumbStore, trashDir s
 		}
 	}
 
-	if faces, err := idx.LiveFaceIDs(); err == nil {
+	// Crops are named by FaceCropKey; crops still named by face id (before
+	// FR-10) match no key and are reclaimed here once.
+	if faces, err := idx.LiveFaceCropKeys(); err == nil {
 		err := sweepShards(ctx, filepath.Join(store.CacheDir(), "faces"), func(name string) bool {
-			hex, ok := strings.CutSuffix(name, ".jpg")
+			key, ok := strings.CutSuffix(name, ".jpg")
 			if !ok {
 				return true
 			}
-			id, err := strconv.ParseUint(hex, 16, 64)
-			if err != nil {
-				return true
-			}
-			_, ok = faces[int64(id)]
+			_, ok = faces[key]
 			return ok
 		}, &res)
 		if err != nil {

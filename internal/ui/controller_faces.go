@@ -103,10 +103,14 @@ type faceState struct {
 	toastEnd time.Time
 	debounce *time.Timer
 
-	// ver bumps on every change to people/groups so views reload lazily.
-	ver atomic.Uint64
+	// ver bumps on every change to people/groups so views reload lazily;
+	// userVer only on user-visible edits (ops, undo, regroup, end of a
+	// pass), not on the pipeline's cluster churn (UI-01).
+	ver     atomic.Uint64
+	userVer atomic.Uint64
 
-	snap       peopleSnapCache // guarded by mu
+	snap       peopleSnapCache // cheap tier (People); guarded by mu
+	full       peopleSnapCache // full tier (PeopleFull); guarded by mu
 	avatarOnce sync.Once
 	avatars    *avatarCache
 }
@@ -124,7 +128,15 @@ func (c *Controller) FaceStatus() (face.Status, bool) {
 // PeopleVersion changes whenever people, groups or faces change.
 func (c *Controller) PeopleVersion() uint64 { return c.faces.ver.Load() }
 
+// bumpPeople marks a user-visible people change: snapshots reload at once.
 func (c *Controller) bumpPeople() {
+	c.faces.userVer.Add(1)
+	c.bumpPipeline()
+}
+
+// bumpPipeline marks the detection pipeline's cluster churn: version-keyed
+// views reload, but the People snapshots at most every peopleReloadEvery.
+func (c *Controller) bumpPipeline() {
 	c.faces.ver.Add(1)
 	if c.invalidate != nil {
 		c.invalidate()
@@ -143,7 +155,7 @@ func (c *Controller) onClusterChange() {
 		c.faces.mu.Lock()
 		c.faces.debounce = nil
 		c.faces.mu.Unlock()
-		c.bumpPeople()
+		c.bumpPipeline()
 	})
 }
 
@@ -318,10 +330,11 @@ func (c *Controller) cancelFacePass() {
 	c.faces.mu.Unlock()
 }
 
-// DetectFaces starts a background pass that feeds every face candidate's
-// thumbnail to the pipeline (generating missing thumbnails), shown as a
-// cancellable "Detecting faces" process-bar task. Already-fresh files are
-// skipped by the pipeline's freshness mirror, so a re-run is cheap.
+// DetectFaces starts a background pass that feeds every face candidate not
+// known fresh to the pipeline (generating missing thumbnails), shown as a
+// cancellable "Detecting faces" process-bar task. Fresh files are filtered
+// out in SQL (FR-05) or by the pipeline's freshness mirror, so a re-run is
+// cheap.
 func (c *Controller) DetectFaces() { go c.detectFaces(context.Background()) }
 
 // detectFaces is the blocking pass; returns false when it was cancelled or
@@ -350,19 +363,30 @@ func (c *Controller) detectFaces(parent context.Context) bool {
 		return false
 	}
 
+	// With stamped renditions the freshness test runs in SQL: a photo whose
+	// face scan recorded its source's mtime is skipped without a stat or a
+	// thumbnail generation (FR-05). Legacy stores take every candidate
+	// through the thumbnail check, as before.
 	var cands []cache.Entry
-	c.index.ForEachEntry(func(e cache.Entry) bool {
+	collect := func(e cache.Entry) bool {
 		if face.Candidate(e.Type) {
 			cands = append(cands, e)
 		}
 		return ctx.Err() == nil
-	})
+	}
+	fresh := 0 // skipped in SQL, reported as checked
+	if c.store.Stamped() {
+		fresh = c.index.CountFaceFresh(face.CandidateTypes)
+		c.index.ForEachFaceStale(face.CandidateTypes, collect)
+	} else {
+		c.index.ForEachEntry(collect)
+	}
 	proc := c.processes.Begin(ctx, ProcFaces, "Detecting faces", cancel, true)
 	defer proc.End()
 	proc.SetTotal(int64(len(cands)))
 	checked, sent := 0, 0
 	defer func() {
-		sum := passSummary(time.Now(), checked, len(cands), sent, checked < len(cands))
+		sum := passSummary(time.Now(), fresh+checked, fresh+len(cands), sent, checked < len(cands))
 		c.faces.mu.Lock()
 		c.faces.lastPass = sum
 		c.faces.mu.Unlock()
@@ -393,13 +417,19 @@ func (c *Controller) detectFaces(parent context.Context) bool {
 	return ctx.Err() == nil
 }
 
-// afterRebuildFaces runs once a Rebuild's rescan committed: re-detect every
-// photo (Clear dropped all face rows, the tags survived and re-attach on
-// write), Regroup so names re-link to the new clusters, then sweep tags whose
-// file is gone and not in the trash.
+// afterRebuildFaces runs once a Rebuild's rescan committed. Clear kept the
+// face layer (FR-02): give the rescanned rows their face-scan freshness back
+// and drop the faces of files that did not come back, detect only new or
+// changed photos, Regroup, then sweep tags whose file is gone and not in the
+// trash.
 func (c *Controller) afterRebuildFaces(ctx context.Context) {
+	if n, err := c.index.RestoreFaceScan(true); err != nil {
+		log.Printf("rebuild: restore face scan: %v", err)
+	} else if n > 0 {
+		log.Printf("rebuild: kept the faces of %d photos", n)
+	}
 	if p := c.facePipe(); p != nil {
-		p.InvalidateClusters() // freshness mirror described the wiped index
+		p.InvalidateClusters() // reload freshness and clusters after the restore
 		if c.detectFaces(ctx) {
 			c.RegroupFaces()
 		}
@@ -483,6 +513,31 @@ func (c *Controller) ForgetFaces(alsoPeople bool) {
 			c.surfaceError("Forget face data", err)
 		}
 		c.afterPeopleChange()
+	}()
+}
+
+// RedetectFaces sends every photo back through the face helper (Settings ›
+// Danger zone, e.g. after a helper upgrade). Since a Rebuild keeps the face
+// layer (FR-02) this is the explicit way to recompute it. Faces and tags
+// stay until each photo's re-detection replaces them, then Regroup runs.
+func (c *Controller) RedetectFaces() {
+	c.cancelFacePass()
+	go func() {
+		c.faces.ops.Lock()
+		err := c.mutate(func(idx *cache.Index) error { return idx.ResetFaceScan() })
+		c.faces.ops.Unlock()
+		if err != nil {
+			c.surfaceError("Re-detect faces", err)
+			return
+		}
+		p := c.facePipe()
+		if p == nil {
+			return
+		}
+		p.InvalidateClusters() // drop the freshness mirror
+		if c.detectFaces(context.Background()) {
+			c.RegroupFaces()
+		}
 	}()
 }
 
@@ -591,16 +646,23 @@ func (c *Controller) Toast() (string, bool) {
 // afterPeopleChange bumps the people version and re-queries the grid when a
 // person/group grid is showing (its membership may have changed) plus the
 // sidebar People count.
+//
+// A plain folder grid does not depend on faces (the viewer's boxes reload
+// through PeopleVersion), so there only the sidebar's People count is
+// patched in place (UI-04). Runs off the UI goroutine.
 func (c *Controller) afterPeopleChange() {
 	c.bumpPeople()
 	dir := c.activeDir()
 	if isPeopleDir(dir) {
 		c.scheduleRefreshRecount(dir)
-	} else {
-		c.mu.Lock()
-		c.countsValid = false
-		c.mu.Unlock()
-		c.scheduleRefresh(dir)
+		return
+	}
+	n := c.index.CountPeople()
+	c.mu.Lock()
+	c.swapCountsLocked(func(next map[string]int) { next[PeopleView] = n })
+	c.mu.Unlock()
+	if c.invalidate != nil {
+		c.invalidate()
 	}
 }
 
@@ -633,10 +695,20 @@ func (c *Controller) facesRunning() bool {
 
 // PeopleSnapshot is everything the People overview draws, loaded off the UI
 // goroutine whenever PeopleVersion changes.
+//
+// It comes in two tiers (UI-02): People() loads the people lists and the
+// group count, which is all the pickers, headers, viewer and Settings need;
+// PeopleFull() adds the groups and the suggestions, which only the overview
+// draws.
 type PeopleSnapshot struct {
-	Ver         uint64
-	People      []cache.Person // visible, by photo count
-	Hidden      []cache.Person
+	Ver     uint64
+	UserVer uint64
+	Full    bool           // Groups, SmallGroups and Suggestions are loaded
+	People  []cache.Person // visible, by photo count
+	Hidden  []cache.Person
+	// All is People then Hidden, built once per load for name lookups.
+	All         []cache.Person
+	GroupCount  int           // unnamed groups with at least one face
 	Groups      []cache.Group // unnamed, >= minGroupFaces faces
 	SmallGroups []cache.Group // unnamed, fewer faces (folded by default)
 	Suggestions []PersonSuggestion
@@ -646,42 +718,86 @@ type PeopleSnapshot struct {
 type PersonSuggestion struct {
 	Person cache.Person
 	Faces  []cache.FaceInfo
+	Photos int // distinct files behind Faces
 }
 
 // minGroupFaces is the size under which unnamed groups are folded behind
 // "Show small groups".
 const minGroupFaces = 3
 
-// peopleSnap caches the last loaded snapshot; guarded by faces.mu.
+// peopleSnapCache caches one tier's last loaded snapshot; guarded by
+// faces.mu.
 type peopleSnapCache struct {
 	snap    PeopleSnapshot
 	loaded  bool
 	loading bool
+	at      time.Time // when snap finished loading
+	wake    bool      // a throttled-reload invalidate is scheduled
 }
 
-// People returns the latest snapshot and whether one was loaded yet. A
-// stale snapshot triggers a background reload; the caller redraws on the
-// invalidate it fires.
+// peopleReloadEvery is how often the snapshots reload while only the
+// detection pipeline's cluster churn changed them (UI-01): a pass bumps the
+// version every 500 ms, and a full load costs seconds on a big library.
+var peopleReloadEvery = 3 * time.Second
+
+// Seams over the snapshot's index reads; tests count the calls (UI-02).
+var (
+	peopleListPeople  = (*cache.Index).ListPeople
+	peopleListGroups  = (*cache.Index).ListGroups
+	peopleCountGroups = (*cache.Index).CountGroups
+	peopleSuggestions = (*cache.Index).Suggestions
+)
+
+// People returns the latest cheap-tier snapshot (people and the group
+// count) and whether one was loaded yet. A stale snapshot triggers a
+// background reload; the caller redraws on the invalidate it fires.
 func (c *Controller) People() (PeopleSnapshot, bool) {
-	ver := c.faces.ver.Load()
+	return c.peopleTier(&c.faces.snap, false)
+}
+
+// PeopleFull is People plus the groups and suggestions: the overview's
+// snapshot.
+func (c *Controller) PeopleFull() (PeopleSnapshot, bool) {
+	return c.peopleTier(&c.faces.full, true)
+}
+
+// peopleTier serves one tier, stale-while-revalidate: a user edit reloads at
+// once; pipeline churn alone reloads at most every peopleReloadEvery, with
+// one invalidate scheduled for when the wait is over.
+func (c *Controller) peopleTier(sc *peopleSnapCache, full bool) (PeopleSnapshot, bool) {
+	ver, user := c.faces.ver.Load(), c.faces.userVer.Load()
 	c.faces.mu.Lock()
-	sc := &c.faces.snap
+	defer c.faces.mu.Unlock()
 	snap, loaded := sc.snap, sc.loaded
-	if (!loaded || snap.Ver != ver) && !sc.loading {
-		sc.loading = true
-		go c.loadPeople(ver)
+	if sc.loading || (loaded && snap.Ver == ver) {
+		return snap, loaded
 	}
-	c.faces.mu.Unlock()
+	if loaded && snap.UserVer == user {
+		if wait := peopleReloadEvery - time.Since(sc.at); wait > 0 {
+			if !sc.wake && c.invalidate != nil {
+				sc.wake = true
+				time.AfterFunc(wait, func() {
+					c.faces.mu.Lock()
+					sc.wake = false
+					c.faces.mu.Unlock()
+					c.invalidate()
+				})
+			}
+			return snap, loaded
+		}
+	}
+	sc.loading = true
+	go c.loadPeople(sc, ver, user, full)
 	return snap, loaded
 }
 
-func (c *Controller) loadPeople(ver uint64) {
-	s := PeopleSnapshot{Ver: ver}
-	people, err := c.index.ListPeople()
+func (c *Controller) loadPeople(sc *peopleSnapCache, ver, user uint64, full bool) {
+	s := PeopleSnapshot{Ver: ver, UserVer: user, Full: full}
+	people, err := peopleListPeople(c.index)
 	if err != nil {
 		log.Printf("people: list: %v", err)
 	}
-	byID := map[int64]cache.Person{}
+	byID := make(map[int64]cache.Person, len(people))
 	for _, p := range people {
 		byID[p.ID] = p
 		if p.Hidden {
@@ -690,27 +806,39 @@ func (c *Controller) loadPeople(ver uint64) {
 			s.People = append(s.People, p)
 		}
 	}
-	groups, err := c.index.ListGroups(1)
-	if err != nil {
-		log.Printf("people: groups: %v", err)
-	}
-	for _, g := range groups {
-		if g.Faces >= minGroupFaces {
-			s.Groups = append(s.Groups, g)
-		} else {
-			s.SmallGroups = append(s.SmallGroups, g)
+	s.All = make([]cache.Person, 0, len(people))
+	s.All = append(append(s.All, s.People...), s.Hidden...)
+	if !full {
+		s.GroupCount = peopleCountGroups(c.index, 1)
+	} else {
+		groups, err := peopleListGroups(c.index, 1)
+		if err != nil {
+			log.Printf("people: groups: %v", err)
 		}
-	}
-	if sug, err := c.index.Suggestions(); err == nil {
-		for pid, fs := range sug {
-			if p, ok := byID[pid]; ok && !p.Hidden && len(fs) > 0 {
-				s.Suggestions = append(s.Suggestions, PersonSuggestion{Person: p, Faces: fs})
+		s.GroupCount = len(groups)
+		for _, g := range groups {
+			if g.Faces >= minGroupFaces {
+				s.Groups = append(s.Groups, g)
+			} else {
+				s.SmallGroups = append(s.SmallGroups, g)
 			}
 		}
-		slices.SortFunc(s.Suggestions, func(a, b PersonSuggestion) int { return len(b.Faces) - len(a.Faces) })
+		if sug, err := peopleSuggestions(c.index); err == nil {
+			for pid, fs := range sug {
+				if p, ok := byID[pid]; ok && !p.Hidden && len(fs) > 0 {
+					s.Suggestions = append(s.Suggestions, PersonSuggestion{Person: p, Faces: fs, Photos: distinctPhotoCount(fs)})
+				}
+			}
+			slices.SortFunc(s.Suggestions, func(a, b PersonSuggestion) int {
+				if d := len(b.Faces) - len(a.Faces); d != 0 {
+					return d
+				}
+				return int(a.Person.ID - b.Person.ID)
+			})
+		}
 	}
 	c.faces.mu.Lock()
-	c.faces.snap = peopleSnapCache{snap: s, loaded: true}
+	*sc = peopleSnapCache{snap: s, loaded: true, at: time.Now(), wake: sc.wake}
 	c.faces.mu.Unlock()
 	if c.invalidate != nil {
 		c.invalidate()
@@ -736,14 +864,19 @@ func (c *Controller) FaceDetecting() bool {
 	return c.faces.pass != nil
 }
 
-// PersonSentinelName returns the toolbar title of a people sentinel.
+// PersonSentinelName returns the toolbar title of a people sentinel. It
+// runs every frame on the UI goroutine, so the name comes from the People
+// snapshot, never from SQLite (UI-05).
 func (c *Controller) PersonSentinelName(dir string) string {
 	if dir == PeopleView {
 		return "People"
 	}
 	if id, ok := parseSentinelID(dir, PersonViewPrefix); ok {
-		if n, ok := c.index.PersonName(id); ok {
-			return n
+		snap, _ := c.People()
+		for _, p := range snap.All {
+			if p.ID == id {
+				return p.Name
+			}
 		}
 		return "Person"
 	}
@@ -787,18 +920,19 @@ func (c *Controller) ConfirmAsName(faceIDs []int64, name string) {
 
 // SplitFaces takes faces out of an unnamed group into singleton groups
 // ("not this group" — there is no person to reject).
+// All of them move in one transaction, so a failure leaves none moved
+// (UI-10).
 func (c *Controller) SplitFaces(faceIDs []int64) {
 	c.PeopleOp(func(idx *cache.Index) (*cache.Undo, string, error) {
+		from, err := idx.SplitFaces(faceIDs)
+		if err != nil {
+			return nil, "", err
+		}
 		u := cache.NewUndo("Remove from group")
-		for _, id := range faceIDs {
-			f, ok := idx.Face(id)
-			if !ok {
-				continue
+		for k, id := range faceIDs {
+			if from[k] >= 0 {
+				u.AddMove(id, from[k])
 			}
-			if _, err := idx.ReassignFace(id, 0, 0); err != nil {
-				return u, "", err
-			}
-			u.AddMove(id, f.ClusterID.Int64)
 		}
 		return u, "Removed " + faceCountLabel(len(faceIDs)) + " from the group", nil
 	}, nil)
@@ -879,11 +1013,12 @@ func (c *Controller) IgnoreGroup(clusterID int64) {
 	})
 }
 
-// PeopleLoading reports whether a People snapshot reload is in flight.
+// PeopleLoading reports whether the overview's (PeopleFull) snapshot is
+// loading.
 func (c *Controller) PeopleLoading() bool {
 	c.faces.mu.Lock()
 	defer c.faces.mu.Unlock()
-	return c.faces.snap.loading
+	return c.faces.full.loading
 }
 
 // pollWhileLoading asks Gio for another frame shortly while an async load

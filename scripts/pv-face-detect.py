@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Usage:
 #   pv-face-detect <image-path>   # one-shot; stdout is a JSON list of detections
-#   pv-face-detect --check        # smoke-test the install; stdout starts with "ok "
+#   pv-face-detect --check        # smoke-test the install; prints "ok <python>"
+#                                 # then "blas=<lib> <kind>" and "encode=<ms>ms"
 #   pv-face-detect --server       # long-running NDJSON request/response loop
 #
 # Server mode protocol (one JSON object per line, both directions):
@@ -12,6 +13,7 @@
 # Exit 0 on stdin EOF.
 #
 # Exit 0 (one-shot mode) even when no faces are found. Non-zero only on error.
+import importlib.util
 import json
 import os
 import subprocess
@@ -51,6 +53,80 @@ def _own_venv_python() -> str:
 def _last_line(text: str) -> str:
     lines = [l.strip() for l in text.strip().splitlines() if l.strip()]
     return lines[-1] if lines else ""
+
+
+def _classify_blas(resolved: str) -> str:
+    """Name the BLAS implementation behind a resolved library path."""
+    base = os.path.basename(resolved).lower()
+    if "openblas" in base:
+        return "openblas"
+    if "mkl" in base:
+        return "mkl"
+    if "blis" in base:
+        return "blis"
+    if "atlas" in base:
+        return "atlas"
+    if base.startswith("libblas") or base.startswith("libcblas"):
+        return "netlib"
+    return "unknown"
+
+
+def _blas_report(so_path: str) -> "list[str]":
+    """Report which BLAS the dlib extension links, and warn when it is the
+    slow netlib reference BLAS: face encoding then runs ~5x slower (FR-01)."""
+    try:
+        proc = subprocess.run(
+            ["ldd", so_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ["blas=unknown"]
+    if proc.returncode != 0:
+        return ["blas=unknown"]
+    for line in proc.stdout.splitlines():
+        if "=>" not in line:
+            continue
+        name, rest = line.split("=>", 1)
+        name = name.strip()
+        if not (
+            name.startswith("libcblas")
+            or name.startswith("libblas")
+            or "openblas" in name
+            or "mkl" in name
+            or "blis" in name
+        ):
+            continue
+        path = rest.strip()
+        if "(" in path:  # "<path> (<addr>)"
+            path = path.rsplit("(", 1)[0]
+        path = path.strip()
+        if not path or path == "not":  # "=> not found"
+            continue
+        resolved = os.path.realpath(path)
+        kind = _classify_blas(resolved)
+        report = ["blas=" + resolved + " " + kind]
+        if kind == "netlib":
+            report.append(
+                "warning: dlib links the netlib reference BLAS; face encoding "
+                "runs ~5x slower. Install an optimized LP64 BLAS (Arch: the "
+                "blas-openblas package) and rerun make face-deps"
+            )
+        return report
+    return ["blas=unknown"]
+
+
+def _dlib_so() -> str:
+    """Path of dlib's compiled extension, "" when it isn't installed."""
+    try:
+        spec = importlib.util.find_spec("_dlib_pybind11")
+    except (ImportError, ValueError):
+        return ""
+    return spec.origin if spec is not None and spec.origin else ""
+
 
 # Probe budgets for picking a pipx venv (S3-05). A single
 # `python -c "import face_recognition"` probe may run for at most
@@ -185,6 +261,13 @@ def _try_reexec_with_venv() -> None:
             continue
 
 
+# Hidden test hook (scripts/test_pv_face_detect.py): report the BLAS the given
+# dlib extension links, without importing face_recognition.
+if len(sys.argv) == 3 and sys.argv[1] == "--blas-report":
+    sys.stdout.write("\n".join(_blas_report(sys.argv[2])) + "\n")
+    sys.exit(0)
+
+
 _try_reexec_with_venv()
 
 # face_recognition's __init__ calls sys.exit(0) when its model files aren't
@@ -311,7 +394,19 @@ def main() -> int:
                 + f"{type(e).__name__}: {e}\n"
             )
             return 3
-        sys.stdout.write("ok " + sys.executable)
+        # First line stays the "ok <python>" contract the Go Probe() reads;
+        # the BLAS and encode lines follow for Settings/diagnostics.
+        lines = ["ok " + sys.executable]
+        so = _dlib_so()
+        lines.extend(_blas_report(so) if so else ["blas=unknown"])
+        try:
+            buf = np.zeros((150, 150, 3), dtype=np.uint8)
+            t0 = time.perf_counter()
+            face_recognition.face_encodings(buf, [(0, 150, 150, 0)])
+            lines.append("encode=%.0fms" % ((time.perf_counter() - t0) * 1000))
+        except Exception:  # noqa: BLE001 - a missing timing line is not fatal
+            pass
+        sys.stdout.write("\n".join(lines) + "\n")
         return 0
     path = sys.argv[1]
     try:

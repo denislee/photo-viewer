@@ -217,15 +217,50 @@ func (i *Index) ReassignFace(faceID, toCluster, newPerson int64) (int64, error) 
 		return 0, err
 	}
 	defer tx.Rollback()
+	id, _, err := reassignFaceTx(tx, faceID, toCluster, newPerson)
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+
+// SplitFaces moves each face into a new singleton cluster of its own, all in
+// one transaction (UI-10): an error leaves every face where it was. It
+// returns each face's previous cluster (0 = it was unclustered, -1 = no such
+// face, skipped).
+func (i *Index) SplitFaces(faceIDs []int64) ([]int64, error) {
+	tx, err := i.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	from := make([]int64, len(faceIDs))
+	for k, id := range faceIDs {
+		_, prev, err := reassignFaceTx(tx, id, 0, 0)
+		switch {
+		case err == sql.ErrNoRows:
+			from[k] = -1
+		case err != nil:
+			return nil, err
+		default:
+			from[k] = prev
+		}
+	}
+	return from, tx.Commit()
+}
+
+// reassignFaceTx is ReassignFace inside tx; it also returns the cluster the
+// face left (0 = none).
+func reassignFaceTx(tx *sql.Tx, faceID, toCluster, newPerson int64) (int64, int64, error) {
 	var path string
 	var from sql.NullInt64
 	var blob []byte
 	if err := tx.QueryRow("SELECT path, cluster_id, embedding FROM faces WHERE id = ?", faceID).Scan(&path, &from, &blob); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	emb := DecodeEmbedding(blob)
 	if from.Valid && from.Int64 == toCluster {
-		return toCluster, nil
+		return toCluster, from.Int64, nil
 	}
 	if from.Valid {
 		var cb []byte
@@ -236,14 +271,14 @@ func (i *Index) ReassignFace(faceID, toCluster, newPerson int64) (int64, error) 
 			if n <= 1 {
 				// Its last member is leaving: drop the empty cluster.
 				if _, err := tx.Exec("DELETE FROM face_clusters WHERE id = ?", from.Int64); err != nil {
-					return 0, err
+					return 0, 0, err
 				}
 			} else if _, err := tx.Exec("UPDATE face_clusters SET centroid = ?, sample_face_id = CASE WHEN sample_face_id = ? THEN NULL ELSE sample_face_id END WHERE id = ?",
 				EncodeEmbedding(CentroidWithout(DecodeEmbedding(cb), emb, n)), faceID, from.Int64); err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 		} else if err != sql.ErrNoRows {
-			return 0, err
+			return 0, 0, err
 		}
 	}
 	var dest any
@@ -253,11 +288,11 @@ func (i *Index) ReassignFace(faceID, toCluster, newPerson int64) (int64, error) 
 		var n int
 		if err := tx.QueryRow("SELECT centroid, (SELECT COUNT(*) FROM faces WHERE cluster_id = ?) FROM face_clusters WHERE id = ?",
 			toCluster, toCluster).Scan(&cb, &n); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if _, err := tx.Exec("UPDATE face_clusters SET centroid = ? WHERE id = ?",
 			EncodeEmbedding(updatedCentroid(DecodeEmbedding(cb), emb, n)), toCluster); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		dest = toCluster
 	case toCluster == 0:
@@ -267,23 +302,23 @@ func (i *Index) ReassignFace(faceID, toCluster, newPerson int64) (int64, error) 
 		}
 		res, err := tx.Exec("INSERT INTO face_clusters (centroid, sample_face_id, person_id) VALUES (?, ?, ?)", blob, faceID, pid)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		id, err := res.LastInsertId()
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		dest, toCluster = id, id
 	default:
 		toCluster = 0
 	}
 	if _, err := tx.Exec("UPDATE faces SET cluster_id = ? WHERE id = ?", dest, faceID); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if err := rederivePathsTx(tx, path); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return toCluster, tx.Commit()
+	return toCluster, from.Int64, nil
 }
 
 // updatedCentroid mirrors face.UpdatedCentroid (cache cannot import face).

@@ -83,3 +83,69 @@ exit 1
 		t.Errorf("Probe().Python = %q, want %q", s.Python, "/usr/bin/python3")
 	}
 }
+
+// TestProbeParsesBLAS checks that Probe reads --check's blas= and encode=
+// lines into Status, including the netlib reference-BLAS flag, and that a
+// helper printing only "ok <python>" leaves them zero.
+func TestProbeParsesBLAS(t *testing.T) {
+	cases := []struct {
+		name      string
+		check     string
+		wantBLAS  string
+		wantSlow  bool
+		wantEncMs int
+	}{
+		{
+			name:      "netlib blas and encode timing",
+			check:     `ok /usr/bin/python3\nblas=/usr/lib/libblas.so.3.12.0 netlib\nencode=123ms\n`,
+			wantBLAS:  "/usr/lib/libblas.so.3.12.0",
+			wantSlow:  true,
+			wantEncMs: 123,
+		},
+		{
+			name:      "ok line only",
+			check:     `ok /usr/bin/python3`,
+			wantBLAS:  "",
+			wantSlow:  false,
+			wantEncMs: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fake := filepath.Join(dir, BinaryName)
+			script := "#!/bin/sh\nif [ \"$1\" = \"--check\" ]; then\n\tprintf '" + tc.check + "'\n\texit 0\nfi\nexit 1\n"
+			if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+				t.Fatalf("write fake helper: %v", err)
+			}
+
+			// resolveBinary prefers PATH, which t.Setenv replaces for this test only.
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			bin, err := resolveBinary()
+			if err != nil {
+				t.Fatalf("resolveBinary: %v", err)
+			}
+			if bin != fake {
+				t.Skipf("resolveBinary resolved %q instead of the fake helper %q", bin, fake)
+			}
+
+			s := Probe()
+			if !s.Working {
+				t.Fatalf("Probe() not working, error = %q", s.Error)
+			}
+			if s.Python != "/usr/bin/python3" {
+				t.Errorf("Probe().Python = %q, want %q", s.Python, "/usr/bin/python3")
+			}
+			if s.BLAS != tc.wantBLAS {
+				t.Errorf("Probe().BLAS = %q, want %q", s.BLAS, tc.wantBLAS)
+			}
+			if s.SlowBLAS != tc.wantSlow {
+				t.Errorf("Probe().SlowBLAS = %v, want %v", s.SlowBLAS, tc.wantSlow)
+			}
+			if s.EncodeMs != tc.wantEncMs {
+				t.Errorf("Probe().EncodeMs = %d, want %d", s.EncodeMs, tc.wantEncMs)
+			}
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,6 +78,9 @@ type Pipeline struct {
 	// exemplars (confirmed faces) are loaded with the cluster cache and
 	// dropped with it, so a Mutate that confirms a face is seen next assign.
 	exemplars []cache.Exemplar
+	// assigner wraps exemplars + maxSq; rebuilt with the cluster cache so
+	// its per-person exemplar grouping is built once, not per job.
+	assigner *Assigner
 	// maxSq is the strictness threshold (squared); guarded by clusterMu.
 	maxSq float64
 
@@ -261,15 +265,14 @@ func (p *Pipeline) unmarkPending(j Job) {
 	p.freshnessMu.Unlock()
 }
 
+// CandidateTypes are the media types eligible for face detection.
+var CandidateTypes = []scan.MediaType{scan.TypePhoto, scan.TypeRAW, scan.TypeHEIC}
+
 // Candidate reports whether a media type is eligible for face detection:
 // photos, RAW and HEIC. Videos are rejected. Headless callers use it to
 // skip work (e.g. stat-ing a thumbnail) for entries the pipeline would refuse.
 func Candidate(t scan.MediaType) bool {
-	switch t {
-	case scan.TypePhoto, scan.TypeRAW, scan.TypeHEIC:
-		return true
-	}
-	return false
+	return slices.Contains(CandidateTypes, t)
 }
 
 // acceptJob runs the cheap pre-checks and returns the live jobs channel.
@@ -463,9 +466,13 @@ func (p *Pipeline) assignAndPersist(j Job, dets []Detection) (changed bool) {
 	if !p.clusterCacheOK {
 		p.cachedClusters = p.idx.AllClusters()
 		p.exemplars, _ = p.idx.Exemplars()
+		p.assigner = nil
 		p.clusterCacheOK = true
 	}
-	assigner := &Assigner{MaxSq: p.maxSq, Exemplars: p.exemplars}
+	if p.assigner == nil {
+		p.assigner = &Assigner{MaxSq: p.maxSq, Exemplars: p.exemplars}
+	}
+	assigner := p.assigner
 
 	// A re-detection replaces the path's previous faces, and WriteFacesForPath
 	// takes those out of their clusters' stored centroids. Mirror that here so
@@ -575,6 +582,7 @@ func (p *Pipeline) assignAndPersist(j Job, dets []Detection) (changed bool) {
 func (p *Pipeline) SetMaxSqDistance(v float64) {
 	p.clusterMu.Lock()
 	p.maxSq = v
+	p.assigner = nil
 	p.clusterMu.Unlock()
 }
 

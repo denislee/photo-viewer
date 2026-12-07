@@ -164,6 +164,43 @@ func TestPeoplePaneSelection(t *testing.T) {
 	}
 }
 
+// TestPeopleCardsMemoised checks the overview reuses its card slice while the
+// snapshot, the toggles and the loaded state are unchanged, and rebuilds it
+// when any of them moves.
+func TestPeopleCardsMemoised(t *testing.T) {
+	p := &PeoplePane{}
+	p.setSnapshotForTest(PeopleSnapshot{
+		Ver: 1,
+		People: []cache.Person{
+			{ID: 1, Name: "A"},
+			{ID: 2, Name: "B"},
+		},
+	}, 4)
+
+	c1 := p.cards()
+	c2 := p.cards()
+	if len(c1) == 0 || &c1[0] != &c2[0] {
+		t.Fatalf("cards() did not reuse its backing array")
+	}
+	if got := testing.AllocsPerRun(100, func() { _ = p.cards() }); got != 0 {
+		t.Fatalf("cards() allocated %v times per run, want 0", got)
+	}
+
+	// Negative control: a new snapshot version rebuilds the list.
+	p.snap.Ver = 2
+	p.snap.People = append(p.snap.People, cache.Person{ID: 3, Name: "C"})
+	if got := len(p.cards()); got != 3 {
+		t.Fatalf("cards() after a new version = %d, want 3", got)
+	}
+
+	// Turning the hidden toggle on rebuilds it too.
+	p.showHidden = true
+	p.snap.Hidden = []cache.Person{{ID: 4, Name: "H"}}
+	if got := len(p.cards()); got != 4 {
+		t.Fatalf("cards() with hidden shown = %d, want 4", got)
+	}
+}
+
 // TestPersonHeaderHeightDp checks the strip only reserves space over a
 // person/group sentinel and grows for the merge prompt.
 func TestPersonHeaderHeightDp(t *testing.T) {

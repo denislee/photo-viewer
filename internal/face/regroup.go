@@ -106,7 +106,7 @@ func regroupCore(ctx context.Context, faces []cache.RegroupFace, oldPersons map[
 		}
 		return faces[rest[a]].ID < faces[rest[b]].ID
 	})
-	as := &Assigner{MaxSq: opt.MaxSq, Exemplars: exemplars}
+	as := &Assigner{MaxSq: opt.MaxSq, Exemplars: exemplars, Parallel: true}
 	done := len(faces) - len(rest)
 	for n, k := range rest {
 		if n%256 == 0 {
@@ -214,7 +214,7 @@ func anchorPerson(centroid []float32, faces []cache.RegroupFace, members []int, 
 	}
 	best, bestD := int64(0), maxSq
 	for _, a := range opt.anchors {
-		if d := SquaredEuclidean(centroid, a.Centroid); d < bestD {
+		if d := distBelow(centroid, a.Centroid, bestD); d < bestD {
 			best, bestD = a.PersonID, d
 		}
 	}

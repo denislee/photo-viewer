@@ -7,15 +7,17 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"math"
 	"os"
 	"path/filepath"
 
 	"golang.org/x/image/draw"
 
+	"github.com/dns/photo-viewer/internal/cache"
 	"github.com/dns/photo-viewer/internal/imgfit"
 )
 
-// Face crop thumbnails (ThumbPath, EnsureThumb, EnsureThumbs): the avatar
+// Face crop thumbnails (ThumbPath, EnsureThumbs, Avatar): the avatar
 // source for the GUI's People views (ui/avatars.go) and the web /face/{id}
 // route.
 
@@ -23,12 +25,50 @@ import (
 // enough for a sidebar avatar without ballooning disk use.
 const FaceThumbSize = 96
 
-// FaceCrop names one face crop to materialize: the face-row ID (which names
-// the output file, via ThumbPath) and its bbox in srcThumb pixel space
-// (x, y, w, h — the same pixel space face_recognition reported).
+// FaceCrop names one face crop to materialize: its key (cache.FaceCropKey,
+// which names the output file via ThumbPath), its bbox in the 256 px
+// thumbnail's pixel space (x, y, w, h — what face_recognition reported) and
+// its normalised box. With a normalised box the crop is cut from any
+// rendition of the photo, so a larger tier gives a sharper avatar (FR-10);
+// without one, srcThumb must be the 256 px thumbnail the bbox refers to.
 type FaceCrop struct {
-	ID   int64
+	Key  string
 	BBox [4]int
+	NBox [4]float64
+}
+
+// CropFor returns the crop of a stored face.
+func CropFor(f cache.Face) FaceCrop {
+	return FaceCrop{Key: cache.FaceCropKey(f.Path, f.NBox, f.ID), BBox: f.BBox, NBox: f.NBox}
+}
+
+// Avatar returns the path of f's avatar crop, building it when missing. A
+// crop already on disk is served with no index or thumbnail-store work
+// (UI-08). A missing one is cut from the smallest fresh rendition larger
+// than the 256 px thumbnail when one exists (no generation), else from the
+// 256 px thumbnail itself (FR-10). store is the 256 px store.
+func Avatar(cacheDir string, idx *cache.Index, store *cache.ThumbStore, f cache.Face) (string, error) {
+	c := CropFor(f)
+	dst := ThumbPath(cacheDir, c.Key)
+	if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
+		return dst, nil
+	}
+	e, ok := idx.GetEntry(f.Path)
+	if !ok {
+		return "", fmt.Errorf("face %d: %s is not indexed", f.ID, f.Path)
+	}
+	src := ""
+	if cache.HasNBox(f.NBox) {
+		src = store.LargerFresh(e)
+	}
+	if src == "" {
+		var err error
+		if src, err = store.Path(e); err != nil {
+			return "", err
+		}
+	}
+	paths, errs := EnsureThumbs(cacheDir, src, []FaceCrop{c})
+	return paths[0], errs[0]
 }
 
 // decodeSourceHook is a test-only seam (see thumb_test.go) invoked once per
@@ -36,26 +76,11 @@ type FaceCrop struct {
 // source thumbnail exactly once no matter how many faces it crops (S-15).
 var decodeSourceHook func(srcThumb string)
 
-// ThumbPath returns the on-disk location of the cached crop for faceID,
-// using the same first-2-hex-char sharding as cache.ThumbStore.
-func ThumbPath(cacheDir string, faceID int64) string {
-	id := fmt.Sprintf("%016x", faceID)
-	return filepath.Join(cacheDir, "faces", id[:2], id+".jpg")
-}
-
-// EnsureThumb crops the face bbox out of srcThumb (the source-image
-// thumbnail) and writes a small JPEG at the canonical face-thumb path.
-// Returns the path. Idempotent: a cached file is reused if present.
-//
-// bbox is x, y, w, h in srcThumb pixel space (i.e. the same pixel space
-// face_recognition reported).
-//
-// It is a single-face convenience wrapper around EnsureThumbs; prefer
-// EnsureThumbs when materializing several faces of the same source thumb so
-// the source JPEG is decoded only once.
-func EnsureThumb(cacheDir, srcThumb string, faceID int64, bbox [4]int) (string, error) {
-	paths, errs := EnsureThumbs(cacheDir, srcThumb, []FaceCrop{{ID: faceID, BBox: bbox}})
-	return paths[0], errs[0]
+// ThumbPath returns the on-disk location of the cached crop named key (a
+// cache.FaceCropKey), using the same first-2-hex-char sharding as
+// cache.ThumbStore.
+func ThumbPath(cacheDir, key string) string {
+	return filepath.Join(cacheDir, "faces", key[:2], key+".jpg")
 }
 
 // EnsureThumbs materializes the face crops for every entry in faces, decoding
@@ -76,10 +101,10 @@ func EnsureThumbs(cacheDir, srcThumb string, faces []FaceCrop) ([]string, []erro
 
 	// First pass: resolve already-cached crops and collect the ones still to
 	// build. Decoding is deferred until we know at least one crop is missing,
-	// preserving EnsureThumb's laziness (a fully-cached source is never opened).
+	// staying lazy (a fully-cached source is never opened).
 	pending := make([]int, 0, len(faces))
 	for i := range faces {
-		dst := ThumbPath(cacheDir, faces[i].ID)
+		dst := ThumbPath(cacheDir, faces[i].Key)
 		paths[i] = dst
 		if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
 			continue
@@ -100,7 +125,7 @@ func EnsureThumbs(cacheDir, srcThumb string, faces []FaceCrop) ([]string, []erro
 	}
 
 	for _, i := range pending {
-		if err := writeCrop(paths[i], src, faces[i].BBox); err != nil {
+		if err := writeCrop(paths[i], src, faces[i]); err != nil {
 			paths[i] = ""
 			errs[i] = err
 		}
@@ -126,19 +151,34 @@ func decodeSource(srcThumb string) (image.Image, error) {
 	return src, nil
 }
 
-// writeCrop scales the bbox sub-rect of src into a face-thumb-sized RGBA and
-// writes it atomically to dst. This is the exact per-face body the single-face
-// path used before batching, so crop geometry and encoding are unchanged.
-func writeCrop(dst string, src image.Image, bbox [4]int) error {
+// cropRect is the face's rectangle in src: the normalised box scaled to
+// src's size when there is one, else the pixel bbox.
+func cropRect(src image.Rectangle, c FaceCrop) (image.Rectangle, error) {
+	if cache.HasNBox(c.NBox) {
+		w, h := float64(src.Dx()), float64(src.Dy())
+		x0 := src.Min.X + int(math.Round(c.NBox[0]*w))
+		y0 := src.Min.Y + int(math.Round(c.NBox[1]*h))
+		x1 := src.Min.X + int(math.Round((c.NBox[0]+c.NBox[2])*w))
+		y1 := src.Min.Y + int(math.Round((c.NBox[1]+c.NBox[3])*h))
+		return image.Rect(x0, y0, x1, y1).Intersect(src), nil
+	}
+	x, y, w, h := c.BBox[0], c.BBox[1], c.BBox[2], c.BBox[3]
+	if w <= 0 || h <= 0 {
+		return image.Rectangle{}, errors.New("face: bbox has zero dimension")
+	}
+	return image.Rect(x, y, x+w, y+h).Intersect(src), nil
+}
+
+// writeCrop scales the face's sub-rect of src into a face-thumb-sized RGBA
+// and writes it atomically to dst.
+func writeCrop(dst string, src image.Image, c FaceCrop) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-
-	x, y, w, h := bbox[0], bbox[1], bbox[2], bbox[3]
-	if w <= 0 || h <= 0 {
-		return errors.New("face: bbox has zero dimension")
+	rect, err := cropRect(src.Bounds(), c)
+	if err != nil {
+		return err
 	}
-	rect := image.Rect(x, y, x+w, y+h).Intersect(src.Bounds())
 	if rect.Empty() {
 		return errors.New("face: bbox does not intersect source image")
 	}

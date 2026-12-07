@@ -73,7 +73,14 @@ type PersonHeader struct {
 	hideBtn        widget.Clickable
 	ignoreBtn      widget.Clickable
 
-	chips []*widget.Clickable
+	chipClicks []*widget.Clickable
+
+	// chips memoises the group name suggestions per snapshot version and query
+	// (UI-06): the fuzzy scan over every person used to run on every frame.
+	chipsVer   uint64
+	chipsQuery string
+	chipsOK    bool
+	chips      []string
 }
 
 // NewPersonHeader wires the header to the controller and to the window's
@@ -226,10 +233,7 @@ func (h *PersonHeader) allPeople() []cache.Person {
 		return nil
 	}
 	snap, _ := h.ctrl.People()
-	out := make([]cache.Person, 0, len(snap.People)+len(snap.Hidden))
-	out = append(out, snap.People...)
-	out = append(out, snap.Hidden...)
-	return out
+	return snap.All
 }
 
 // pickerPeople is the merge picker's list: every person except the one being
@@ -239,13 +243,8 @@ func (h *PersonHeader) pickerPeople() []cache.Person {
 		return nil
 	}
 	snap, _ := h.ctrl.People()
-	out := make([]cache.Person, 0, len(snap.People)+len(snap.Hidden))
-	for _, p := range snap.People {
-		if p.ID != h.pickerSelf {
-			out = append(out, p)
-		}
-	}
-	for _, p := range snap.Hidden {
+	out := make([]cache.Person, 0, len(snap.All))
+	for _, p := range snap.All {
 		if p.ID != h.pickerSelf {
 			out = append(out, p)
 		}
@@ -443,16 +442,16 @@ func (h *PersonHeader) layoutMergeRow(gtx layout.Context, th *Theme, id int64) l
 
 // ensureChips sizes the group suggestion clickables.
 func (h *PersonHeader) ensureChips(n int) {
-	if cap(h.chips) < n {
+	if cap(h.chipClicks) < n {
 		grown := make([]*widget.Clickable, n, max(n+4, 8))
-		copy(grown, h.chips)
-		h.chips = grown
+		copy(grown, h.chipClicks)
+		h.chipClicks = grown
 	} else {
-		h.chips = h.chips[:n]
+		h.chipClicks = h.chipClicks[:n]
 	}
-	for i := range h.chips {
-		if h.chips[i] == nil {
-			h.chips[i] = &widget.Clickable{}
+	for i := range h.chipClicks {
+		if h.chipClicks[i] == nil {
+			h.chipClicks[i] = &widget.Clickable{}
 		}
 	}
 }
@@ -499,10 +498,23 @@ func (h *PersonHeader) layoutGroup(gtx layout.Context, th *Theme, id int64, phot
 		h.ctrl.IgnoreGroup(id)
 	}
 
-	chips := groupSuggestions(h.allPeople(), h.groupEditor.Text())
+	query := h.groupEditor.Text()
+	var chips []string
+	if h.ctrl == nil {
+		chips = groupSuggestions(nil, query)
+	} else {
+		snap, _ := h.ctrl.People()
+		if !h.chipsOK || h.chipsVer != snap.Ver || h.chipsQuery != query {
+			h.chips = groupSuggestions(h.allPeople(), query)
+			h.chipsVer = snap.Ver
+			h.chipsQuery = query
+			h.chipsOK = true
+		}
+		chips = h.chips
+	}
 	h.ensureChips(len(chips))
 	for i, name := range chips {
-		if h.chips[i].Clicked(gtx) {
+		if h.chipClicks[i].Clicked(gtx) {
 			h.groupEditor.SetText(name)
 			h.groupEditor.SetCaret(len(name), len(name))
 			h.submitGroup(id)
@@ -553,7 +565,7 @@ func (h *PersonHeader) layoutGroup(gtx layout.Context, th *Theme, id int64, phot
 				if i > 0 {
 					kids = append(kids, layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout))
 				}
-				kids = append(kids, layout.Rigid(material.Button(th.Theme, h.chips[i], chips[i]).Layout))
+				kids = append(kids, layout.Rigid(material.Button(th.Theme, h.chipClicks[i], chips[i]).Layout))
 			}
 			return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(8), Left: unit.Dp(12), Right: unit.Dp(12)}.
 				Layout(gtx, func(gtx layout.Context) layout.Dimensions {

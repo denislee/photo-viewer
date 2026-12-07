@@ -286,5 +286,5 @@ func (vf *viewerFaces) layoutPeopleLinks(gtx layout.Context, th *Theme, path str
 // pickerPeople lists every person (visible and hidden) for the tag picker.
 func (vf *viewerFaces) pickerPeople() []cache.Person {
 	snap, _ := vf.ctrl.People()
-	return append(append([]cache.Person(nil), snap.People...), snap.Hidden...)
+	return snap.All
 }

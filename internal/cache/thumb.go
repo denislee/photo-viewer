@@ -524,6 +524,15 @@ func (s *ThumbStore) waitLargerInflight(id string) {
 	}
 }
 
+// Stamped reports whether the store's renditions carry their source's mtime
+// (TC-02), i.e. it is not in legacy mode.
+func (s *ThumbStore) Stamped() bool { return !s.legacy.Load() }
+
+// LargerFresh is largerFresh for callers outside the store: a fresh
+// rendition of e in a larger tier, or "" — it never generates anything.
+// Face crops use it to cut avatars from more pixels when they exist (FR-10).
+func (s *ThumbStore) LargerFresh(e Entry) string { return s.largerFresh(e) }
+
 // largerFresh returns the path of the smallest fresh rendition of e in a
 // larger sibling tier, or "" when there is none. Derivation is only worth it
 // from a strictly larger file: it is already upright and DCT-scales down in

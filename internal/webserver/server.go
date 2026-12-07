@@ -68,6 +68,9 @@ type Server struct {
 	// trash caches the trash listing (entries + id index) so /trash,
 	// /thumb/<trash id>, and /media/<trash id> don't stat the dir per request.
 	trash ttlCache[struct{}, trashSnapshot]
+	// people caches the visible people of /people (UI-07): their covers cost
+	// a couple of queries, and the page is read-only.
+	people ttlCache[struct{}, []cache.Person]
 	// viewCounts caches CountView per View for the gallery header and sidebar.
 	viewCounts ttlCache[cache.View, int]
 	// childCounts caches CountChildDirsFiltered per (dir, filter, raw) so the
@@ -126,6 +129,7 @@ func New(index *cache.Index, store, display *cache.ThumbStore, libraryRoot, tras
 	return &Server{
 		index: index, store: store, display: display, libraryRoot: libraryRoot, trashDir: trashDir,
 		trash:      ttlCache[struct{}, trashSnapshot]{ttl: shortCacheTTL},
+		people:     ttlCache[struct{}, []cache.Person]{ttl: shortCacheTTL},
 		viewCounts: ttlCache[cache.View, int]{ttl: shortCacheTTL, sweepAt: cacheSweepCap, swr: true},
 		childCounts: ttlCache[childCountKey, map[string]int]{
 			ttl: shortCacheTTL, sweepAt: cacheSweepCap, swr: true,

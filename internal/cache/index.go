@@ -147,7 +147,7 @@ func addColumn(db *sql.DB, alterSQL string) error {
 // Load opens the SQLite database index.
 // schemaVersion is the PRAGMA user_version Load brings a database to; see the
 // per-version notes in Load.
-const schemaVersion = 10
+const schemaVersion = 11
 
 func Load(dbPath string) (*Index, error) {
 	// Open through pvDriverName so the mmap_size/temp_store PRAGMAs (carried by
@@ -284,6 +284,10 @@ func Load(dbPath string) (*Index, error) {
 	// were parsed as UTC and QuickTime dates read without QuickTimeUTC, so the
 	// cached instants no longer match what scan.GetMediaDate returns. Organize
 	// re-probes them on its next scan.
+	//
+	// v11 (FR-02) adds face_scan_keep, where Clear parks each path's
+	// face_thumb_mtime so a Rebuild keeps the face layer instead of
+	// re-detecting the whole library — created unconditionally below.
 	// A failed read must not be taken as version 0: that would re-run the
 	// destructive migrations (v1 NULLs quick_hash, v4 deletes the faces).
 	userVersion, err := readUserVersion(db)
@@ -411,6 +415,14 @@ func Load(dbPath string) (*Index, error) {
 
 	if userVersion < 10 {
 		_, _ = db.Exec("UPDATE entries SET media_date = NULL WHERE media_date IS NOT NULL")
+	}
+
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS face_scan_keep (
+			path        TEXT PRIMARY KEY,
+			thumb_mtime INTEGER NOT NULL
+		) WITHOUT ROWID`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("schema v11: %w", err)
 	}
 
 	if userVersion < schemaVersion {
@@ -842,6 +854,46 @@ func (i *Index) ForEachEntry(visit func(Entry) bool) {
 	i.pageEntries("", nil, visit)
 }
 
+// ForEachFaceStale streams, in path order, the entries of the given types
+// whose face scan is not known to match their source (FR-05):
+// face_thumb_mtime is unset or differs from the entry's mtime. Since TC-02 a
+// fresh 256 px thumbnail is stamped with its source's mtime and the face
+// scan records that stamp, so an equal pair is fresh without touching the
+// disk. A mismatch is not proof of staleness (FAT's ±1 s stamps), so callers
+// still run those through the full thumbnail check. Only valid while the
+// thumbnail store is stamped (ThumbStore.Stamped).
+func (i *Index) ForEachFaceStale(types []scan.MediaType, visit func(Entry) bool) {
+	if len(types) == 0 {
+		return
+	}
+	in, args := typeIn(types)
+	i.pageEntries(in+" AND (face_thumb_mtime IS NULL OR face_thumb_mtime <> mtime) AND ", args, visit)
+}
+
+// CountFaceFresh counts the entries of the given types ForEachFaceStale
+// skips (face scan recorded at the source's mtime), so a pass can report
+// them as checked.
+func (i *Index) CountFaceFresh(types []scan.MediaType) int {
+	if len(types) == 0 {
+		return 0
+	}
+	in, args := typeIn(types)
+	var n int
+	if err := i.db.QueryRow("SELECT COUNT(*) FROM entries WHERE "+in+" AND face_thumb_mtime = mtime", args...).Scan(&n); err != nil {
+		return 0
+	}
+	return n
+}
+
+// typeIn is a "type IN (?, …)" clause and its arguments.
+func typeIn(types []scan.MediaType) (string, []any) {
+	args := make([]any, len(types))
+	for k, t := range types {
+		args[k] = int(t)
+	}
+	return "type IN (?" + strings.Repeat(", ?", len(types)-1) + ")", args
+}
+
 // ListByType streams every entry of the given media type to visit, in path
 // order, pushing the `type = ?` filter into SQL so callers don't materialize
 // the whole index just to keep one type. Like ForEachEntry it pages internally
@@ -1051,17 +1103,18 @@ func (i *Index) Clear() error {
 	}
 	defer tx.Rollback()
 	for _, stmt := range []string{
-		// Keep the names of named groups across the wipe (see person_anchors).
-		// Anchors from an earlier Clear that no Regroup consumed yet are kept
-		// alongside.
-		"INSERT INTO person_anchors (person_id, centroid) SELECT person_id, centroid FROM face_clusters WHERE person_id IS NOT NULL",
+		// The face layer survives a Rebuild (FR-02): embeddings are a pure
+		// function of the 256 px thumbnail, which Rebuild keeps, so faces,
+		// clusters and tag links stay, and each path's face-scan freshness
+		// is parked here until RestoreFaceScan puts it back on the rescanned
+		// rows. An upsert, so a Rebuild interrupted before the restore and
+		// re-run keeps what the first one parked.
+		`INSERT INTO face_scan_keep (path, thumb_mtime)
+			SELECT path, face_thumb_mtime FROM entries WHERE face_thumb_mtime IS NOT NULL
+			ON CONFLICT(path) DO UPDATE SET thumb_mtime = excluded.thumb_mtime`,
 		"DELETE FROM entries",
-		"DELETE FROM faces",
-		"DELETE FROM face_clusters",
-		"DELETE FROM face_tag_links",
-		// people and face_tags are the durable user layer and are deliberately
-		// NOT cleared: re-detection after the rescan re-attaches the tags
-		// (linkTagsTx) and Regroup re-links names to the new clusters.
+		// people and face_tags are the durable user layer and are never
+		// cleared either.
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return err

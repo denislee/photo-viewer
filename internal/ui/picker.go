@@ -53,6 +53,13 @@ type personPicker struct {
 	// focus requests keyboard focus for the editor on the next Layout. The
 	// view was just shown, so the user can type immediately.
 	focus bool
+
+	// matches memoises the filtered, ranked list for the current query and
+	// people slice: Layout and Key ask for it several times per frame.
+	memoQuery  string
+	memoPeople []cache.Person
+	memoItems  []pickItem
+	memoOK     bool
 }
 
 // Show opens the picker for one pick. The editor is cleared and focused on
@@ -81,25 +88,30 @@ func (p *personPicker) Close() {
 // better) with the name as tie-breaker, so an exact/prefix match lands first.
 func (p *personPicker) matches(people []cache.Person) []pickItem {
 	q := strings.TrimSpace(p.editor.Text())
+	if p.memoOK && q == p.memoQuery && samePeople(people, p.memoPeople) {
+		return p.memoItems
+	}
 	ql := strings.ToLower(q)
 
 	type scored struct {
 		it    pickItem
+		lower string
 		score int
 	}
 	hits := make([]scored, 0, len(people))
 	for _, person := range people {
-		ok, score := fuzzyScore(ql, strings.ToLower(person.Name))
+		lower := strings.ToLower(person.Name)
+		ok, score := fuzzyScore(ql, lower)
 		if !ok {
 			continue
 		}
-		hits = append(hits, scored{it: pickItem{PersonID: person.ID, Name: person.Name}, score: score})
+		hits = append(hits, scored{it: pickItem{PersonID: person.ID, Name: person.Name}, lower: lower, score: score})
 	}
 	slices.SortStableFunc(hits, func(a, b scored) int {
 		if a.score != b.score {
 			return a.score - b.score
 		}
-		return strings.Compare(strings.ToLower(a.it.Name), strings.ToLower(b.it.Name))
+		return strings.Compare(a.lower, b.lower)
 	})
 
 	items := make([]pickItem, len(hits))
@@ -114,7 +126,25 @@ func (p *personPicker) matches(people []cache.Person) []pickItem {
 	if len(items) > pickerMaxItems {
 		items = items[:pickerMaxItems]
 	}
+	p.memoQuery = q
+	p.memoPeople = append([]cache.Person(nil), people...)
+	p.memoItems = items
+	p.memoOK = true
 	return items
+}
+
+// samePeople reports whether two person slices list the same ids and names in
+// the same order; it allocates nothing.
+func samePeople(a, b []cache.Person) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Name != b[i].Name {
+			return false
+		}
+	}
+	return true
 }
 
 // hasName reports whether any person is called name, case-insensitively.

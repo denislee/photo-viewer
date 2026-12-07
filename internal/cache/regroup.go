@@ -3,6 +3,7 @@ package cache
 import (
 	"database/sql"
 	"sort"
+	"strings"
 )
 
 // RegroupFace is one stored face as the regroup pass sees it.
@@ -130,31 +131,74 @@ func (i *Index) LoadForRegroup() ([]RegroupFace, map[int64]int64, error) {
 }
 
 // ReplaceClusters swaps the whole cluster layer for the regroup result in one
-// transaction: every cluster is recreated, every face re-pointed (faces in no
-// cluster are left unclustered) and every identity re-derived. Tags are not
-// touched; the saved person anchors are consumed.
+// transaction: every face is re-pointed (faces in no cluster are left
+// unclustered) and every identity re-derived. Tags are not touched; the
+// saved person anchors are consumed.
+//
+// It writes only what changed (FR-09): each new cluster keeps the id of the
+// old cluster most of its members came from (ties to the lowest id), the
+// face → cluster map goes through a TEMP table and one guarded UPDATE, and
+// the re-derive skips unchanged rows. Regrouping into the same clustering
+// therefore rewrites face_clusters but no face row, and group ids (the
+// group views' URLs) survive a regroup.
 func (i *Index) ReplaceClusters(clusters []RegroupCluster) error {
 	tx, err := i.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec("UPDATE faces SET cluster_id = NULL"); err != nil {
+
+	old := map[int64]int64{} // face → current cluster
+	rows, err := tx.Query("SELECT id, cluster_id FROM faces WHERE cluster_id IS NOT NULL")
+	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM face_clusters"); err != nil {
+	for rows.Next() {
+		var f, c int64
+		if err := rows.Scan(&f, &c); err != nil {
+			rows.Close()
+			return err
+		}
+		old[f] = c
+	}
+	if err := rows.Close(); err != nil {
 		return err
 	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, q := range []string{
+		"CREATE TEMP TABLE IF NOT EXISTS regroup_map (face_id INTEGER PRIMARY KEY, cid INTEGER NOT NULL)",
+		"DELETE FROM temp.regroup_map",
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
+	}
+	reuse, err := tx.Prepare("UPDATE face_clusters SET centroid = ?, sample_face_id = ?, person_id = ?, label = NULL WHERE id = ?")
+	if err != nil {
+		return err
+	}
+	defer reuse.Close()
 	ins, err := tx.Prepare("INSERT INTO face_clusters (centroid, sample_face_id, person_id) VALUES (?, ?, ?)")
 	if err != nil {
 		return err
 	}
 	defer ins.Close()
-	set, err := tx.Prepare("UPDATE faces SET cluster_id = ? WHERE id = ?")
-	if err != nil {
+
+	const batch = 400 // (face, cid) pairs per INSERT, under SQLite's 999 bound
+	pairs := make([]any, 0, 2*batch)
+	flush := func() error {
+		if len(pairs) == 0 {
+			return nil
+		}
+		q := "INSERT INTO temp.regroup_map (face_id, cid) VALUES (?, ?)" + strings.Repeat(", (?, ?)", len(pairs)/2-1)
+		_, err := tx.Exec(q, pairs...)
+		pairs = pairs[:0]
 		return err
 	}
-	defer set.Close()
+	kept := map[int64]bool{}
 	for _, c := range clusters {
 		if len(c.Members) == 0 {
 			continue
@@ -165,21 +209,56 @@ func (i *Index) ReplaceClusters(clusters []RegroupCluster) error {
 		}
 		members := append([]int64(nil), c.Members...)
 		sort.Slice(members, func(a, b int) bool { return members[a] < members[b] })
-		res, err := ins.Exec(EncodeEmbedding(c.Centroid), members[0], pid)
-		if err != nil {
-			return err
+		votes := map[int64]int{}
+		for _, f := range members {
+			if oc, ok := old[f]; ok && !kept[oc] {
+				votes[oc]++
+			}
 		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			return err
+		id, best := int64(0), 0
+		for oc, n := range votes {
+			if n > best || (n == best && oc < id) {
+				id, best = oc, n
+			}
+		}
+		if id > 0 {
+			kept[id] = true
+			if _, err := reuse.Exec(EncodeEmbedding(c.Centroid), members[0], pid, id); err != nil {
+				return err
+			}
+		} else {
+			res, err := ins.Exec(EncodeEmbedding(c.Centroid), members[0], pid)
+			if err != nil {
+				return err
+			}
+			if id, err = res.LastInsertId(); err != nil {
+				return err
+			}
+			kept[id] = true
 		}
 		for _, f := range members {
-			if _, err := set.Exec(id, f); err != nil {
-				return err
+			pairs = append(pairs, f, id)
+			if len(pairs) == 2*batch {
+				if err := flush(); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	if _, err := tx.Exec(rederiveSQL); err != nil {
+	if err := flush(); err != nil {
+		return err
+	}
+	for _, q := range []string{
+		"UPDATE faces SET cluster_id = m.cid FROM temp.regroup_map m WHERE m.face_id = faces.id AND faces.cluster_id IS NOT m.cid",
+		"UPDATE faces SET cluster_id = NULL WHERE cluster_id IS NOT NULL AND id NOT IN (SELECT face_id FROM temp.regroup_map)",
+		"DELETE FROM face_clusters WHERE id NOT IN (SELECT DISTINCT cid FROM temp.regroup_map)",
+		"DELETE FROM temp.regroup_map",
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
+	}
+	if _, err := rederiveTx(tx, ""); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM person_anchors"); err != nil {

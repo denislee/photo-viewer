@@ -21,11 +21,12 @@ func TestForgetFacesWipesBiometrics(t *testing.T) {
 	if _, err := idx.AssignClusterToPerson(cb, b); err != nil {
 		t.Fatal(err)
 	}
-	if err := idx.Clear(); err != nil { // saves anchors for A and B
+	// Anchors left by a Rebuild from before FR-02 (Clear no longer saves them).
+	if _, err := idx.db.Exec("INSERT INTO person_anchors (person_id, centroid) SELECT person_id, centroid FROM face_clusters WHERE person_id IS NOT NULL"); err != nil {
 		t.Fatal(err)
 	}
 	if n := countRows(t, idx, "SELECT COUNT(*) FROM person_anchors"); n != 2 {
-		t.Fatalf("anchors after Clear = %d, want 2", n)
+		t.Fatalf("anchors = %d, want 2", n)
 	}
 	if _, err := idx.DeletePerson(b); err != nil {
 		t.Fatal(err)

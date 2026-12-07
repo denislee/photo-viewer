@@ -2,6 +2,9 @@ package face
 
 import (
 	"math"
+	"runtime"
+	"sort"
+	"sync"
 
 	"github.com/dns/photo-viewer/internal/cache"
 )
@@ -27,16 +30,17 @@ const MaxClusterSqDistance = 0.36
 // nearest-cluster inner loop. Returns +Inf when the vectors are empty or their
 // dimensions disagree, so such a pair can never win the nearest search.
 func SquaredEuclidean(a, b []float32) float64 {
-	if len(a) == 0 || len(a) != len(b) {
-		return math.Inf(1)
-	}
-	var sum float64
-	for i := range a {
-		d := float64(a[i]) - float64(b[i])
-		sum += d * d
-	}
-	return sum
+	return sqDistBelow(a, b, math.Inf(1))
 }
+
+// sqDistBelow is the shared early-abandon kernel (cache.SqDistBelow, FR-03):
+// the exact squared distance when it is below limit, else some value
+// >= limit, so an argmin taken with a strict "<" never changes.
+func sqDistBelow(a, b []float32, limit float64) float64 { return cache.SqDistBelow(a, b, limit) }
+
+// distBelow is the distance kernel the assigner uses; tests swap in a plain
+// SquaredEuclidean to prove the early abandon changes nothing.
+var distBelow = sqDistBelow
 
 // NearestCluster returns the index of the cluster whose centroid is closest
 // to v under squared-Euclidean distance, or -1 when none is within
@@ -46,13 +50,70 @@ func NearestCluster(v []float32, clusters []cache.Cluster) int {
 	if len(v) == 0 {
 		return -1
 	}
-	best, bestDist := -1, float64(MaxClusterSqDistance)
-	for i := range clusters {
-		if d := SquaredEuclidean(v, clusters[i].Centroid); d < bestDist {
-			best, bestDist = i, d
+	best, _ := nearestIn(v, clusters, MaxClusterSqDistance, nil, -1, false)
+	return best
+}
+
+// parallelMinClusters is the cluster count from which a parallel Assigner
+// splits its centroid scan across goroutines.
+var parallelMinClusters = 2048
+
+// nearestIn returns the index of the centroid nearest to v strictly under
+// limit (ties to the lowest index), skipping index skip and clusters whose
+// person skipPerson reports, or (-1, limit). With parallel set and enough
+// clusters the scan is split over GOMAXPROCS goroutines; every chunk keeps
+// the lowest index on ties and chunks are merged in order, so the result is
+// the sequential one.
+func nearestIn(v []float32, clusters []cache.Cluster, limit float64, skipPerson func(int64) bool, skip int, parallel bool) (int, float64) {
+	scan := func(lo, hi int, limit float64) (int, float64) {
+		best, bestD := -1, limit
+		for k := lo; k < hi; k++ {
+			if k == skip {
+				continue
+			}
+			c := &clusters[k]
+			if skipPerson != nil && c.PersonID.Valid && skipPerson(c.PersonID.Int64) {
+				continue
+			}
+			if d := distBelow(v, c.Centroid, bestD); d < bestD {
+				best, bestD = k, d
+			}
+		}
+		return best, bestD
+	}
+	n := len(clusters)
+	workers := runtime.GOMAXPROCS(0)
+	if !parallel || n < parallelMinClusters || workers < 2 {
+		return scan(0, n, limit)
+	}
+	type res struct {
+		k int
+		d float64
+	}
+	out := make([]res, workers)
+	chunk := (n + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := range workers {
+		lo, hi := w*chunk, min((w+1)*chunk, n)
+		if lo >= hi {
+			out[w] = res{-1, limit}
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			k, d := scan(lo, hi, limit)
+			out[w] = res{k, d}
+		}()
+	}
+	wg.Wait()
+	best, bestD := -1, limit
+	for _, r := range out {
+		if r.k >= 0 && r.d < bestD {
+			best, bestD = r.k, r.d
 		}
 	}
-	return best
+	return best, bestD
 }
 
 // UpdatedCentroid returns the running mean when adding `v` to a cluster of
@@ -99,12 +160,46 @@ type Decision struct {
 	Person int64
 }
 
-// Assigner holds the knobs and anchors for one assignment pass.
+// Assigner holds the knobs and anchors for one assignment pass. Exemplars
+// must not change after the first Decide (they are grouped by person once),
+// and Decide is not safe for concurrent use: the pipeline calls it under
+// clusterMu, Regroup and Retag from one goroutine.
 type Assigner struct {
 	// MaxSq is the squared same-person threshold (strictness); 0 means
 	// MaxClusterSqDistance.
 	MaxSq     float64
 	Exemplars []Exemplar
+	// Parallel splits large centroid scans across goroutines (Regroup).
+	Parallel bool
+
+	grouped bool
+	groups  []exemplarGroup
+}
+
+// exemplarGroup is one person's confirmed embeddings.
+type exemplarGroup struct {
+	person int64
+	embs   [][]float32
+}
+
+// byPerson groups the exemplars by person, persons ascending, once per
+// Assigner rather than in a fresh map per face.
+func (a *Assigner) byPerson() []exemplarGroup {
+	if !a.grouped {
+		a.grouped = true
+		at := map[int64]int{}
+		for _, e := range a.Exemplars {
+			k, ok := at[e.PersonID]
+			if !ok {
+				k = len(a.groups)
+				at[e.PersonID] = k
+				a.groups = append(a.groups, exemplarGroup{person: e.PersonID})
+			}
+			a.groups[k].embs = append(a.groups[k].embs, e.Embedding)
+		}
+		sort.Slice(a.groups, func(i, j int) bool { return a.groups[i].person < a.groups[j].person })
+	}
+	return a.groups
 }
 
 func (a *Assigner) maxSq() float64 {
@@ -127,16 +222,25 @@ func (a *Assigner) maxSq() float64 {
 //     face rejected;
 //  5. otherwise a new unnamed cluster.
 func (a *Assigner) Decide(v []float32, q float64, hint cache.TagHint, clusters []cache.Cluster) Decision {
+	return a.DecideSkip(v, q, hint, clusters, -1)
+}
+
+// DecideSkip is Decide with clusters[skip] left out (the face's own cluster
+// when re-placing it), without copying the slice.
+func (a *Assigner) DecideSkip(v []float32, q float64, hint cache.TagHint, clusters []cache.Cluster, skip int) Decision {
 	if len(v) == 0 || hint.Ignored || (q > 0 && q < MinClusterQuality) {
 		return Decision{Cluster: -1}
 	}
+	parallel := a != nil && a.Parallel
 	toPerson := func(p int64) Decision {
 		best, bestD := -1, math.Inf(1)
 		for k := range clusters {
-			if clusters[k].PersonID.Valid && clusters[k].PersonID.Int64 == p {
-				if d := SquaredEuclidean(v, clusters[k].Centroid); d < bestD {
-					best, bestD = k, d
-				}
+			c := &clusters[k]
+			if k == skip || !c.PersonID.Valid || c.PersonID.Int64 != p {
+				continue
+			}
+			if d := distBelow(v, c.Centroid, bestD); d < bestD {
+				best, bestD = k, d
 			}
 		}
 		if best >= 0 {
@@ -149,29 +253,32 @@ func (a *Assigner) Decide(v []float32, q float64, hint cache.TagHint, clusters [
 	}
 	maxSq := a.maxSq()
 	if a != nil && len(a.Exemplars) > 0 {
-		nearest := map[int64]float64{}
-		for _, e := range a.Exemplars {
-			d := SquaredEuclidean(v, e.Embedding)
-			if cur, ok := nearest[e.PersonID]; !ok || d < cur {
-				nearest[e.PersonID] = d
-			}
-		}
+		// Only distances under maxSq+ExemplarMargin can change the outcome:
+		// a farther person can neither be accepted (bestD < maxSq) nor break
+		// the margin of one that is. So each person's nearest exemplar is
+		// searched with that cap, abandoning early (FR-03).
+		capD := maxSq + ExemplarMargin
 		bestP, bestD, otherD := int64(0), math.Inf(1), math.Inf(1)
-		for p, d := range nearest {
-			if rejected(hint, p) {
+		for _, g := range a.byPerson() {
+			d := capD
+			for _, e := range g.embs {
+				if x := distBelow(v, e, d); x < d {
+					d = x
+				}
+			}
+			if d >= capD {
 				continue
 			}
-			switch {
-			case d < bestD || (d == bestD && p < bestP):
-				otherD = math.Min(otherD, bestD)
-				bestP, bestD = p, d
-			case d < otherD:
-				otherD = d
+			if rejected(hint, g.person) {
+				// A rejected person still counts as "another person" for the margin.
+				otherD = math.Min(otherD, d)
+				continue
 			}
-		}
-		// A rejected person still counts as "another person" for the margin.
-		for p, d := range nearest {
-			if p != bestP && rejected(hint, p) {
+			// Persons ascend, so a tie keeps the lower id as best.
+			if d < bestD {
+				otherD = math.Min(otherD, bestD)
+				bestP, bestD = g.person, d
+			} else {
 				otherD = math.Min(otherD, d)
 			}
 		}
@@ -179,16 +286,11 @@ func (a *Assigner) Decide(v []float32, q float64, hint cache.TagHint, clusters [
 			return toPerson(bestP)
 		}
 	}
-	best, bestD := -1, maxSq
-	for k := range clusters {
-		if clusters[k].PersonID.Valid && rejected(hint, clusters[k].PersonID.Int64) {
-			continue
-		}
-		if d := SquaredEuclidean(v, clusters[k].Centroid); d < bestD {
-			best, bestD = k, d
-		}
+	var skipPerson func(int64) bool
+	if len(hint.Rejected) > 0 {
+		skipPerson = func(p int64) bool { return rejected(hint, p) }
 	}
-	if best >= 0 {
+	if best, _ := nearestIn(v, clusters, maxSq, skipPerson, skip, parallel); best >= 0 {
 		return Decision{Cluster: best}
 	}
 	return Decision{Cluster: -1, New: true}

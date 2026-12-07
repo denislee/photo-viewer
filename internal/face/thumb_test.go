@@ -1,12 +1,14 @@
 package face
 
 import (
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"os"
 	"testing"
 
+	"github.com/dns/photo-viewer/internal/cache"
 	"github.com/dns/photo-viewer/internal/imgfit"
 )
 
@@ -58,10 +60,10 @@ func TestEnsureThumbsDecodesSourceOnce(t *testing.T) {
 	cacheDir := t.TempDir()
 
 	faces := []FaceCrop{
-		{ID: 0x11, BBox: [4]int{0, 0, 60, 60}},     // square
-		{ID: 0x22, BBox: [4]int{40, 20, 120, 60}},  // landscape
-		{ID: 0x33, BBox: [4]int{80, 40, 40, 100}},  // portrait
-		{ID: 0x44, BBox: [4]int{150, 100, 80, 80}}, // clipped to bounds
+		{Key: testKey(0x11), BBox: [4]int{0, 0, 60, 60}},     // square
+		{Key: testKey(0x22), BBox: [4]int{40, 20, 120, 60}},  // landscape
+		{Key: testKey(0x33), BBox: [4]int{80, 40, 40, 100}},  // portrait
+		{Key: testKey(0x44), BBox: [4]int{150, 100, 80, 80}}, // clipped to bounds
 	}
 
 	var decodes int
@@ -81,8 +83,8 @@ func TestEnsureThumbsDecodesSourceOnce(t *testing.T) {
 		if errs[i] != nil {
 			t.Fatalf("face %d: unexpected error: %v", i, errs[i])
 		}
-		if paths[i] != ThumbPath(cacheDir, f.ID) {
-			t.Fatalf("face %d: path = %q, want %q", i, paths[i], ThumbPath(cacheDir, f.ID))
+		if paths[i] != ThumbPath(cacheDir, f.Key) {
+			t.Fatalf("face %d: path = %q, want %q", i, paths[i], ThumbPath(cacheDir, f.Key))
 		}
 		info, err := os.Stat(paths[i])
 		if err != nil || info.Size() == 0 {
@@ -111,8 +113,8 @@ func TestEnsureThumbsSkipsCachedWithoutDecoding(t *testing.T) {
 	src := writeSourceThumb(t, 128, 128)
 	cacheDir := t.TempDir()
 	faces := []FaceCrop{
-		{ID: 0xA1, BBox: [4]int{0, 0, 50, 50}},
-		{ID: 0xA2, BBox: [4]int{60, 60, 50, 50}},
+		{Key: testKey(0xA1), BBox: [4]int{0, 0, 50, 50}},
+		{Key: testKey(0xA2), BBox: [4]int{60, 60, 50, 50}},
 	}
 
 	if _, errs := EnsureThumbs(cacheDir, src, faces); errs[0] != nil || errs[1] != nil {
@@ -131,8 +133,8 @@ func TestEnsureThumbsSkipsCachedWithoutDecoding(t *testing.T) {
 		if errs[i] != nil {
 			t.Fatalf("face %d: unexpected error on cached pass: %v", i, errs[i])
 		}
-		if paths[i] != ThumbPath(cacheDir, faces[i].ID) {
-			t.Fatalf("face %d: cached path = %q, want %q", i, paths[i], ThumbPath(cacheDir, faces[i].ID))
+		if paths[i] != ThumbPath(cacheDir, faces[i].Key) {
+			t.Fatalf("face %d: cached path = %q, want %q", i, paths[i], ThumbPath(cacheDir, faces[i].Key))
 		}
 	}
 }
@@ -143,12 +145,13 @@ func TestEnsureThumbDelegatesToBatch(t *testing.T) {
 	src := writeSourceThumb(t, 100, 100)
 	cacheDir := t.TempDir()
 
-	path, err := EnsureThumb(cacheDir, src, 0xDEAD, [4]int{10, 10, 40, 40})
+	paths, errs := EnsureThumbs(cacheDir, src, []FaceCrop{{Key: testKey(0xDEAD), BBox: [4]int{10, 10, 40, 40}}})
+	path, err := paths[0], errs[0]
 	if err != nil {
-		t.Fatalf("EnsureThumb: %v", err)
+		t.Fatalf("EnsureThumbs: %v", err)
 	}
-	if path != ThumbPath(cacheDir, 0xDEAD) {
-		t.Fatalf("path = %q, want %q", path, ThumbPath(cacheDir, 0xDEAD))
+	if path != ThumbPath(cacheDir, testKey(0xDEAD)) {
+		t.Fatalf("path = %q, want %q", path, ThumbPath(cacheDir, testKey(0xDEAD)))
 	}
 	w, h := decodeDims(t, path)
 	wantW, wantH := imgfit.Within(40, 40, FaceThumbSize)
@@ -163,10 +166,10 @@ func TestEnsureThumbsReportsPerFaceErrors(t *testing.T) {
 	src := writeSourceThumb(t, 120, 120)
 	cacheDir := t.TempDir()
 	faces := []FaceCrop{
-		{ID: 0xB1, BBox: [4]int{0, 0, 40, 40}},     // ok
-		{ID: 0xB2, BBox: [4]int{0, 0, 0, 40}},      // zero width
-		{ID: 0xB3, BBox: [4]int{500, 500, 40, 40}}, // no intersection
-		{ID: 0xB4, BBox: [4]int{80, 80, 40, 40}},   // ok
+		{Key: testKey(0xB1), BBox: [4]int{0, 0, 40, 40}},     // ok
+		{Key: testKey(0xB2), BBox: [4]int{0, 0, 0, 40}},      // zero width
+		{Key: testKey(0xB3), BBox: [4]int{500, 500, 40, 40}}, // no intersection
+		{Key: testKey(0xB4), BBox: [4]int{80, 80, 40, 40}},   // ok
 	}
 
 	var decodes int
@@ -190,5 +193,68 @@ func TestEnsureThumbsReportsPerFaceErrors(t *testing.T) {
 		if _, err := os.Stat(paths[i]); err != nil {
 			t.Fatalf("valid face %d crop missing: %v", i, err)
 		}
+	}
+}
+
+// testKey makes a crop key (40 hex chars, like cache.FaceCropKey) from n.
+func testKey(n int) string { return fmt.Sprintf("%040x", n) }
+
+// TestCropKeySurvivesRedetection is FR-10's regression test: a face rewritten
+// with the same normalised box (a re-detection gives it a new row id) keeps
+// its crop path, and SweepOrphans keeps that crop while deleting one whose
+// key no face has. Negative control: an id-keyed name changes across the
+// rewrite.
+func TestCropKeySurvivesRedetection(t *testing.T) {
+	idx := testIndex(t)
+	nb := [4]float64{0.1, 0.2, 0.3, 0.3}
+	write := func() cache.Face {
+		if _, err := idx.WriteFacesForPath("/p.jpg", 1, []cache.FaceOp{{
+			Face:               cache.Face{Path: "/p.jpg", ThumbMtime: 1, BBox: [4]int{25, 51, 77, 77}, Embedding: axisVec(0), NBox: nb},
+			NewClusterCentroid: axisVec(0),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		fs, err := idx.FacesInPhoto("/p.jpg")
+		if err != nil || len(fs) != 1 {
+			t.Fatalf("FacesInPhoto: %v %v", fs, err)
+		}
+		return fs[0].Face
+	}
+	a := write()
+	b := write()
+	if a.ID == b.ID {
+		t.Fatal("fixture: rewrite kept the row id")
+	}
+	if CropFor(a).Key != CropFor(b).Key {
+		t.Errorf("crop key changed across re-detection: %s → %s", CropFor(a).Key, CropFor(b).Key)
+	}
+	if cache.FaceCropKey(a.Path, cache.NoNBox, a.ID) == cache.FaceCropKey(b.Path, cache.NoNBox, b.ID) {
+		t.Error("negative control: id-keyed names should differ")
+	}
+	keys, err := idx.LiveFaceCropKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := keys[CropFor(b).Key]; !ok || len(keys) != 1 {
+		t.Errorf("live keys = %v, want just %s", keys, CropFor(b).Key)
+	}
+}
+
+// TestCropFromLargerRendition: with a normalised box the crop is cut from
+// whatever rendition it is given, at that rendition's scale.
+func TestCropFromLargerRendition(t *testing.T) {
+	src := writeSourceThumb(t, 512, 400)
+	c := FaceCrop{Key: testKey(1), BBox: [4]int{1, 1, 2, 2}, NBox: [4]float64{0.25, 0.25, 0.25, 0.32}}
+	r, err := cropRect(image.Rect(0, 0, 512, 400), c)
+	if err != nil || r != image.Rect(128, 100, 256, 228) {
+		t.Fatalf("cropRect = %v, %v", r, err)
+	}
+	ps, errs := EnsureThumbs(t.TempDir(), src, []FaceCrop{c})
+	p, err := ps[0], errs[0]
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w, h := decodeDims(t, p); w != FaceThumbSize || h != FaceThumbSize {
+		t.Errorf("crop %dx%d, want %d² (128 px of source, downscaled)", w, h, FaceThumbSize)
 	}
 }
