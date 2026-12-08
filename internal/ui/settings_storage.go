@@ -2,11 +2,15 @@ package ui
 
 import (
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sync"
 
 	"gioui.org/layout"
 	"gioui.org/widget"
 
+	"github.com/dns/photo-viewer/internal/cache"
 	"github.com/dns/photo-viewer/internal/format"
 )
 
@@ -21,6 +25,8 @@ type storageSection struct {
 	mu       sync.Mutex
 	trashMsg string
 	thumbMsg string
+	hlsMsg   string // the web server's HLS segment cache size, "" until measured
+	hlsGen   int    // bumps per show, so a late measurement can't overwrite a newer one
 }
 
 func (s *storageSection) id() string { return "storage" }
@@ -28,6 +34,62 @@ func (s *storageSection) id() string { return "storage" }
 func (s *storageSection) show(Config) {
 	s.setTrashMsg(s.trashStatus())
 	s.setThumbMsg("Thumbnails are kept across Rebuild and regenerated when a file changes")
+	s.measureHLS()
+}
+
+// measureHLS sizes the web server's HLS segment cache (<cacheDir>/hls) off
+// the UI goroutine — a long viewing session can leave many segments, and the
+// walk must not stall the frame (I-13 step 3) — and shows it under the
+// thumbnail row.
+func (s *storageSection) measureHLS() {
+	if s.host == nil || s.host.ctrl == nil {
+		return
+	}
+	_, cacheDir, _ := s.host.ctrl.StoragePaths()
+	s.mu.Lock()
+	s.hlsGen++
+	gen := s.hlsGen
+	s.hlsMsg = ""
+	s.mu.Unlock()
+	if cacheDir == "" {
+		return
+	}
+	go func() {
+		msg := hlsCacheStatus(filepath.Join(cacheDir, cache.HLSDir))
+		s.mu.Lock()
+		if s.hlsGen == gen {
+			s.hlsMsg = msg
+		}
+		s.mu.Unlock()
+		s.host.redraw()
+	}()
+}
+
+// hlsCacheStatus formats the file count and size of the HLS segment cache
+// at dir; "" when it does not exist.
+func hlsCacheStatus(dir string) string {
+	if _, err := os.Stat(dir); err != nil {
+		return ""
+	}
+	var files int
+	var bytes int64
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			files++
+			bytes += info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return ""
+	}
+	if files == 0 {
+		return "Web video stream cache is empty"
+	}
+	return fmt.Sprintf("Web video stream cache: %d file(s), %s", files, format.Bytes(bytes))
 }
 
 func (s *storageSection) setThumbMsg(msg string) {
@@ -86,7 +148,7 @@ func (s *storageSection) layout(gtx layout.Context, th *Theme) layout.Dimensions
 		})
 	}
 	s.mu.Lock()
-	msg, thumbMsg := s.trashMsg, s.thumbMsg
+	msg, thumbMsg, hlsMsg := s.trashMsg, s.thumbMsg, s.hlsMsg
 	s.mu.Unlock()
 
 	indexPath, cacheDir, trashDir := ctrl.StoragePaths()
@@ -97,10 +159,15 @@ func (s *storageSection) layout(gtx layout.Context, th *Theme) layout.Dimensions
 		layout.Rigid(statusLine(th, msg, &s.emptyTrashBtn, "Empty Trash")),
 		vspace(6),
 		layout.Rigid(statusLine(th, thumbMsg, &s.clearThumbBtn, "Clear thumbnail cache")),
+	}
+	if hlsMsg != "" {
+		rows = append(rows, vspace(4), layout.Rigid(mutedText(th, hlsMsg)))
+	}
+	rows = append(rows,
 		vspace(10),
 		layout.Rigid(subHeader(th, "Locations")),
 		vspace(2),
-	}
+	)
 	for _, p := range storagePathRows(configPath(), indexPath, cacheDir, trashDir) {
 		rows = append(rows, layout.Rigid(mutedText(th, p)))
 	}

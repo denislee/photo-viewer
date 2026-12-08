@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
 	"path"
@@ -106,6 +107,10 @@ type ImportView struct {
 	finished     bool // at least one import has completed since the overlay opened
 	deleteSource bool
 	cancelImport context.CancelFunc
+	// runDone is closed once the running import's cleanup (unmounts, final
+	// OnFiled) has finished; nil before the first Start. Shutdown waits on
+	// it. Guarded by mu.
+	runDone chan struct{}
 	// filedDirs is the set of Outbox date folders the running import filed
 	// into since the last OnFiled call (OPT-07); filedDates the capture date
 	// of each file filed since (OPT-14); lastFlush when OnFiled last ran.
@@ -163,6 +168,7 @@ type sdMount struct {
 	DevicePath string
 	MountPath  string    // where it is mounted: the import source it backs
 	auth       *rootAuth // non-nil when mounted with sudo
+	tries      int       // failed unmount attempts so far (maxUnmountTries)
 }
 
 // NewImportView wires the import overlay.
@@ -281,7 +287,11 @@ func (v *ImportView) Close() {
 	// Written under mu so Show's background dir check (which reads it under
 	// mu) can't see a torn/stale value.
 	v.Open = false
+	// A password request dies with the overlay (ML-24): nothing waits for the
+	// editor any more, so a typed but unsubmitted password must not stay in it.
+	v.sdAuthDev = nil
 	v.mu.Unlock()
+	v.clearPassword()
 	if len(mounts) > 0 {
 		go v.unmountAll(mounts)
 	}
@@ -290,22 +300,116 @@ func (v *ImportView) Close() {
 	}
 }
 
+// clearPassword empties the sudo password editor. Gio's editor keeps its text
+// in a gap buffer (widget/buffer.go) that SetText does not zero, and every
+// keystroke also passed through an immutable key.EditEvent string, so the
+// typed bytes can linger on the heap until the GC reuses that memory: this
+// only drops the live reference (ML-24). The submitted copy is held in a
+// rootAuth, which is wiped explicitly. Call it on the UI goroutine only (the
+// editor is not goroutine-safe).
+func (v *ImportView) clearPassword() {
+	if v.sdPassEditor.Len() > 0 {
+		v.sdPassEditor.SetText("")
+	}
+}
+
+// maxUnmountTries bounds how often a mount whose release failed is retried
+// (each Show / Close / run cleanup retries the queue once) before the app
+// gives up on it, wipes its password and logs the path for manual cleanup.
+const maxUnmountTries = 3
+
+// unmountAll releases mounts, 30 s per mount. A mount whose release fails
+// (busy, a wedged udisks) is put back on sdMounts with its password kept, so
+// the next Show, Close, run cleanup or Shutdown retries it, instead of
+// leaving it mounted with a credential the app has already wiped (ML-25).
 func (v *ImportView) unmountAll(mounts []sdMount) {
+	failed := v.unmountEach(context.Background(), mounts)
+	if len(failed) == 0 {
+		return
+	}
+	var requeue []sdMount
+	for _, m := range failed {
+		if m.tries >= maxUnmountTries {
+			v.abandonMount(m)
+			continue
+		}
+		requeue = append(requeue, m)
+	}
+	if len(requeue) > 0 {
+		v.mu.Lock()
+		v.sdMounts = append(v.sdMounts, requeue...)
+		v.mu.Unlock()
+	}
+}
+
+// unmountEach tries to release each mount once, each attempt bounded by 30 s
+// and by parent, and returns the ones that failed with their try count
+// bumped and their password intact. Released mounts have their password
+// wiped.
+func (v *ImportView) unmountEach(parent context.Context, mounts []sdMount) (failed []sdMount) {
 	for _, m := range mounts {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		var err error
 		if m.auth != nil {
 			err = unmountAsRootFn(ctx, m.MountPath, m.auth.pw)
-			m.auth.wipe()
 		} else {
 			err = unmountDeviceFn(ctx, m.DevicePath)
 		}
-		if err != nil {
-			v.appendLog("[WARN] Could not unmount " + m.DevicePath + ": " + err.Error())
-		} else {
-			v.appendLog("Unmounted " + m.DevicePath + ".")
-		}
 		cancel()
+		if err != nil {
+			m.tries++
+			v.appendLog("[WARN] Could not unmount " + m.DevicePath + ": " + err.Error())
+			failed = append(failed, m)
+			continue
+		}
+		if m.auth != nil {
+			m.auth.wipe()
+		}
+		v.appendLog("Unmounted " + m.DevicePath + ".")
+	}
+	return failed
+}
+
+// abandonMount gives up on releasing m: its password is wiped and the mount
+// point logged so the user can unmount it by hand.
+func (v *ImportView) abandonMount(m sdMount) {
+	if m.auth != nil {
+		m.auth.wipe()
+	}
+	msg := fmt.Sprintf("%s is still mounted at %s: unmount it by hand (umount %q).", m.DevicePath, m.MountPath, m.MountPath)
+	log.Printf("import: %s", msg)
+	v.appendLog("[WARN] " + msg)
+}
+
+// Shutdown is the window's DestroyEvent hook (ML-25): it cancels a running
+// import, waits for its cleanup (which releases the mounts it read from), then
+// releases every mount the view still holds — all within timeout. A mount
+// that cannot be released in time has its password wiped and its path logged.
+func (v *ImportView) Shutdown(timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	v.mu.Lock()
+	v.Open = false
+	v.sdAuthDev = nil
+	stop, done := v.cancelImport, v.runDone
+	running := v.running
+	v.mu.Unlock()
+	if running && stop != nil {
+		stop()
+	}
+	if running && done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			log.Printf("import: exiting with the import still running")
+		}
+	}
+	v.mu.Lock()
+	mounts := v.sdMounts
+	v.sdMounts = nil
+	v.mu.Unlock()
+	for _, m := range v.unmountEach(ctx, mounts) {
+		v.abandonMount(m)
 	}
 }
 
@@ -1066,6 +1170,8 @@ func (v *ImportView) startImport(cfg Config) {
 	v.cancelImport = cancel
 	v.running = true
 	v.finished = false
+	done := make(chan struct{})
+	v.runDone = done
 	importDirs := append([]string(nil), v.importDirs...)
 	zipFiles := append([]string(nil), v.zipFiles...)
 	// The mounts this run reads from. A card mounted while it runs is queued
@@ -1081,6 +1187,7 @@ func (v *ImportView) startImport(cfg Config) {
 	v.progress.reset()
 
 	go func() {
+		defer close(done)
 		defer cancel()
 		var retry []string
 		defer func() {
@@ -2598,11 +2705,17 @@ func (v *ImportView) extractZip(ctx context.Context, zipPath, stageRoot, outboxD
 		return out
 	}
 	// The central directory is already loaded: sum what will be written,
-	// leaving out entries that are probably in the library already.
+	// leaving out entries that are probably in the library already. Each
+	// entry's candidates are looked up once (an index query) and reused by
+	// the extract loop below (U-6).
 	var need uint64
-	for _, f := range r.File {
-		if name, media := zipMedia(f); media && len(libraryCands(f, path.Base(name))) == 0 {
-			need += f.UncompressedSize64
+	cands := make([][]string, len(r.File))
+	for i, f := range r.File {
+		if name, media := zipMedia(f); media {
+			cands[i] = libraryCands(f, path.Base(name))
+			if len(cands[i]) == 0 {
+				need += f.UncompressedSize64
+			}
 		}
 	}
 	if p := spaceProblem(stageRoot, need); p != "" {
@@ -2643,7 +2756,7 @@ func (v *ImportView) extractZip(ctx context.Context, zipPath, stageRoot, outboxD
 		}
 		return fmt.Errorf("no free folder name for %s in %s", stem, stageRoot)
 	}
-	for _, f := range r.File {
+	for i, f := range r.File {
 		// Honour Pause / Cancel between archive entries so a multi-GB ZIP
 		// stops promptly instead of extracting to completion after the user
 		// hit Cancel. (WriteUniqueAt below only publishes an entry via an
@@ -2663,7 +2776,7 @@ func (v *ImportView) extractZip(ctx context.Context, zipPath, stageRoot, outboxD
 			continue
 		}
 		base := path.Base(name)
-		if twin := v.zipEntryInLibrary(ctx, f, libraryCands(f, base)); twin != "" {
+		if twin := v.zipEntryInLibrary(ctx, f, cands[i]); twin != "" {
 			v.statSkipped.Add(1)
 			v.appendLog(fmt.Sprintf("[SKIP] %s (in %s) already in the library as %s (identical)", name, filepath.Base(zipPath), relToOutbox(outboxDir, twin)))
 			continue

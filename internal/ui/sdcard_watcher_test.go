@@ -227,3 +227,63 @@ func (w *SDCardWatcher) Pending() (removableDevice, bool) {
 	}
 	return w.pending[0], true
 }
+
+// TestWatcherPendingDropsUnpluggedAndDedupes is the ML-27 guard: while a modal
+// keeps Consume from running, a device unplugged again leaves the queue, and a
+// replug queues it once, not once per insertion.
+func TestWatcherPendingDropsUnpluggedAndDedupes(t *testing.T) {
+	f := &fakeDevices{}
+	var on atomic.Bool
+	on.Store(true)
+	w := newTestWatcher(f, nil, &on)
+
+	f.set("/dev/sdz1")
+	w.scan(true)
+	f.set()
+	w.scan(true)
+	w.mu.Lock()
+	n := len(w.pending)
+	w.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("pending holds %d entries after the device was unplugged, want 0", n)
+	}
+	for range 3 {
+		f.set("/dev/sdz1")
+		w.scan(true)
+		f.set()
+		w.scan(true)
+	}
+	f.set("/dev/sdz1")
+	w.scan(true)
+	w.mu.Lock()
+	n = len(w.pending)
+	w.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("pending holds %d entries after repeated replugs, want 1", n)
+	}
+}
+
+// TestWatcherConsumeClearsSlot is the ML-30 guard for the watcher: Consume
+// does not leave the popped device in the queue's backing array.
+func TestWatcherConsumeClearsSlot(t *testing.T) {
+	w := NewSDCardWatcher(nil)
+	backing := []removableDevice{{Path: "/dev/sdy1"}, {Path: "/dev/sdz1"}}
+	w.pending = backing
+	if d, ok := w.Consume(); !ok || d.Path != "/dev/sdy1" {
+		t.Fatalf("Consume = %v, %v", d, ok)
+	}
+	if len(w.pending) != 1 || w.pending[0].Path != "/dev/sdz1" {
+		t.Fatalf("pending = %v, want [/dev/sdz1]", w.pending)
+	}
+	// The original backing array holds exactly one live device; the other
+	// slot is zeroed rather than still referencing a popped one.
+	live := 0
+	for _, d := range backing {
+		if d.Path != "" {
+			live++
+		}
+	}
+	if live != 1 {
+		t.Errorf("backing array = %v, want one live device and one zeroed slot", backing)
+	}
+}

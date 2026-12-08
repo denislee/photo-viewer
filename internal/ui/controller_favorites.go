@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/dns/photo-viewer/internal/cache"
@@ -115,7 +116,7 @@ func (c *Controller) drainFavorites() {
 			return
 		}
 		fw := c.favQueue[0]
-		c.favQueue = c.favQueue[1:]
+		c.favQueue = slices.Delete(c.favQueue, 0, 1) // zeroes the vacated slot (ML-30)
 		c.favMu.Unlock()
 		c.writeFavorite(fw)
 	}
@@ -139,7 +140,7 @@ func (c *Controller) writeFavorite(fw favWrite) {
 	if c.invalidate != nil {
 		c.invalidate()
 	}
-	go warnUser("Favorite not saved", fmt.Sprintf("Could not save the favorite flag for %s: %v", filepath.Base(fw.path), err))
+	warnAsync("favorite", "Favorite not saved", fmt.Sprintf("Could not save the favorite flag for %s: %v", filepath.Base(fw.path), err))
 }
 
 // TakeFavoriteReverts returns (and clears) the favorite toggles undone since

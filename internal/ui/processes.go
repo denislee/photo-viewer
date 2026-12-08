@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -385,7 +386,9 @@ func (r *ProcessRegistry) remove(id int64) {
 	r.mu.Lock()
 	for i, p := range r.procs {
 		if p.ID == id {
-			r.procs = append(r.procs[:i], r.procs[i+1:]...)
+			// slices.Delete zeroes the vacated tail slot, so the backing array
+			// does not keep the ended *Process (cancel closure, ctx) alive (ML-30).
+			r.procs = slices.Delete(r.procs, i, i+1)
 			break
 		}
 	}

@@ -52,8 +52,11 @@ type taskLog struct {
 func (l *taskLog) append(line string) {
 	l.mu.Lock()
 	l.pending = append(l.pending, line)
-	if len(l.pending) > taskLogPendingCap {
-		l.pending = l.pending[len(l.pending)-taskLogPendingCap:]
+	if n := len(l.pending) - taskLogPendingCap; n > 0 {
+		// Drop the oldest lines and clear their slots, so the backing array
+		// does not keep them reachable until the next reallocation (ML-30).
+		clear(l.pending[:n])
+		l.pending = l.pending[n:]
 	}
 	l.mu.Unlock()
 }
@@ -65,9 +68,13 @@ func (l *taskLog) drain() {
 	l.mu.Lock()
 	if len(l.pending) > 0 {
 		l.visible = append(l.visible, l.pending...)
+		clear(l.pending) // the lines now live in visible (ML-30)
 		l.pending = l.pending[:0]
-		if len(l.visible) > taskLogVisibleCap {
-			l.visible = l.visible[len(l.visible)-taskLogVisibleCap:]
+		if n := len(l.visible) - taskLogVisibleCap; n > 0 {
+			// Not clear(): lines() hands the old header to the render, which
+			// may still read the dropped lines this frame. Copy the kept lines
+			// to a fresh array instead, so the dropped ones become garbage.
+			l.visible = append([]string(nil), l.visible[n:]...)
 		}
 	}
 	l.mu.Unlock()

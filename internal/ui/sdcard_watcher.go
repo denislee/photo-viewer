@@ -2,6 +2,7 @@ package ui
 
 import (
 	"log"
+	"slices"
 	"sync"
 	"time"
 
@@ -199,9 +200,13 @@ func (w *SDCardWatcher) scan(prev bool) {
 			delete(w.dismissed, p)
 		}
 	}
+	// A prompt queued while a modal was open is dropped once its device is
+	// unplugged, so a flaky reader replugged meanwhile neither grows the
+	// queue nor prompts for a device that is gone (ML-27).
+	w.pending = slices.DeleteFunc(w.pending, func(d removableDevice) bool { return !seen[d.Path] })
 	for _, d := range newDevs {
 		w.known[d.Path] = true
-		if prev {
+		if prev && !slices.ContainsFunc(w.pending, func(q removableDevice) bool { return q.Path == d.Path }) {
 			w.pending = append(w.pending, d)
 		}
 	}
@@ -222,7 +227,8 @@ func (w *SDCardWatcher) Consume() (removableDevice, bool) {
 		return removableDevice{}, false
 	}
 	d := w.pending[0]
-	w.pending = w.pending[1:]
+	// slices.Delete zeroes the vacated tail slot (ML-30).
+	w.pending = slices.Delete(w.pending, 0, 1)
 	w.dismissed[d.Path] = true
 	return d, true
 }

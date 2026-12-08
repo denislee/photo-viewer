@@ -153,6 +153,10 @@ type Controller struct {
 	favRunning bool
 	favReverts []FavoriteRevert
 
+	// favExists memoises the Favorites recount's per-file existence checks
+	// (U-7). Self-locking.
+	favExists existsMemo
+
 	// Selection state. Guarded by mu; read through SelectionMode /
 	// SnapshotSelected.
 	selectionMode bool
@@ -376,7 +380,7 @@ func (c *Controller) surfaceError(label string, err error) {
 		return
 	}
 	log.Printf("%s: %v", label, err)
-	go warnUser("Photo Viewer: "+label+" failed", err.Error())
+	warnAsync("error:"+label, "Photo Viewer: "+label+" failed", err.Error())
 }
 
 // warnUser shows a warning dialog. A package var so tests can capture the
@@ -384,6 +388,38 @@ func (c *Controller) surfaceError(label string, err error) {
 // call it from a goroutine.
 var warnUser = func(title, msg string) {
 	_, _ = runZenity("--warning", "--no-markup", "--title="+title, "--text="+msg)
+}
+
+// warnInFlight holds the keys whose warning dialog is still open.
+var (
+	warnInFlightMu sync.Mutex
+	warnInFlight   = map[string]bool{}
+)
+
+// warnAsync shows warnUser(title, msg) on its own goroutine unless a dialog
+// for key is still open, in which case the message is only logged. A failure
+// that repeats (holding `f` on a read-only DB fails ~30 times a second) thus
+// costs one zenity process and one parked goroutine, not one per error
+// (ML-28). Returns whether a dialog was started.
+func warnAsync(key, title, msg string) bool {
+	warnInFlightMu.Lock()
+	if warnInFlight[key] {
+		warnInFlightMu.Unlock()
+		log.Printf("%s (dialog already open): %s", title, msg)
+		return false
+	}
+	warnInFlight[key] = true
+	warnInFlightMu.Unlock()
+	show := warnUser // read now, like the old `go warnUser(...)` did
+	go func() {
+		defer func() {
+			warnInFlightMu.Lock()
+			delete(warnInFlight, key)
+			warnInFlightMu.Unlock()
+		}()
+		show(title, msg)
+	}()
+	return true
 }
 
 // PreviewDir refreshes the grid with path's contents without changing the
@@ -617,7 +653,7 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 	fromDirView := false
 	switch {
 	case dir == FavoritesView:
-		entries = dropMissing(c.index.ListPage(cache.View{Kind: "favorites", Filter: filter, ShowRAW: showRAW}, 0, 0))
+		entries = c.favExists.dropMissing(c.index.ListPage(cache.View{Kind: "favorites", Filter: filter, ShowRAW: showRAW}, 0, 0), true)
 	case dir == TrashView:
 		entries = cache.ListTrash(c.trashDir)
 		needGoFilter = true
@@ -746,7 +782,8 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 	if dir == FavoritesView {
 		counts[FavoritesView] = len(filtered)
 	} else {
-		counts[FavoritesView] = len(dropMissing(c.index.ListPage(cache.View{Kind: "favorites", Filter: filter, ShowRAW: showRAW}, 0, 0)))
+		// Memoised (U-7): this runs on every recount, ~2/s during a scan.
+		counts[FavoritesView] = len(c.favExists.dropMissing(c.index.ListPage(cache.View{Kind: "favorites", Filter: filter, ShowRAW: showRAW}, 0, 0), false))
 	}
 	counts[PeopleView] = c.index.CountPeople()
 	if c.trashDir != "" {
