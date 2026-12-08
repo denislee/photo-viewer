@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -143,12 +144,34 @@ type Viewer struct {
 	// pay the libmpv-init cost each time; the player itself is also a
 	// no-op when libmpv failed to load on this machine.
 	// player is stored atomically: only the preload goroutine constructs it
-	// (ensurePlayer, under playerOnce), because libmpv/EGL init takes 59–86 ms
+	// (ensurePlayer, under playerMu), because libmpv/EGL init takes 59–86 ms
 	// and must never run on the frame goroutine (G4-01). Layout, the key
 	// handlers, Close and stopVideoIfRunning just Load it, and treat nil as
 	// "not ready yet" (or libmpv unavailable).
-	playerOnce sync.Once
-	player     atomic.Pointer[video.Player]
+	//
+	// playerTried records that construction ran (playerMu guards it), so a
+	// failed libmpv init isn't retried on every video. Once the viewer has
+	// been closed for viewerPlayerIdleClose, the idle timer closes the player
+	// and clears both, releasing libmpv's caches (ML-02); the next video
+	// builds a new one.
+	playerMu    sync.Mutex
+	playerTried bool
+	player      atomic.Pointer[video.Player]
+
+	// videoMu guards videoGen, which every navigation, Stop and Close bumps.
+	// A preload goroutine captures the generation it was started under and
+	// only Loads its clip while it is still current, holding videoMu across
+	// the check and the Load, so a preload that outlives an Esc or a step to
+	// a photo can't start playback behind the grid (ML-09).
+	videoMu  sync.Mutex
+	videoGen uint64
+	// idleTimer closes the player once the viewer has stayed closed for
+	// viewerPlayerIdleClose. UI goroutine only.
+	idleTimer *time.Timer
+
+	// curPath is the path of the current entry, published for the decode
+	// goroutines: the recent cache never evicts it (ML-06).
+	curPath atomic.Pointer[string]
 
 	// lastVideoOp is the most recent frame playVideo handed to Gio, keyed by
 	// the file and target size it was rendered for. Gio redraws for many
@@ -175,6 +198,18 @@ type Viewer struct {
 // well under 100 MB. Six holds the current image, the +1/+2/−1 prefetches and
 // two more of history.
 const viewerRecentCap = 6
+
+// viewerRecentBudget caps the recent cache's pixel bytes. A 4K window decodes
+// at ~28 MB an image and a zoomed one at up to 67 MB, so the count cap alone
+// let six of them hold ~400 MB (ML-06). The current image is always kept,
+// even when it alone exceeds the budget.
+var viewerRecentBudget = 128 << 20
+
+// viewerPlayerIdleClose is how long the viewer must stay closed before the
+// libmpv player is torn down. mpv keeps its demuxer and decoder pools
+// allocated after a stop; only destroying the handle returns them (ML-02).
+// Reopening on a video afterwards pays one libmpv init (~60–90 ms).
+var viewerPlayerIdleClose = 30 * time.Second
 
 // viewerPrefetchSlots bounds concurrent prefetch decodes. Excess requests wait
 // for a slot rather than being dropped; stale ones are cancelled.
@@ -219,8 +254,15 @@ const viewerMaxPreviewSide = 4096
 type recentImage struct {
 	path string
 	mod  time.Time // source mtime when decoded; a mismatch is a miss
+	// zoomed marks a decode made for a zoom target, larger than the fitted
+	// view needs; imageFor swaps it for a fit-size one once the zoom is
+	// reset, and Close drops it (ML-06).
+	zoomed bool
 	decodedImage
 }
+
+// bytes is the decode's pixel memory (RGBA).
+func (r recentImage) bytes() int { return r.sz.X * r.sz.Y * 4 }
 
 // decodedImage is what decodeOriginal returns.
 type decodedImage struct {
@@ -262,7 +304,13 @@ func (v *Viewer) SetInvalidate(f func()) { v.invalidate = f }
 // syncIndex mirrors the UI-goroutine-owned Index into the atomic curIdx so
 // background goroutines (prefetch stale-checks) can read the current position
 // without racing. Call it from every site that writes Index.
-func (v *Viewer) syncIndex() { v.curIdx.Store(int64(v.Index)) }
+func (v *Viewer) syncIndex() {
+	v.curIdx.Store(int64(v.Index))
+	if v.Index >= 0 && v.Index < len(v.entries) {
+		p := v.entries[v.Index].Path
+		v.curPath.Store(&p)
+	}
+}
 
 // init lazily allocates the semaphores and maps, so a zero Viewer works.
 func (v *Viewer) init() {
@@ -400,19 +448,92 @@ func (v *Viewer) Close() {
 	v.ResetZoom()
 	v.loadingPath = ""
 	v.cancelLoading()
-	// Keep v.recent (V7): reopening a photo just viewed is instant. Cancel
+	// Keep the current image (V7): reopening the photo just viewed is
+	// instant. The rest of the recent cache, and a zoom-size decode of the
+	// current one, would only pin memory while the grid is up (ML-06). Cancel
 	// the prefetches, which would otherwise decode images nobody will see.
 	v.recentMu.Lock()
 	for _, j := range v.inflight {
 		j.cancel()
 	}
+	v.trimToCurrentLocked()
 	v.recentMu.Unlock()
+	// The viewer's entries are the controller snapshot (or a private copy);
+	// after a Rebuild or folder switch they would pin the old one until the
+	// next Show (ML-17).
+	v.entries, v.entriesOwned = nil, false
+	gen := v.bumpVideoGen()
 	if p := v.player.Load(); p != nil {
 		p.Stop()
 	}
 	// Stop released the player's frame buffer; drop our op too, or it keeps
 	// the window-sized RGBA (8–33 MB) alive until the next video (G4-06).
 	v.dropVideoFrame()
+	v.scheduleIdleClose(gen)
+}
+
+// bumpVideoGen invalidates any preload goroutine still on its way to Load and
+// returns the new generation.
+func (v *Viewer) bumpVideoGen() uint64 {
+	v.videoMu.Lock()
+	defer v.videoMu.Unlock()
+	v.videoGen++
+	return v.videoGen
+}
+
+// scheduleIdleClose arms the timer that tears the player down when the
+// viewer is still closed (no navigation bumped videoGen past gen) after
+// viewerPlayerIdleClose. UI goroutine only.
+func (v *Viewer) scheduleIdleClose(gen uint64) {
+	if v.idleTimer != nil {
+		v.idleTimer.Stop()
+	}
+	if v.player.Load() == nil && !v.playerBuilding() {
+		v.idleTimer = nil
+		return
+	}
+	v.idleTimer = time.AfterFunc(viewerPlayerIdleClose, func() { v.closePlayerIf(gen) })
+}
+
+// playerBuilding reports whether a preload goroutine is inside the player
+// constructor right now.
+func (v *Viewer) playerBuilding() bool {
+	if v.playerMu.TryLock() {
+		v.playerMu.Unlock()
+		return false
+	}
+	return true
+}
+
+// closePlayerIf closes the player when videoGen is still gen, i.e. the viewer
+// has not been reopened since Close armed the idle timer. gen 0 closes
+// unconditionally (Shutdown). The player is detached under videoMu, so no
+// preload can Load into it afterwards, and closed outside it.
+func (v *Viewer) closePlayerIf(gen uint64) {
+	v.videoMu.Lock()
+	if gen != 0 && v.videoGen != gen {
+		v.videoMu.Unlock()
+		return
+	}
+	v.videoGen++
+	v.playerMu.Lock()
+	p := v.player.Swap(nil)
+	v.playerTried = false
+	v.playerMu.Unlock()
+	v.videoMu.Unlock()
+	if p != nil {
+		p.Close()
+	}
+}
+
+// Shutdown releases the libmpv player for good; the window calls it on exit
+// (I-19). UI goroutine only.
+func (v *Viewer) Shutdown() {
+	if v.idleTimer != nil {
+		v.idleTimer.Stop()
+		v.idleTimer = nil
+	}
+	v.closePlayerIf(0)
 }
 
 // dropVideoFrame forgets the last video frame handed to Gio. The op aliases
@@ -435,11 +556,13 @@ func (v *Viewer) SetVideoVisible(visible bool) {
 // video. Called from Next/Prev so paging away from a clip releases its
 // decoder; the player itself stays warm for the next video.
 func (v *Viewer) stopVideoIfRunning() {
-	p := v.player.Load()
-	if p == nil {
+	if v.Index >= 0 && v.Index < len(v.entries) && v.entries[v.Index].Type == scan.TypeVideo {
 		return
 	}
-	if v.Index < 0 || v.Index >= len(v.entries) || v.entries[v.Index].Type != scan.TypeVideo {
+	// Even with no player yet: a preload goroutine still building it must not
+	// Load the clip we just left (ML-09).
+	v.bumpVideoGen()
+	if p := v.player.Load(); p != nil {
 		p.Stop()
 		v.dropVideoFrame()
 	}
@@ -451,6 +574,9 @@ func (v *Viewer) stopVideoIfRunning() {
 // Layout runs and calls playVideo, mpv is already demuxing — first-frame
 // latency drops by however long Layout would otherwise have spent waiting.
 func (v *Viewer) preloadVideoIfNeeded() {
+	// Every navigation lands here, so this also retires the preload of the
+	// previous entry (ML-09).
+	gen := v.bumpVideoGen()
 	if v.Index < 0 || v.Index >= len(v.entries) {
 		return
 	}
@@ -463,9 +589,7 @@ func (v *Viewer) preloadVideoIfNeeded() {
 		if p == nil {
 			return
 		}
-		if p.Current() != path {
-			_ = p.Load(path)
-		}
+		v.loadIfCurrent(p, path, gen)
 		if created && v.invalidate != nil {
 			// Layout showed the thumbnail while the player was being built;
 			// wake it now so it starts drawing frames.
@@ -474,26 +598,94 @@ func (v *Viewer) preloadVideoIfNeeded() {
 	}(e.Path)
 }
 
+// loadIfCurrent loads path into p unless videoGen moved past gen since the
+// preload started (the viewer closed or navigated away meanwhile).
+func (v *Viewer) loadIfCurrent(p *video.Player, path string, gen uint64) bool {
+	v.videoMu.Lock()
+	defer v.videoMu.Unlock()
+	if v.videoGen != gen {
+		return false
+	}
+	if p.Current() != path {
+		_ = p.Load(path)
+	}
+	return true
+}
+
 // cachePut inserts img for e at the MRU end of v.recent, replacing any older
-// decode of the same path and evicting the oldest entry past viewerRecentCap.
+// decode of the same path and evicting the oldest entries past
+// viewerRecentCap or viewerRecentBudget (never the current one).
 func (v *Viewer) cachePut(e cache.Entry, d decodedImage) {
+	v.cachePutZoom(e, d, false, false)
+}
+
+// cachePutZoom is cachePut for the main decode: zoomed marks a decode made
+// for a zoom target, and replace lets a fit-size decode take the place of a
+// larger zoomed one once the zoom is reset.
+func (v *Viewer) cachePutZoom(e cache.Entry, d decodedImage, zoomed, replace bool) {
 	v.recentMu.Lock()
 	defer v.recentMu.Unlock()
 	// A smaller decode never replaces a larger one of the same source version
-	// (a late prefetch landing after an upgrade).
+	// (a late prefetch landing after an upgrade), unless it is the fit-size
+	// decode replacing a zoom-size one.
 	for _, r := range v.recent {
 		if r.path == e.Path {
-			if r.mod.Equal(e.ModTime) && r.sz.X > d.sz.X {
+			if r.mod.Equal(e.ModTime) && r.sz.X > d.sz.X && !(replace && r.zoomed) {
 				return
 			}
 			break
 		}
 	}
 	v.cacheDropLocked(e.Path)
-	r := recentImage{path: e.Path, mod: e.ModTime, decodedImage: d}
+	r := recentImage{path: e.Path, mod: e.ModTime, zoomed: zoomed, decodedImage: d}
 	v.recent = slices.Insert(v.recent, 0, r)
-	if len(v.recent) > viewerRecentCap {
-		v.recent = v.recent[:viewerRecentCap]
+	v.evictLocked()
+}
+
+// evictLocked drops least recently used images until the cache is within
+// viewerRecentCap entries and viewerRecentBudget bytes, never evicting the
+// current entry. The caller holds recentMu.
+func (v *Viewer) evictLocked() {
+	cur := ""
+	if p := v.curPath.Load(); p != nil {
+		cur = *p
+	}
+	total := 0
+	for _, r := range v.recent {
+		total += r.bytes()
+	}
+	for i := len(v.recent) - 1; i >= 0 && (len(v.recent) > viewerRecentCap || total > viewerRecentBudget); i-- {
+		if v.recent[i].path == cur && cur != "" {
+			continue
+		}
+		total -= v.recent[i].bytes()
+		v.recent = slices.Delete(v.recent, i, i+1)
+	}
+	v.shrinkRecentLocked()
+}
+
+// trimToCurrentLocked keeps only the current entry's fit-size decode (the MRU
+// one when no entry was ever current). The caller holds recentMu.
+func (v *Viewer) trimToCurrentLocked() {
+	keep := ""
+	if p := v.curPath.Load(); p != nil {
+		keep = *p
+	} else if len(v.recent) > 0 {
+		keep = v.recent[0].path
+	}
+	v.recent = slices.DeleteFunc(v.recent, func(r recentImage) bool {
+		return r.path != keep || r.zoomed
+	})
+	v.shrinkRecentLocked()
+}
+
+// shrinkRecentLocked zeroes the slots past len (so an evicted image isn't
+// kept reachable by the backing array) and gives back a backing array far
+// larger than the cache. The caller holds recentMu.
+func (v *Viewer) shrinkRecentLocked() {
+	clear(v.recent[len(v.recent):cap(v.recent)])
+	if cap(v.recent) > 2*viewerRecentCap {
+		v.recent = slices.Clip(slices.Clone(v.recent))
 	}
 }
 
@@ -655,16 +847,19 @@ var newPlayer = video.New
 // this call did. It blocks for the whole libmpv/EGL init, so only the preload
 // goroutine may call it; everything on the frame goroutine uses player.Load.
 func (v *Viewer) ensurePlayer() (p *video.Player, created bool) {
-	v.playerOnce.Do(func() {
-		p, err := newPlayer(v.invalidate)
-		if err != nil {
-			log.Printf("video: player unavailable: %v", err)
-			p = nil
-		}
-		v.player.Store(p)
-		created = true
-	})
-	return v.player.Load(), created
+	v.playerMu.Lock()
+	defer v.playerMu.Unlock()
+	if v.playerTried {
+		return v.player.Load(), false
+	}
+	p, err := newPlayer(v.invalidate)
+	if err != nil {
+		log.Printf("video: player unavailable: %v", err)
+		p = nil
+	}
+	v.player.Store(p)
+	v.playerTried = true
+	return p, true
 }
 
 // playVideo loads the current entry into mpv if it isn't already, renders the
@@ -1074,7 +1269,13 @@ func (v *Viewer) imageFor(e cache.Entry, tc *thumbCache, target image.Point) (pa
 	if decodable(e.Type) {
 		v.init()
 		if r, ok := v.cacheGet(e); ok {
-			if r.needsUpgrade(target) && (v.loadingPath != e.Path || v.loadingTarget != target) {
+			idle := v.loadingPath != e.Path || v.loadingTarget != target
+			switch {
+			case r.needsUpgrade(target) && idle:
+				v.kickDecode(e, target, viewerResizeDelay)
+			case r.zoomed && !v.Zoomed() && idle:
+				// The zoom was reset: swap the zoom-size decode for a
+				// fit-size one, keeping it on screen meanwhile (ML-06).
 				v.kickDecode(e, target, viewerResizeDelay)
 			}
 			return r.op, r.sz, true
@@ -1129,6 +1330,10 @@ func (v *Viewer) kickDecode(e cache.Entry, target image.Point, delay time.Durati
 	v.loadingPath = e.Path
 	v.loadingTarget = target
 	navAt := v.navAt
+	// A target past the fitted area is a zoom decode; a fit-size decode may
+	// replace an earlier zoomed one (ML-06).
+	base := v.targetSize()
+	zoomed := target.X > base.X || target.Y > base.Y
 
 	// Adopt a prefetch of this path only if it is already decoding. One still
 	// queued for a prefetch slot would make the visible image wait behind
@@ -1178,7 +1383,10 @@ func (v *Viewer) kickDecode(e cache.Entry, target image.Point, delay time.Durati
 		if !ok || ctx.Err() != nil {
 			return
 		}
-		v.cachePut(e, d)
+		// A zoom decode no larger than a fit-size one could be (a small
+		// source) needs no swapping back.
+		big := d.sz.X > 2*base.X || d.sz.Y > 2*base.Y
+		v.cachePutZoom(e, d, zoomed && big, !zoomed)
 		v.logTiming(e, navAt, "decode")
 		if v.invalidate != nil {
 			v.invalidate()
@@ -1431,6 +1639,11 @@ func decodeOriginal(ctx context.Context, e cache.Entry, target image.Point, disp
 		img, native, err = decodeFitted(ctx, data, orientation, target)
 	default:
 		return decodedImage{}, false
+	}
+	if errors.Is(err, thumb.ErrTooLarge) && display != nil && ctx.Err() == nil {
+		// Beyond the in-process decode budget (ML-04): show the display
+		// rendition, which ffmpeg scales out of process.
+		return decodeDisplayRendition(ctx, e, target, display)
 	}
 	if err != nil || img == nil || ctx.Err() != nil {
 		return decodedImage{}, false

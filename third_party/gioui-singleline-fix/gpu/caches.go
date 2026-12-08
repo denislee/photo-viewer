@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"sort"
+	"time"
 )
 
 type textureCacheKey struct {
@@ -20,19 +21,28 @@ type textureCache struct {
 	// a full-screen view re-uploads every texture behind it in one frame, and
 	// scrolling back re-uploads what just left the screen.
 	frameNum uint64
+	// now returns the wall-clock time for idle expiry; a field for tests.
+	now func() time.Time
 }
 
 type resourceCacheValue struct {
 	used     bool
 	lastUsed uint64 // frameNum of the last frame the resource was used in
-	resource resource
+	// lastUsedAt is the wall-clock time of that frame.
+	lastUsedAt time.Time
+	resource   resource
 }
 
-// Unused textures are kept for up to textureKeepFrames frames, and only while
-// the unused ones together stay within textureKeepBytes of pixel data; past
-// that the least recently used are released first.
+// Unused textures are kept for up to textureKeepFrames frames and
+// textureKeepIdle of wall-clock time, and only while the unused ones together
+// stay within textureKeepBytes of pixel data; past that the least recently
+// used are released first. Gio only draws when something invalidates the
+// window, so an idle app may never reach textureKeepFrames; the wall-clock
+// limit lets a frame the app schedules after textureKeepIdle release them
+// (and their CPU-side source images).
 const (
 	textureKeepFrames = 120
+	textureKeepIdle   = 30 * time.Second
 	textureKeepBytes  = 128 << 20
 )
 
@@ -59,6 +69,7 @@ type opCacheValue struct {
 func newTextureCache() *textureCache {
 	return &textureCache{
 		res: make(map[textureCacheKey]resourceCacheValue),
+		now: time.Now,
 	}
 }
 
@@ -86,6 +97,7 @@ func (r *textureCache) put(key textureCacheKey, val resource) {
 
 func (r *textureCache) frame() {
 	r.frameNum++
+	now := r.now()
 	type idle struct {
 		key      textureCacheKey
 		lastUsed uint64
@@ -116,8 +128,9 @@ func (r *textureCache) frame() {
 		case v.used:
 			v.used = false
 			v.lastUsed = r.frameNum
+			v.lastUsedAt = now
 			r.res[k] = v
-		case r.frameNum-v.lastUsed > textureKeepFrames:
+		case r.frameNum-v.lastUsed > textureKeepFrames || now.Sub(v.lastUsedAt) > textureKeepIdle:
 			delete(r.res, k)
 			v.resource.release()
 		default:

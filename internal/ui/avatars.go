@@ -37,6 +37,14 @@ type avatarCache struct {
 	// re-indexed during a Rebuild, a thumbnail still being generated).
 	failed map[int64]time.Time
 	jobs   chan cache.Face
+
+	// capacity is the LRU's size: avatarCacheCap, or more when a frame draws
+	// more avatars than that (Review at 96 dp on a 4K screen shows ~750),
+	// which would otherwise evict and reload on every frame (ML-18).
+	// frameAt/frameDrawn count the avatars drawn in the current frame.
+	capacity   int
+	frameAt    time.Time
+	frameDrawn int
 }
 
 type avatarItem struct {
@@ -49,6 +57,11 @@ const (
 	avatarCacheCap   = 600
 	avatarWorkers    = 2
 	avatarRetryAfter = 30 * time.Second
+	// avatarFailedSweep is the failed-map size past which a new failure
+	// sweeps out the entries whose retry delay has passed. Face ids are never
+	// reused, so ids retired by a re-detection would otherwise stay for the
+	// session (ML-18).
+	avatarFailedSweep = 512
 )
 
 func newAvatarCache(idx *cache.Index, store *cache.ThumbStore, cacheDir string, invalidate func()) *avatarCache {
@@ -56,7 +69,8 @@ func newAvatarCache(idx *cache.Index, store *cache.ThumbStore, cacheDir string, 
 		idx: idx, store: store, cacheDir: cacheDir, invalidate: invalidate,
 		items: map[int64]*list.Element{}, lru: list.New(),
 		pending: map[int64]bool{}, failed: map[int64]time.Time{},
-		jobs: make(chan cache.Face, 256),
+		jobs:     make(chan cache.Face, 256),
+		capacity: avatarCacheCap,
 	}
 	for range avatarWorkers {
 		go a.worker()
@@ -100,19 +114,52 @@ func (a *avatarCache) worker() {
 		delete(a.pending, f.ID)
 		if ok {
 			a.items[f.ID] = a.lru.PushFront(&avatarItem{id: f.ID, op: op, size: sz})
-			for a.lru.Len() > avatarCacheCap {
+			for a.lru.Len() > a.capacity {
 				old := a.lru.Back()
 				a.lru.Remove(old)
 				delete(a.items, old.Value.(*avatarItem).id)
 			}
 		} else {
-			a.failed[f.ID] = time.Now()
+			now := time.Now()
+			if len(a.failed) >= avatarFailedSweep {
+				a.sweepFailedLocked(now)
+			}
+			a.failed[f.ID] = now
 		}
 		a.mu.Unlock()
 		if ok && a.invalidate != nil {
 			a.invalidate()
 		}
 	}
+}
+
+// sweepFailedLocked drops the failures whose retry delay has passed: a later
+// Get retries them anyway. The caller holds mu.
+func (a *avatarCache) sweepFailedLocked(now time.Time) {
+	for id, at := range a.failed {
+		if now.Sub(at) >= avatarRetryAfter {
+			delete(a.failed, id)
+		}
+	}
+}
+
+// noteDrawn counts one avatar drawn in the frame at now and, on the first
+// avatar of a new frame, sizes the LRU to hold the previous frame's avatars
+// with headroom (never below avatarCacheCap), the way thumbCache.EnsureCapacity
+// does for grid cells.
+func (a *avatarCache) noteDrawn(now time.Time) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !now.Equal(a.frameAt) {
+		if a.frameDrawn > 0 {
+			a.capacity = max(avatarCacheCap, a.frameDrawn+a.frameDrawn/2)
+		}
+		a.frameAt, a.frameDrawn = now, 0
+	}
+	a.frameDrawn++
 }
 
 func (a *avatarCache) load(f cache.Face) (paint.ImageOp, image.Point, bool) {
@@ -146,6 +193,7 @@ func drawAvatar(gtx layout.Context, th *Theme, ac *avatarCache, f cache.Face, si
 	st := shape.Push(gtx.Ops)
 	paint.ColorOp{Color: th.CellBG}.Add(gtx.Ops)
 	paint.PaintOp{}.Add(gtx.Ops)
+	ac.noteDrawn(gtx.Now)
 	if op, sz, ok := ac.Get(f); ok {
 		drawFitted(gtx, op, sz, sq)
 	} else {

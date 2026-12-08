@@ -31,6 +31,15 @@ package video
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <malloc.h>
+
+// pv_malloc_trim hands the heap pages libmpv freed back to the OS. glibc only
+// (musl has no malloc_trim); elsewhere it does nothing.
+static void pv_malloc_trim(void) {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
 
 // Go-side callbacks. We pass our cgo.Handle as a uintptr_t through C so
 // Go never has to do an unsafe.Pointer(uintptr(...)) round-trip, which
@@ -556,17 +565,6 @@ func New(invalidate func()) (*Player, error) {
 // path is available; it decides the hwdec and rotation options. The caller
 // owns the cleanup of h and gl when it returns an error.
 func buildOptions(h *C.mpv_handle, gl *C.pv_gl) error {
-	// rotate is the video-rotate option: on the software path rotation is
-	// zeroed and baked in with a filter instead (see below); mpv's GL
-	// renderer rotates correctly by itself.
-	rotate := "no"
-	if gl != nil {
-		rotate = "0"
-	}
-
-	// We disable on-screen text (the host UI provides its own controls),
-	// enable looping for the photo-viewer use case, and ask for hardware
-	// decoding when available.
 	setOpt := func(name, value string) error {
 		cn := C.CString(name)
 		cv := C.CString(value)
@@ -577,7 +575,29 @@ func buildOptions(h *C.mpv_handle, gl *C.pv_gl) error {
 		}
 		return nil
 	}
-	for _, kv := range [][2]string{
+	for _, kv := range playerOptions(gl != nil) {
+		if err := setOpt(kv[0], kv[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// playerOptions returns the mpv options set before mpv_initialize, in order.
+// gl reports whether the OpenGL render path is in use; it decides the hwdec
+// and rotation options.
+func playerOptions(gl bool) [][2]string {
+	// rotate is the video-rotate option: on the software path rotation is
+	// zeroed and baked in with a filter instead (see below); mpv's GL
+	// renderer rotates correctly by itself.
+	rotate := "no"
+	if gl {
+		rotate = "0"
+	}
+	// We disable on-screen text (the host UI provides its own controls),
+	// enable looping for the photo-viewer use case, and ask for hardware
+	// decoding when available.
+	return [][2]string{
 		{"vo", "libmpv"},
 		// Software path: software decode only. On some machines every
 		// hardware backend is unavailable (no libcuda, vaapi setup fails,
@@ -590,12 +610,12 @@ func buildOptions(h *C.mpv_handle, gl *C.pv_gl) error {
 		// (`x1 <= img->w`) and aborts the whole process. Forcing pure SW
 		// decode removes that class of frame entirely. The GL path has no
 		// such crop and defaults to VAAPI instead (see hwdecMode).
-		{"hwdec", hwdecMode(gl != nil)},
+		{"hwdec", hwdecMode(gl)},
 		// Load only the GPU interop that hwdec will use. mpv otherwise probes
 		// every one it was built with, and in a headless context cuda,
 		// vdpau and drmprime-overlay all fail, the last at error level on
 		// every start.
-		{"gpu-hwdec-interop", hwdecInterop(gl != nil)},
+		{"gpu-hwdec-interop", hwdecInterop(gl)},
 		// Defer all cropping to mpv's own (params-consistent) VO crop rather
 		// than letting libavcodec crop inside the decoder. With the default
 		// vd-apply-cropping=yes, libavcodec applies only the alignment-aligned
@@ -634,27 +654,32 @@ func buildOptions(h *C.mpv_handle, gl *C.pv_gl) error {
 		// Speed up first-frame display on large videos:
 		// - profile=fast bundles vd-lavc-fast=yes,
 		//   vd-lavc-skiploopfilter=nonkey, and scaling shortcuts.
-		// - cache=yes + demuxer-* gives the demuxer a generous read-ahead
-		//   so big MP4/MOV files don't bounce the disk seeking through
-		//   the MOOV atom when seeking around.
+		// - demuxer-* keeps a modest read-ahead. cache is left at its
+		//   default (auto: no extra cache for local files). cache=yes made
+		//   mpv's ~1 h cache-secs override readahead-secs, so the byte caps
+		//   were the only limit, and libmpv keeps the cache's packets
+		//   allocated after stop: 256MiB/64MiB pinned ~270 MB for the rest
+		//   of the session after one high-bitrate clip (ML-02). At
+		//   32MiB/8MiB a 60 Mbit/s clip still buffers seconds ahead.
 		// - vd-lavc-threads=0 lets libavcodec autodetect cores; matters
 		//   a lot for 4K HEVC.
 		// - hr-seek-framedrop=yes drops frames during seeks so the first
 		//   frame after a seek lands faster.
 		{"profile", "fast"},
-		{"cache", "yes"},
-		{"demuxer-max-bytes", "256MiB"},
-		{"demuxer-max-back-bytes", "64MiB"},
+		{"demuxer-max-bytes", demuxerMaxBytes},
+		{"demuxer-max-back-bytes", demuxerMaxBackBytes},
 		{"demuxer-readahead-secs", "20"},
 		{"vd-lavc-threads", "0"},
 		{"hr-seek-framedrop", "yes"},
-	} {
-		if err := setOpt(kv[0], kv[1]); err != nil {
-			return err
-		}
 	}
-	return nil
 }
+
+// demuxerMaxBytes / demuxerMaxBackBytes cap mpv's demuxer cache, the memory
+// libmpv keeps allocated after a clip is stopped (see playerOptions).
+const (
+	demuxerMaxBytes     = "32MiB"
+	demuxerMaxBackBytes = "8MiB"
+)
 
 // newRenderCtx creates the mpv render context and stores it on p, together with
 // the GL context actually backing it (nil on the software path). It tries the
@@ -746,6 +771,9 @@ func (p *Player) Stop() {
 	if p.closed.Load() || !p.isLoaded() {
 		return
 	}
+	// The stop frees mpv's decoder and demuxer buffers, but glibc keeps the
+	// pages in its arenas; trim them off the UI goroutine once it is done.
+	defer trimHeapAsync()
 	p.command("stop")
 	p.current.Store(nil)
 	p.nativeW.Store(0)
@@ -1024,7 +1052,31 @@ func (p *Player) Close() {
 	// outlive mpv itself, not just the render context.
 	C.pv_gl_destroy(gl)
 	p.handle.Delete()
+	trimHeapAsync()
 }
+
+// trimHeapAsync returns freed C heap pages to the OS (malloc_trim, glibc only)
+// on a background goroutine: libmpv frees its packet and frame buffers on
+// stop and destroy, but glibc keeps them in its arenas, so the process RSS
+// stays at the clip's high-water mark (ML-02). Calls arriving while a trim
+// runs are dropped; the running one covers them.
+func trimHeapAsync() {
+	if !trimming.CompareAndSwap(false, true) {
+		return
+	}
+	trims.Add(1)
+	go func() {
+		defer trimming.Store(false)
+		C.pv_malloc_trim()
+	}()
+}
+
+var (
+	// trimming is set while a trimHeapAsync goroutine runs.
+	trimming atomic.Bool
+	// trims counts the trims started, for tests.
+	trims atomic.Int64
+)
 
 // drainEvents pumps mpv's event queue so it never blocks waiting for the
 // host to consume events. The loop exits once Close has set closed (Close

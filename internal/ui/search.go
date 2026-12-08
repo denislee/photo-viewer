@@ -69,6 +69,17 @@ type FuzzySearchView struct {
 	countCache int
 	countAt    time.Time
 
+	// building is set while a candidate build runs, so a Ctrl+K/Esc/Ctrl+K
+	// burst doesn't start a second Index.All() alongside it; buildRoot is the
+	// library root the latest Show asked for (the running build re-runs when
+	// it changed meanwhile). shown mirrors Open for the drop timer, and
+	// dropGen retires a pending drop when a newer build lands (ML-12). All
+	// under mu.
+	building  bool
+	buildRoot string
+	shown     bool
+	dropGen   uint64
+
 	// activeCandidates is a UI-goroutine-only snapshot of candidates taken
 	// once per frame in recomputeResults. layoutResults and Activate use this
 	// to ensure they operate on the same slice that produced v.results, even
@@ -194,6 +205,11 @@ const (
 	searchCountTTL = 5 * time.Second
 )
 
+// searchDropAfter is how long a built candidate list is kept while the
+// palette is closed. Past searchCacheTTL a Show rebuilds it anyway, so keeping
+// it longer only pins ~340 B per library file (ML-12). A variable for tests.
+var searchDropAfter = searchCacheTTL
+
 // Show reveals the palette and starts building the candidate list in the
 // background. The text editor is reset and refocused on each open so Ctrl+K
 // always behaves like a fresh palette.
@@ -208,6 +224,9 @@ func (v *FuzzySearchView) Show(libraryRoot string) {
 	v.editor.SetText("")
 	v.lastQuery = "\x00" // force recompute on next Layout
 	v.selected = 0
+	v.mu.Lock()
+	v.shown = true
+	v.mu.Unlock()
 
 	if v.candidatesFresh() {
 		// Reuse the memoized list. Leave v.candidates/v.candidatesReady intact
@@ -218,14 +237,40 @@ func (v *FuzzySearchView) Show(libraryRoot string) {
 
 	v.mu.Lock()
 	v.candidates = nil
+	v.alphaTop = nil
 	v.candidatesReady = false
+	v.buildRoot = libraryRoot
+	if v.building {
+		// The running build publishes (and invalidates) when it lands.
+		v.mu.Unlock()
+		return
+	}
+	v.building = true
 	v.mu.Unlock()
-	go func() {
-		v.rebuildCandidates(libraryRoot)
-		if v.invalidate != nil {
-			v.invalidate()
+	go v.buildLoop()
+}
+
+// buildLoop runs candidate builds until one matches the latest requested
+// root, then clears building. Started by Show only when no build runs.
+func (v *FuzzySearchView) buildLoop() {
+	for {
+		v.mu.Lock()
+		root := v.buildRoot
+		v.mu.Unlock()
+		v.rebuildCandidates(root)
+		v.mu.Lock()
+		done := v.buildRoot == root
+		if done {
+			v.building = false
 		}
-	}()
+		v.mu.Unlock()
+		if done {
+			break
+		}
+	}
+	if v.invalidate != nil {
+		v.invalidate()
+	}
 }
 
 // candidatesFresh reports whether the memoized candidate list can be reused
@@ -278,9 +323,41 @@ func (v *FuzzySearchView) rowCount() int {
 	return n
 }
 
-// Close hides the palette.
+// Close hides the palette and lets go of the per-open state: the results and
+// the candidate slice they index, which would otherwise pin a list Show has
+// already replaced. A candidate list past its TTL is dropped too (ML-12).
 func (v *FuzzySearchView) Close() {
 	v.Open = false
+	v.activeCandidates = nil
+	v.results = nil
+	v.lastQuery = ""
+	v.resultsTruncated = false
+	v.mu.Lock()
+	v.shown = false
+	if v.candidatesReady && time.Since(v.builtAt) > searchDropAfter {
+		v.dropCandidatesLocked()
+	}
+	v.mu.Unlock()
+}
+
+// dropCandidatesLocked forgets the built candidate list; the next Show
+// rebuilds it. The caller holds mu.
+func (v *FuzzySearchView) dropCandidatesLocked() {
+	v.candidates = nil
+	v.alphaTop = nil
+	v.candidatesReady = false
+	v.builtAt = time.Time{}
+	v.dropGen++
+}
+
+// dropIfIdle drops the candidate list built under generation gen, unless a
+// newer build replaced it or the palette is open (Close drops it then).
+func (v *FuzzySearchView) dropIfIdle(gen uint64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.dropGen == gen && !v.shown && v.candidatesReady {
+		v.dropCandidatesLocked()
+	}
 }
 
 func (v *FuzzySearchView) rebuildCandidates(libraryRoot string) {
@@ -323,7 +400,10 @@ func (v *FuzzySearchView) rebuildCandidates(libraryRoot string) {
 	// that adds rows without bumping the generation is picked up promptly
 	// (within one COUNT(*), not one full searchCountTTL of blindness).
 	v.countAt = time.Time{}
+	v.dropGen++
+	drop := v.dropGen
 	v.mu.Unlock()
+	time.AfterFunc(searchDropAfter, func() { v.dropIfIdle(drop) })
 }
 
 // relTo returns path relative to root, or path itself if it's outside.

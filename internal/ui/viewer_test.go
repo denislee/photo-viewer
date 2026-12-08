@@ -113,7 +113,7 @@ func TestDecodeOriginalAppliesOrientation(t *testing.T) {
 
 // TestDecodeOriginalOrientsRAWPreview is the S-21 regression guard: a portrait
 // RAW whose embedded preview is stored landscape must display transposed, like
-// its grid thumbnail. The JPEG-bodied ".nef" fixture takes LoadRAWPreview's
+// its grid thumbnail. The JPEG-bodied ".nef" fixture takes loadRAWPreview's
 // whole-file fast path, so no exiftool is needed.
 func TestDecodeOriginalOrientsRAWPreview(t *testing.T) {
 	raw := filepath.Join(t.TempDir(), "portrait.nef")

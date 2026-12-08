@@ -1,6 +1,6 @@
 diff -ruN a/app/dragsource.go b/app/dragsource.go
 --- a/app/dragsource.go	1969-12-31 21:00:00.000000000 -0300
-+++ b/app/dragsource.go	2026-12-07 18:37:06.307338164 -0300
++++ b/app/dragsource.go	2026-12-08 15:29:54.752543741 -0300
 @@ -0,0 +1,51 @@
 +// SPDX-License-Identifier: Unlicense OR MIT
 +
@@ -55,8 +55,8 @@ diff -ruN a/app/dragsource.go b/app/dragsource.go
 +}
 diff -ruN a/app/os_wayland_dnd.go b/app/os_wayland_dnd.go
 --- a/app/os_wayland_dnd.go	1969-12-31 21:00:00.000000000 -0300
-+++ b/app/os_wayland_dnd.go	2026-12-07 18:37:06.307338164 -0300
-@@ -0,0 +1,223 @@
++++ b/app/os_wayland_dnd.go	2026-12-08 15:29:54.752543741 -0300
+@@ -0,0 +1,270 @@
 +// SPDX-License-Identifier: Unlicense OR MIT
 +
 +//go:build ((linux && !android) || freebsd) && !nowayland
@@ -81,9 +81,11 @@ diff -ruN a/app/os_wayland_dnd.go b/app/os_wayland_dnd.go
 +import "C"
 +
 +import (
++	"errors"
 +	"image"
 +	"image/draw"
 +	"os"
++	"time"
 +	"unsafe"
 +
 +	syscall "golang.org/x/sys/unix"
@@ -111,6 +113,12 @@ diff -ruN a/app/os_wayland_dnd.go b/app/os_wayland_dnd.go
 +	if src == nil {
 +		return false
 +	}
++	// Only one drag runs per seat, and a new one can start only once the
++	// compositor gave the pointer back, so any drag still recorded is stale:
++	// its cancelled/dnd_finished never came (a compositor that ignored the
++	// start_drag, a target that kept the offer). Free it now rather than at
++	// seat teardown.
++	s.endStaleDrags()
 +	C.wl_data_source_add_listener(src, &C.gio_data_source_listener, unsafe.Pointer(s.seat))
 +	for _, o := range d.Offers {
 +		mime := C.CString(o.MIME)
@@ -210,18 +218,57 @@ diff -ruN a/app/os_wayland_dnd.go b/app/os_wayland_dnd.go
 +	}
 +	go func() {
 +		defer syscall.Close(fd)
-+		for len(data) > 0 {
-+			n, err := syscall.Write(fd, data)
-+			if err != nil {
-+				if err == syscall.EINTR || err == syscall.EAGAIN {
-+					continue
-+				}
-+				return
-+			}
-+			data = data[n:]
-+		}
++		writeDragData(fd, data, dragSendStall)
 +	}()
 +	return true
++}
++
++// dragSendStall is how long a drop target may leave its pipe full before the
++// transfer is abandoned. A target that keeps the fd open without reading
++// would otherwise park the writer, and the payload, for the process lifetime.
++const dragSendStall = 10 * time.Second
++
++// errDragStalled reports a drop target that stopped reading.
++var errDragStalled = errors.New("drag: receiver stopped reading")
++
++// writeDragData writes data to fd, which it switches to non-blocking mode,
++// waiting at most stall for the receiver to make room each time the pipe is
++// full.
++func writeDragData(fd int, data []byte, stall time.Duration) error {
++	if err := syscall.SetNonblock(fd, true); err != nil {
++		return err
++	}
++	for len(data) > 0 {
++		n, err := syscall.Write(fd, data)
++		switch {
++		case err == syscall.EINTR:
++			continue
++		case err == syscall.EAGAIN:
++			pfd := []syscall.PollFd{{Fd: int32(fd), Events: syscall.POLLOUT}}
++			ready, err := syscall.Poll(pfd, int(stall/time.Millisecond))
++			if err == syscall.EINTR {
++				continue
++			}
++			if err != nil {
++				return err
++			}
++			if ready == 0 {
++				return errDragStalled
++			}
++			continue
++		case err != nil:
++			return err
++		}
++		data = data[n:]
++	}
++	return nil
++}
++
++// endStaleDrags frees every drag still recorded on the seat.
++func (s *wlSeat) endStaleDrags() {
++	for src := range s.drags {
++		s.dragEnd(src)
++	}
 +}
 +
 +// dragEnd frees the drag source src once the drop finished or was cancelled.
@@ -280,9 +327,74 @@ diff -ruN a/app/os_wayland_dnd.go b/app/os_wayland_dnd.go
 +		d.buf = nil
 +	}
 +}
+diff -ruN a/app/os_wayland_dnd_test.go b/app/os_wayland_dnd_test.go
+--- a/app/os_wayland_dnd_test.go	1969-12-31 21:00:00.000000000 -0300
++++ b/app/os_wayland_dnd_test.go	2026-12-08 15:29:54.752543741 -0300
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: Unlicense OR MIT
++
++//go:build ((linux && !android) || freebsd) && !nowayland
++// +build linux,!android freebsd
++// +build !nowayland
++
++package app
++
++import (
++	"bytes"
++	"io"
++	"os"
++	"testing"
++	"time"
++)
++
++// TestWriteDragDataGivesUpOnStalledReceiver covers ML-26: a drop target that
++// keeps its pipe open without reading must not park the writer forever once
++// the payload is larger than the pipe buffer.
++func TestWriteDragDataGivesUpOnStalledReceiver(t *testing.T) {
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer r.Close()
++	defer w.Close()
++	data := bytes.Repeat([]byte("file:///a/very/long/path.jpg\r\n"), 1<<16) // ~2 MB
++	done := make(chan error, 1)
++	go func() { done <- writeDragData(int(w.Fd()), data, 100*time.Millisecond) }()
++	select {
++	case err := <-done:
++		if err != errDragStalled {
++			t.Fatalf("writeDragData = %v, want errDragStalled", err)
++		}
++	case <-time.After(10 * time.Second):
++		t.Fatal("writeDragData blocked on a receiver that never reads")
++	}
++}
++
++// TestWriteDragDataDeliversEverything checks a reading receiver gets the whole
++// payload through the non-blocking writer.
++func TestWriteDragDataDeliversEverything(t *testing.T) {
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer r.Close()
++	data := bytes.Repeat([]byte("0123456789abcdef"), 1<<15) // 512 KiB
++	got := make(chan []byte, 1)
++	go func() {
++		b, _ := io.ReadAll(r)
++		got <- b
++	}()
++	if err := writeDragData(int(w.Fd()), data, 5*time.Second); err != nil {
++		t.Fatalf("writeDragData: %v", err)
++	}
++	w.Close()
++	if b := <-got; !bytes.Equal(b, data) {
++		t.Fatalf("receiver got %d bytes, want %d", len(b), len(data))
++	}
++}
 diff -ruN a/app/os_wayland.go b/app/os_wayland.go
---- a/app/os_wayland.go	2026-12-07 18:37:06.282656531 -0300
-+++ b/app/os_wayland.go	2026-12-07 18:37:06.307338164 -0300
+--- a/app/os_wayland.go	2026-12-08 15:29:54.758701698 -0300
++++ b/app/os_wayland.go	2026-12-08 15:29:54.752543741 -0300
 @@ -152,6 +152,14 @@
  	source *C.struct_wl_data_source
  	// content is the data belonging to source.

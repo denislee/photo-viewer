@@ -38,7 +38,12 @@ type Grid struct {
 	list     widget.List
 	cellSize unit.Dp
 	cells    []*widget.Clickable
-	OnOpen   func(index int)
+	// liveLo/liveHi bound the cells that may be non-nil: cellAt widens the
+	// range and pruneCells narrows it to the visible rows ± gridKeepRows after
+	// each Layout, so a long scroll doesn't leave a Clickable behind for every
+	// cell ever drawn (ML-14).
+	liveLo, liveHi int
+	OnOpen         func(index int)
 
 	// OnDragOut, when set, starts a drag of entries out of the window (into
 	// a browser, a file manager…) with an icon of at most iconPx pixels, and
@@ -171,7 +176,24 @@ func (g *Grid) RestoreFor(dir string) {
 	g.pendingScroll = true
 }
 
+// gridKeepRows is how many rows beyond the visible ones keep their Clickable
+// after a frame; the rest are released by pruneCells.
+const gridKeepRows = 4
+
 func (g *Grid) ensureCells(n int) {
+	if n < len(g.cells) {
+		// Shrinking (a smaller folder): the tail's pointers would stay
+		// reachable through the backing array.
+		clear(g.cells[n:])
+		g.liveLo, g.liveHi = min(g.liveLo, n), min(g.liveHi, n)
+	}
+	if c := cap(g.cells); c > 4*n && c > 64 {
+		// A big folder's array is far larger than this one needs: give it back.
+		next := make([]*widget.Clickable, n, max(n+n/5, n+8))
+		copy(next, g.cells)
+		g.cells = next
+		return
+	}
 	if cap(g.cells) < n {
 		// Grow with ~20% slack so repeated viewport stretches and scroll
 		// past the end of large lists don't trigger a realloc on every
@@ -192,8 +214,39 @@ func (g *Grid) ensureCells(n int) {
 func (g *Grid) cellAt(i int) *widget.Clickable {
 	if g.cells[i] == nil {
 		g.cells[i] = &widget.Clickable{}
+		if g.liveLo >= g.liveHi {
+			g.liveLo, g.liveHi = i, i+1
+		} else {
+			g.liveLo, g.liveHi = min(g.liveLo, i), max(g.liveHi, i+1)
+		}
 	}
 	return g.cells[i]
+}
+
+// pruneCells releases the Clickables outside the rows [firstRow-gridKeepRows,
+// lastRow+gridKeepRows), touching only the cells between the old live range
+// and that window.
+func (g *Grid) pruneCells(firstRow, lastRow, cols int) {
+	if g.liveLo >= g.liveHi {
+		return
+	}
+	lo := max((firstRow-gridKeepRows)*cols, 0)
+	hi := min((lastRow+gridKeepRows)*cols, len(g.cells))
+	if lo >= hi {
+		clear(g.cells[g.liveLo:g.liveHi])
+		g.liveLo, g.liveHi = 0, 0
+		return
+	}
+	if g.liveLo < lo {
+		clear(g.cells[g.liveLo:min(lo, g.liveHi)])
+	}
+	if g.liveHi > hi {
+		clear(g.cells[max(hi, g.liveLo):g.liveHi])
+	}
+	g.liveLo, g.liveHi = max(g.liveLo, lo), min(g.liveHi, hi)
+	if g.liveLo >= g.liveHi {
+		g.liveLo, g.liveHi = 0, 0
+	}
 }
 
 // Cols returns the most recently computed column count. Used by hjkl handlers
@@ -397,6 +450,7 @@ func (g *Grid) Layout(gtx layout.Context, th *Theme, entries []cache.Entry, ctrl
 		return g.layoutRow(gtx, th, entries, thumbs, selectionMode, selectedSnap, row, cols, cellPx, gapPx)
 	})
 	area.Pop()
+	g.pruneCells(g.list.Position.First, g.list.Position.First+g.list.Position.Count, cols)
 	g.prefetchBeyondViewport(thumbs, entries, cols, rowCount, cellPx)
 	g.logFill()
 	return dims

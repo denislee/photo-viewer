@@ -17,6 +17,7 @@ import (
 	"gioui.org/unit"
 
 	"github.com/dns/photo-viewer/internal/cache"
+	"github.com/dns/photo-viewer/internal/scan"
 )
 
 // sidebarSplitter owns the drag state for the resizable divider between the
@@ -45,6 +46,7 @@ func Run(w *app.Window, ctrl *Controller) error {
 	sidebar := NewSidebar()
 	grid := NewGrid()
 	viewer := &Viewer{ShowInfo: true}
+	var texExpiry textureExpiry
 	viewer.SetInvalidate(w.Invalidate)
 	viewer.SetDisplayStore(ctrl.DisplayStore())
 	dups := NewDuplicatesView(ctrl.Index(), ctrl.Store(), ctrl.Thumbs(), w.Invalidate)
@@ -163,11 +165,16 @@ func Run(w *app.Window, ctrl *Controller) error {
 		ev := w.Event()
 		switch e := ev.(type) {
 		case app.DestroyEvent:
+			// Cancel a running import and release the cards it mounted
+			// (ML-25) before anything it uses is torn down.
+			imports.Shutdown(10 * time.Second)
 			ctrl.StopFaces()
+			viewer.Shutdown() // close libmpv (I-19)
 			if !ctrl.DrainDeletions(3 * time.Second) {
 				log.Printf("delete: exiting with deletions still in flight")
 			}
 			ctrl.FlushFavorites(3 * time.Second)
+			scan.CloseExiftoolPool() // ExifTool daemons outlive us otherwise (ML-01)
 			if err := FlushConfig(3 * time.Second); err != nil {
 				log.Printf("config: flush on exit: %v", err)
 			}
@@ -202,6 +209,7 @@ func Run(w *app.Window, ctrl *Controller) error {
 			toolbar.AnyProcess = processes.Count() > 0
 			toolbar.WebServerRunning = webView.Running()
 			drawRoot(gtx, th, ctrl, views, sidebarFocus, w)
+			texExpiry.frame(gtx) // let idle GPU textures expire (ML-15)
 			e.Frame(gtx.Ops)
 		}
 	}

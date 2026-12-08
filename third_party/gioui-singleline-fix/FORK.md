@@ -12,11 +12,13 @@ points `gioui.org` here with a `replace` directive.
   small negative width, so every single-line editor wraps each glyph onto its own line. The
   patch caps the width at `1 << 24`.
 - **Patch:** [`texture-retention.patch`](texture-retention.patch), which touches only
-  `gpu/caches.go`. Upstream's `textureCache.frame` releases any texture not used in the
+  `gpu/caches.go` (plus its test, `gpu/caches_idle_test.go`). Upstream's `textureCache.frame` releases any texture not used in the
   previous frame, so closing the full-screen viewer re-uploads every visible grid thumbnail in
   one frame, and scrolling back re-uploads rows that just left the screen. The patch keeps
-  unused textures for up to 120 frames, and only while the unused ones total at most 128 MB of
-  pixels, releasing the least recently used first. An idle texture whose source `*image.RGBA`
+  unused textures for up to 120 frames and 30 s of wall-clock time, and only while the unused
+  ones total at most 128 MB of pixels, releasing the least recently used first. Gio draws only
+  when invalidated, so the app schedules one frame 31 s after its last one
+  (`internal/ui/texture_expiry.go`) to let an idle window release them (ML-15). An idle texture whose source `*image.RGBA`
   was drawn again this frame under a new handle (a video frame buffer reused across frames) is
   released at once, so dead video frames don't fill that budget and evict grid thumbnails
   (G5-03). This is a performance patch, not a fix, so it can be dropped at any time; see G6 in
@@ -35,11 +37,15 @@ points `gioui.org` here with a `replace` directive.
   types, `wl_data_device.start_drag` with the serial of the held button press, and an shm
   drag icon. It also stops destroying the `wl_data_offer` of a drag over the window at once:
   wlroots cancels a drag whose offer is destroyed, so upstream cancelled every drag that
-  crossed a Gio window, its own included. The photo viewer uses it to drag photos into a
-  browser or file manager. Other drivers return false. This is a feature: dropping the fork
+  crossed a Gio window, its own included. A drag whose `cancelled`/`dnd_finished` never came
+  is freed at the next `StartDrag`, and the data writer gives up on a receiver that leaves its
+  pipe full for 10 s instead of parking forever (ML-26). The photo viewer uses it to drag
+  photos into a browser or file manager. Other drivers return false. This is a feature: dropping the fork
   means dropping drag and drop out of the app.
 - **Known upstream issue:** `go test gioui.org/gpu` doesn't build at v0.9.0, because
   `clip_test.go` and `pack_test.go` call `testing.B.Loop` while the module declares go1.23.
+  To run the patch's own test, overlay those two files with an empty `package gpu` file:
+  `go test -overlay overlay.json -run TestTextureCache gioui.org/gpu`.
 
 ## Checking the fork
 

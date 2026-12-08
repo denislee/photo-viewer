@@ -22,9 +22,11 @@ extern const struct wl_data_source_listener gio_data_source_listener;
 import "C"
 
 import (
+	"errors"
 	"image"
 	"image/draw"
 	"os"
+	"time"
 	"unsafe"
 
 	syscall "golang.org/x/sys/unix"
@@ -52,6 +54,12 @@ func (w *window) StartDrag(d Drag) bool {
 	if src == nil {
 		return false
 	}
+	// Only one drag runs per seat, and a new one can start only once the
+	// compositor gave the pointer back, so any drag still recorded is stale:
+	// its cancelled/dnd_finished never came (a compositor that ignored the
+	// start_drag, a target that kept the offer). Free it now rather than at
+	// seat teardown.
+	s.endStaleDrags()
 	C.wl_data_source_add_listener(src, &C.gio_data_source_listener, unsafe.Pointer(s.seat))
 	for _, o := range d.Offers {
 		mime := C.CString(o.MIME)
@@ -151,18 +159,57 @@ func (s *wlSeat) dragSend(src *C.struct_wl_data_source, mime string, fd int) boo
 	}
 	go func() {
 		defer syscall.Close(fd)
-		for len(data) > 0 {
-			n, err := syscall.Write(fd, data)
-			if err != nil {
-				if err == syscall.EINTR || err == syscall.EAGAIN {
-					continue
-				}
-				return
-			}
-			data = data[n:]
-		}
+		writeDragData(fd, data, dragSendStall)
 	}()
 	return true
+}
+
+// dragSendStall is how long a drop target may leave its pipe full before the
+// transfer is abandoned. A target that keeps the fd open without reading
+// would otherwise park the writer, and the payload, for the process lifetime.
+const dragSendStall = 10 * time.Second
+
+// errDragStalled reports a drop target that stopped reading.
+var errDragStalled = errors.New("drag: receiver stopped reading")
+
+// writeDragData writes data to fd, which it switches to non-blocking mode,
+// waiting at most stall for the receiver to make room each time the pipe is
+// full.
+func writeDragData(fd int, data []byte, stall time.Duration) error {
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		return err
+	}
+	for len(data) > 0 {
+		n, err := syscall.Write(fd, data)
+		switch {
+		case err == syscall.EINTR:
+			continue
+		case err == syscall.EAGAIN:
+			pfd := []syscall.PollFd{{Fd: int32(fd), Events: syscall.POLLOUT}}
+			ready, err := syscall.Poll(pfd, int(stall/time.Millisecond))
+			if err == syscall.EINTR {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if ready == 0 {
+				return errDragStalled
+			}
+			continue
+		case err != nil:
+			return err
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+// endStaleDrags frees every drag still recorded on the seat.
+func (s *wlSeat) endStaleDrags() {
+	for src := range s.drags {
+		s.dragEnd(src)
+	}
 }
 
 // dragEnd frees the drag source src once the drop finished or was cancelled.
