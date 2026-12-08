@@ -68,6 +68,12 @@ func strictnessSq(s string) float64 {
 // maxUndo caps the in-memory undo stack.
 const maxUndo = 50
 
+// maxUndoBytes caps the summed size (cache.Undo.Bytes) of the undo stack
+// (ML-11): one merge or big group confirm snapshots every tag row it may
+// touch, embedding blobs included, so 50 entries alone did not bound it.
+// The newest entry is always kept, whatever its size.
+const maxUndoBytes = 32 << 20
+
 // toastFor is how long a people-op toast stays up.
 const toastFor = 6 * time.Second
 
@@ -99,9 +105,14 @@ type faceState struct {
 	pass     context.CancelFunc // in-flight detection pass
 	passGen  int
 	undo     []*cache.Undo
-	toast    string
-	toastEnd time.Time
-	debounce *time.Timer
+	// regroup dedupes RegroupFaces (U-5): at most one regroup runs and one
+	// more is pending, whatever the number of requests.
+	regroupRunning bool
+	regroupPending bool
+	regroupCancel  context.CancelFunc
+	toast          string
+	toastEnd       time.Time
+	debounce       *time.Timer
 
 	// ver bumps on every change to people/groups so views reload lazily;
 	// userVer only on user-visible edits (ops, undo, regroup, end of a
@@ -447,32 +458,76 @@ func (c *Controller) afterRebuildFaces(ctx context.Context) {
 
 // RegroupFaces re-clusters every stored face (People → Regroup, strictness
 // change, after Rebuild) as a cancellable process-bar task.
+//
+// Requests are deduped (U-5): while a regroup runs, a new request cancels
+// it (its result is superseded: the strictness or the faces changed) and
+// marks one more as pending, so five clicks on the strictness option run at
+// most one regroup plus one more with the last setting, instead of five
+// full regroups in a row.
 func (c *Controller) RegroupFaces() {
-	ctx, cancel := context.WithCancel(context.Background())
-	proc := c.processes.Begin(ctx, ProcFaces, "Regrouping faces", cancel, false)
+	c.faces.mu.Lock()
+	if c.faces.regroupRunning {
+		c.faces.regroupPending = true
+		if c.faces.regroupCancel != nil {
+			c.faces.regroupCancel()
+		}
+		c.faces.mu.Unlock()
+		return
+	}
+	c.faces.regroupRunning = true
+	c.faces.mu.Unlock()
 	go func() {
-		defer cancel()
-		defer proc.End()
-		opt := face.RegroupOptions{
-			MaxSq: strictnessSq(GetConfig().FaceStrictness),
-			Progress: func(done, total int) {
-				proc.SetTotal(int64(total))
-				proc.SetDone(int64(done))
-			},
+		for {
+			c.regroupOnce()
+			c.faces.mu.Lock()
+			if !c.faces.regroupPending {
+				c.faces.regroupRunning = false
+				c.faces.mu.Unlock()
+				return
+			}
+			c.faces.regroupPending = false
+			c.faces.mu.Unlock()
 		}
-		c.faces.ops.Lock()
-		var err error
-		if p := c.facePipe(); p != nil {
-			err = p.Regroup(ctx, opt)
-		} else {
-			err = face.Regroup(ctx, c.index, opt)
-		}
-		c.faces.ops.Unlock()
-		if err != nil && !errors.Is(err, context.Canceled) {
-			c.surfaceError("Regroup faces", err)
-		}
-		c.afterPeopleChange()
 	}()
+}
+
+// regroupRun runs one regroup; a seam so tests can count and block runs.
+var regroupRun = func(c *Controller, ctx context.Context, opt face.RegroupOptions) error {
+	if p := c.facePipe(); p != nil {
+		return p.Regroup(ctx, opt)
+	}
+	return face.Regroup(ctx, c.index, opt)
+}
+
+// regroupOnce is one RegroupFaces run, a process-bar task that a newer
+// request (or the user) can cancel.
+func (c *Controller) regroupOnce() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.faces.mu.Lock()
+	c.faces.regroupCancel = cancel
+	c.faces.mu.Unlock()
+	defer func() {
+		c.faces.mu.Lock()
+		c.faces.regroupCancel = nil
+		c.faces.mu.Unlock()
+	}()
+	proc := c.processes.Begin(ctx, ProcFaces, "Regrouping faces", cancel, false)
+	defer proc.End()
+	opt := face.RegroupOptions{
+		MaxSq: strictnessSq(GetConfig().FaceStrictness),
+		Progress: func(done, total int) {
+			proc.SetTotal(int64(total))
+			proc.SetDone(int64(done))
+		},
+	}
+	c.faces.ops.Lock()
+	err := regroupRun(c, ctx, opt)
+	c.faces.ops.Unlock()
+	if err != nil && !errors.Is(err, context.Canceled) {
+		c.surfaceError("Regroup faces", err)
+	}
+	c.afterPeopleChange()
 }
 
 // SetFaceStrictness persists the preset and regroups with it.
@@ -506,9 +561,7 @@ func (c *Controller) ForgetFaces(alsoPeople bool) {
 		if p := c.facePipe(); p != nil {
 			p.InvalidateClusters()
 		}
-		c.faces.mu.Lock()
-		c.faces.undo = nil
-		c.faces.mu.Unlock()
+		c.clearUndo()
 		if err != nil {
 			c.surfaceError("Forget face data", err)
 		}
@@ -530,6 +583,9 @@ func (c *Controller) RedetectFaces() {
 			c.surfaceError("Re-detect faces", err)
 			return
 		}
+		// Re-detection rewrites every face row, so the face ids and cluster
+		// moves the undo snapshots name go stale (ML-11).
+		c.clearUndo()
 		p := c.facePipe()
 		if p == nil {
 			return
@@ -571,10 +627,7 @@ func (c *Controller) PeopleOp(fn func(idx *cache.Index) (*cache.Undo, string, er
 		c.faces.ops.Unlock()
 		if err == nil && undo != nil {
 			c.faces.mu.Lock()
-			c.faces.undo = append(c.faces.undo, undo)
-			if len(c.faces.undo) > maxUndo {
-				c.faces.undo = c.faces.undo[len(c.faces.undo)-maxUndo:]
-			}
+			c.faces.undo = pushUndo(c.faces.undo, undo)
 			c.faces.mu.Unlock()
 		}
 		if err == nil && msg != "" {
@@ -601,6 +654,7 @@ func (c *Controller) UndoPeople() {
 		return
 	}
 	u := c.faces.undo[n-1]
+	c.faces.undo[n-1] = nil // don't pin the popped snapshot (ML-11)
 	c.faces.undo = c.faces.undo[:n-1]
 	c.faces.mu.Unlock()
 	go func() {
@@ -614,6 +668,39 @@ func (c *Controller) UndoPeople() {
 		}
 		c.afterPeopleChange()
 	}()
+}
+
+// pushUndo appends u and trims the oldest entries until the stack holds at
+// most maxUndo entries and maxUndoBytes (the newest is always kept). A trim
+// copies the survivors into a fresh slice and clears the old backing array:
+// re-slicing from the front left the dropped snapshots reachable from it,
+// so about 112 were pinned instead of 50 (ML-11).
+func pushUndo(stack []*cache.Undo, u *cache.Undo) []*cache.Undo {
+	stack = append(stack, u)
+	keep, total := 0, 0
+	for k := len(stack) - 1; k >= 0 && keep < maxUndo; k-- {
+		b := stack[k].Bytes()
+		if keep > 0 && total+b > maxUndoBytes {
+			break
+		}
+		total += b
+		keep++
+	}
+	if keep == len(stack) {
+		return stack
+	}
+	out := make([]*cache.Undo, keep, maxUndo)
+	copy(out, stack[len(stack)-keep:])
+	clear(stack)
+	return out
+}
+
+// clearUndo empties the people undo stack.
+func (c *Controller) clearUndo() {
+	c.faces.mu.Lock()
+	clear(c.faces.undo)
+	c.faces.undo = nil
+	c.faces.mu.Unlock()
 }
 
 // CanUndoPeople reports whether the undo stack is non-empty.
@@ -714,11 +801,13 @@ type PeopleSnapshot struct {
 	Suggestions []PersonSuggestion
 }
 
-// PersonSuggestion is "N photos might be <Person>".
+// PersonSuggestion is "N photos might be <Person>". It keeps counts, not
+// the suggested faces: the overview only draws the numbers, and the Review
+// overlay loads the faces itself (ML-10).
 type PersonSuggestion struct {
-	Person cache.Person
-	Faces  []cache.FaceInfo
-	Photos int // distinct files behind Faces
+	Person    cache.Person
+	FaceCount int // suggested faces
+	Photos    int // distinct files behind them
 }
 
 // minGroupFaces is the size under which unnamed groups are folded behind
@@ -826,11 +915,11 @@ func (c *Controller) loadPeople(sc *peopleSnapCache, ver, user uint64, full bool
 		if sug, err := peopleSuggestions(c.index); err == nil {
 			for pid, fs := range sug {
 				if p, ok := byID[pid]; ok && !p.Hidden && len(fs) > 0 {
-					s.Suggestions = append(s.Suggestions, PersonSuggestion{Person: p, Faces: fs, Photos: distinctPhotoCount(fs)})
+					s.Suggestions = append(s.Suggestions, PersonSuggestion{Person: p, FaceCount: len(fs), Photos: distinctPhotoCount(fs)})
 				}
 			}
 			slices.SortFunc(s.Suggestions, func(a, b PersonSuggestion) int {
-				if d := len(b.Faces) - len(a.Faces); d != 0 {
+				if d := b.FaceCount - a.FaceCount; d != 0 {
 					return d
 				}
 				return int(a.Person.ID - b.Person.ID)

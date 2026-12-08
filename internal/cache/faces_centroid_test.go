@@ -76,12 +76,17 @@ func TestRemovingFacesCorrectsCentroid(t *testing.T) {
 	}
 }
 
-// TestRemovingLastFaceKeepsCentroid: an emptied cluster keeps its centroid
-// (the next face to join replaces it, since its count is 0).
-func TestRemovingLastFaceKeepsCentroid(t *testing.T) {
+// TestRemovingLastFaceKeepsNamedCentroid: an emptied cluster that carries a
+// person keeps its centroid (the next face to join replaces it, since its
+// count is 0); unnamed emptied clusters are reaped (ML-19,
+// TestEmptiedClustersAreReaped).
+func TestRemovingLastFaceKeepsNamedCentroid(t *testing.T) {
 	idx, cleanup := loadEmpty(t)
 	defer cleanup()
 	id := seedTwoFaceCluster(t, idx, []float32{1, 0}, []float32{0, 1})
+	if _, err := idx.db.Exec("UPDATE face_clusters SET person_id = 1 WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
 	if err := idx.RemoveEntries([]string{"/lib/a.jpg", "/lib/b.jpg"}); err != nil {
 		t.Fatal(err)
 	}

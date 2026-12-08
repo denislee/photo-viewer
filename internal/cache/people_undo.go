@@ -354,6 +354,29 @@ func (i *Index) clusterExists(id int64) bool {
 	return i.db.QueryRow("SELECT 1 FROM face_clusters WHERE id = ?", id).Scan(&one) == nil
 }
 
+// Bytes estimates the memory u holds, dominated by its tag rows and their
+// embedding blobs. The UI caps its undo stack by this sum, since one
+// snapshot of a merge or a big group confirm can hold thousands of tag rows
+// (ML-11).
+func (u *Undo) Bytes() int {
+	if u == nil {
+		return 0
+	}
+	const rowOverhead = 128 // struct fields, slice headers, map entries
+	n := len(u.Label) + rowOverhead
+	for _, t := range u.tags {
+		n += rowOverhead + len(t.path) + len(t.verdict) + cap(t.embedding)
+	}
+	for _, p := range u.tagPaths {
+		n += 16 + len(p)
+	}
+	for _, r := range u.people {
+		n += rowOverhead + len(r.name) + len(r.coverPath.String) + len(r.coverBox.String)
+	}
+	n += 8*len(u.created) + 16*len(u.moves) + 48*len(u.clusters)
+	return n
+}
+
 // NewUndo returns an empty undo record (for ops that only move faces).
 func NewUndo(label string) *Undo { return &Undo{Label: label} }
 
@@ -364,7 +387,11 @@ func (u *Undo) AddCreated(personID int64) {
 	}
 }
 
-// Merge folds another undo record into u (u's label wins).
+// Merge folds another undo record into u (u's label wins). o is the earlier
+// op (ConfirmAsName merges the person creation into the retag that
+// followed), so for a path both snapshotted, o's rows are the state to go
+// back to and replace u's instead of being appended next to them (ML-11):
+// the old append kept both copies of every tag row of those paths.
 func (u *Undo) Merge(o *Undo) {
 	if u == nil || o == nil {
 		return
@@ -375,10 +402,15 @@ func (u *Undo) Merge(o *Undo) {
 	for _, p := range u.tagPaths {
 		seen[p] = true
 	}
+	inO := map[string]bool{}
 	for _, p := range o.tagPaths {
+		inO[p] = true
 		if !seen[p] {
 			u.tagPaths = append(u.tagPaths, p)
 		}
+	}
+	if len(inO) > 0 {
+		u.tags = slices.DeleteFunc(u.tags, func(t tagRow) bool { return inO[t.path] })
 	}
 	u.tags = append(u.tags, o.tags...)
 	if len(o.clusters) > 0 && u.clusters == nil {

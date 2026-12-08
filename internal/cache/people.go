@@ -811,17 +811,30 @@ const faceInfoSelect = "SELECT " + faceCols + ", p.name FROM faces f LEFT JOIN p
 const faceInfoSelectLite = "SELECT " + faceColsLite + ", p.name FROM faces f LEFT JOIN people p ON p.id = f.person_id "
 
 // FacesOfPerson lists a person's faces with their distance to the person's
-// centroid (the mean of those faces' embeddings).
+// centroid (the mean of those faces' embeddings). The embeddings are read
+// to compute Dist and then dropped: the rows come back with a nil Embedding.
 func (i *Index) FacesOfPerson(personID int64, order FaceOrder) ([]FaceInfo, error) {
 	fs, err := i.queryFaceInfos(faceInfoSelect+"WHERE f.person_id = ?", personID)
 	if err != nil {
 		return nil, err
 	}
-	return orderFaces(fs, meanEmbedding(fs), order), nil
+	return dropEmbeddings(orderFaces(fs, meanEmbedding(fs), order)), nil
+}
+
+// dropEmbeddings nils every row's Embedding once the distances are
+// computed (ML-10). Callers keep these lists for as long as a view shows
+// them (the People snapshot, the Review overlay) and none of them reads the
+// 128 floats, which are most of a FaceInfo's size.
+func dropEmbeddings(fs []FaceInfo) []FaceInfo {
+	for k := range fs {
+		fs[k].Embedding = nil
+	}
+	return fs
 }
 
 // FacesOfCluster lists the faces of a cluster that follow it (not ignored,
 // not resolved elsewhere), with their distance to the stored centroid.
+// Like FacesOfPerson, the rows come back with a nil Embedding.
 func (i *Index) FacesOfCluster(clusterID int64, order FaceOrder) ([]FaceInfo, error) {
 	fs, err := i.queryFaceInfos(faceInfoSelect+"WHERE f.cluster_id = ? AND f.assign = 'cluster'", clusterID)
 	if err != nil {
@@ -833,7 +846,7 @@ func (i *Index) FacesOfCluster(clusterID int64, order FaceOrder) ([]FaceInfo, er
 	if len(fs) > 0 && len(c) != len(fs[0].Embedding) {
 		c = meanEmbedding(fs)
 	}
-	return orderFaces(fs, c, order), nil
+	return dropEmbeddings(orderFaces(fs, c, order)), nil
 }
 
 // FacesInPhoto lists every face detected in path (ignored ones included, so
@@ -1017,7 +1030,8 @@ const SuggestionMaxSqDistance = 0.36
 // Suggestions returns, per person, the unattributed faces (following their
 // cluster, which has no person) whose nearest confirmed exemplar belongs to
 // that person within SuggestionMaxSqDistance, skipping faces that rejected
-// that person. Nothing is assigned: the UI asks the user first.
+// that person. Nothing is assigned: the UI asks the user first. The rows
+// come back with a nil Embedding (ML-10).
 func (i *Index) Suggestions() (map[int64][]FaceInfo, error) {
 	return i.suggestions(0)
 }
@@ -1064,6 +1078,7 @@ func (i *Index) suggestions(only int64) (map[int64][]FaceInfo, error) {
 			continue
 		}
 		f.Dist = bestD
+		f.Embedding = nil
 		out[best] = append(out[best], f)
 	}
 	for p := range out {

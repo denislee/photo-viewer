@@ -36,6 +36,18 @@ const (
 	maxDaemonRespawns = 3
 )
 
+// daemonIdleTimeout is how long a worker keeps its pv-face-detect daemon
+// (dlib + models, ~300–500 MB RSS) with no job before closing it (ML-03).
+// The next job respawns it, which costs ~1–3 s: fine for background work,
+// and it hands back up to 2 GB while the app sits idle after a pass. The
+// same idle moment drops the pipeline's in-memory caches (ML-13). A var so
+// tests can shorten it.
+var daemonIdleTimeout = 60 * time.Second
+
+// spawnDaemonFn starts a helper daemon; a var so tests can count spawns
+// and substitute a stand-in process.
+var spawnDaemonFn = spawnDaemon
+
 // Job is one unit of face work.
 type Job struct {
 	Entry     cache.Entry
@@ -326,12 +338,17 @@ func (p *Pipeline) hasFreshCached(path string, thumbMod int64) bool {
 
 // markFresh records that path now has faces written against thumbMod, so the
 // next Submit/process for the same (path, thumbMod) skips re-detection.
+//
+// When the mirror is not loaded (nil: never loaded, or dropped by
+// InvalidateClusters or an idle release) it stays nil. The write is already
+// in the index, so the next check's bulk load sees it; creating a 1-entry
+// map here used to make that load never happen, and every other path then
+// looked stale (U-2).
 func (p *Pipeline) markFresh(path string, thumbMod int64) {
 	p.freshnessMu.Lock()
-	if p.freshness == nil {
-		p.freshness = map[string]int64{}
+	if p.freshness != nil {
+		p.freshness[path] = thumbMod
 	}
-	p.freshness[path] = thumbMod
 	p.freshnessMu.Unlock()
 }
 
@@ -339,18 +356,28 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 	defer p.wg.Done()
 	defer p.liveWorkers.Add(-1)
 
-	d, err := spawnDaemon()
+	// The first spawn is eager, so a missing or broken helper takes the
+	// worker down at once (liveWorkers reaches 0 and SubmitBlocking stops
+	// waiting) instead of on the first job.
+	d, err := spawnDaemonFn()
 	if err != nil {
 		log.Printf("face: spawn helper: %v", err)
 		return
 	}
-	// d is reassigned on respawn; the deferred close nils it out on the paths
-	// that already closed it so we never double-close (double Wait errors).
+	// d is reassigned on respawn and nil while the worker is idle; the
+	// deferred close skips a nil d so we never double-close (double Wait
+	// errors).
 	defer func() {
 		if d != nil {
 			d.Close()
 		}
 	}()
+
+	// idle fires after daemonIdleTimeout without a job: the daemon is closed
+	// and the pipeline's caches released (ML-03, ML-13). It is re-armed by
+	// the next job, so an idle worker doesn't wake up again.
+	idle := time.NewTimer(daemonIdleTimeout)
+	defer idle.Stop()
 
 	respawns := 0
 	for {
@@ -359,11 +386,27 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 			return
 		case <-quit:
 			// Graceful stop: process whatever is already buffered, then exit.
-			p.drain(ctx, d, jobs)
+			p.drain(ctx, &d, jobs)
 			return
+		case <-idle.C:
+			if d != nil {
+				d.Close()
+				d = nil
+			}
+			p.releaseIdle()
 		case j, ok := <-jobs:
 			if !ok {
 				return // defensive: jobs is never closed
+			}
+			idle.Reset(daemonIdleTimeout)
+			if d == nil {
+				nd, err := spawnDaemonFn()
+				if err != nil {
+					log.Printf("face: respawn idle helper: %v", err)
+					p.unmarkPending(j)
+					return
+				}
+				d = nd
 			}
 			if p.process(ctx, d, j) {
 				continue
@@ -383,7 +426,7 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 				log.Printf("face: helper crashed %d times; stopping this worker", respawns)
 				return
 			}
-			nd, err := spawnDaemon()
+			nd, err := spawnDaemonFn()
 			if err != nil {
 				log.Printf("face: respawn helper: %v", err)
 				return
@@ -393,16 +436,57 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 	}
 }
 
+// releaseIdle drops the pipeline's in-memory caches once nothing is queued
+// or being detected (ML-13): the cluster cache (every centroid, empty ones
+// included) with the exemplars and the assigner, and the freshness mirror,
+// whose keys of deleted and moved paths were never pruned. Each reloads
+// lazily from the index on the next job, as after InvalidateClusters.
+// Called by an idle worker; a no-op while work is pending.
+func (p *Pipeline) releaseIdle() {
+	p.mu.Lock()
+	jobs := p.jobs
+	p.mu.Unlock()
+	if len(jobs) > 0 {
+		return
+	}
+	p.freshnessMu.Lock()
+	if len(p.pending) > 0 {
+		p.freshnessMu.Unlock()
+		return
+	}
+	p.freshness = nil
+	p.freshnessMu.Unlock()
+	p.clusterMu.Lock()
+	p.cachedClusters = nil
+	p.exemplars = nil
+	p.assigner = nil
+	p.clusterCacheOK = false
+	p.clusterMu.Unlock()
+}
+
 // drain best-effort processes jobs already sitting in the buffer at Stop time
 // so a graceful Stop doesn't discard queued work. It never waits for new
 // submissions (the default case returns the instant the buffer is empty) and
 // bails if the helper dies mid-drain — completeness here is best-effort since
 // the next scan re-detects anything skipped.
-func (p *Pipeline) drain(ctx context.Context, d *daemon, jobs <-chan Job) {
+// A worker whose daemon was closed for idling spawns one only when a
+// buffered job is actually there; *d is updated so the caller closes it.
+func (p *Pipeline) drain(ctx context.Context, d **daemon, jobs <-chan Job) {
 	for {
 		select {
 		case j, ok := <-jobs:
-			if !ok || !p.process(ctx, d, j) {
+			if !ok {
+				return
+			}
+			if *d == nil {
+				nd, err := spawnDaemonFn()
+				if err != nil {
+					p.unmarkPending(j)
+					return
+				}
+				*d = nd
+			}
+			if !p.process(ctx, *d, j) {
 				return
 			}
 		default:
@@ -574,6 +658,12 @@ func (p *Pipeline) assignAndPersist(j Job, dets []Detection) (changed bool) {
 			changed = true
 		}
 	}
+	// WriteFacesForPath deleted the unnamed clusters the old faces left
+	// empty (ML-19); mirror it so the cache doesn't keep them (and offer
+	// their stale ids to the next face).
+	p.cachedClusters = slices.DeleteFunc(p.cachedClusters, func(c cache.Cluster) bool {
+		return c.Count == 0 && !c.PersonID.Valid
+	})
 	return changed
 }
 

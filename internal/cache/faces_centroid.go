@@ -5,7 +5,9 @@ import "database/sql"
 // CentroidWithout is the inverse of face.UpdatedCentroid: the running mean of
 // a cluster of size count whose centroid is centroid, after removing the
 // member v. A cluster left empty (count <= 1) keeps its centroid unchanged;
-// with a count of 0 the next face to join replaces it outright.
+// with a count of 0 the next face to join replaces it outright. An unnamed
+// cluster still empty when the removing transaction ends is deleted by
+// reapEmptyClustersTx (ML-19).
 func CentroidWithout(centroid, v []float32, count int) []float32 {
 	if count <= 1 || len(centroid) != len(v) {
 		return centroid
@@ -51,8 +53,10 @@ func (i *Index) FacesForPath(path string) []Face {
 // weighting its cluster's centroid forever, and a re-detection counts it
 // twice. Faces are removed one at a time in id order with the count taken
 // from the faces table, so the arithmetic matches FacesForPath + the
-// pipeline's in-memory CentroidWithout exactly.
-func subtractFacesTx(tx *sql.Tx, paths ...string) error {
+// pipeline's in-memory CentroidWithout exactly. It returns the ids of the
+// clusters it took faces out of, for reapEmptyClustersTx once the caller has
+// deleted (or rewritten) the rows.
+func subtractFacesTx(tx *sql.Tx, paths ...string) ([]int64, error) {
 	type member struct {
 		cluster int64
 		emb     []float32
@@ -62,28 +66,28 @@ func subtractFacesTx(tx *sql.Tx, paths ...string) error {
 		rows, err := tx.Query(
 			"SELECT cluster_id, embedding FROM faces WHERE path = ? AND cluster_id IS NOT NULL ORDER BY id", p)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for rows.Next() {
 			var m member
 			var emb []byte
 			if err := rows.Scan(&m.cluster, &emb); err != nil {
 				rows.Close()
-				return err
+				return nil, err
 			}
 			m.emb = DecodeEmbedding(emb)
 			members = append(members, m)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		if err := rows.Close(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if len(members) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	type state struct {
@@ -104,7 +108,7 @@ func subtractFacesTx(tx *sql.Tx, paths ...string) error {
 				continue // dangling cluster_id: nothing to correct
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
 			st = &state{centroid: DecodeEmbedding(blob), count: n}
 			clusters[m.cluster] = st
@@ -116,6 +120,28 @@ func subtractFacesTx(tx *sql.Tx, paths ...string) error {
 	for _, id := range order {
 		if _, err := tx.Exec("UPDATE face_clusters SET centroid = ? WHERE id = ?",
 			EncodeEmbedding(clusters[id].centroid), id); err != nil {
+			return nil, err
+		}
+	}
+	return order, nil
+}
+
+// reapEmptyClustersTx deletes those of the clusters ids that no face row
+// points at any more (ML-19). Called inside the transaction that removed or
+// rewrote their faces, after the writes, so a re-detection whose new face
+// rejoins the same cluster keeps it. An emptied cluster otherwise stayed
+// forever with its 512 B centroid, loaded by every AllClusters and held by
+// the face pipeline's cache; only Regroup, RestoreFaceScan and MergeClusters
+// used to drop them.
+//
+// A cluster with a person is kept: it is how an unnamed group the user
+// named is remembered, and its centroid is what sends a re-detected or
+// restored face of that person back to the name. Those are few (one per
+// naming), unlike the unnamed ones that churn with every delete.
+func reapEmptyClustersTx(tx *sql.Tx, ids ...int64) error {
+	for _, id := range ids {
+		if _, err := tx.Exec(`DELETE FROM face_clusters WHERE id = ? AND person_id IS NULL
+			AND NOT EXISTS (SELECT 1 FROM faces WHERE cluster_id = ?)`, id, id); err != nil {
 			return err
 		}
 	}

@@ -170,13 +170,22 @@ func TestMutateConcurrentWithWorkers(t *testing.T) {
 		if len(faces) == 0 {
 			continue
 		}
-		if len(c.Centroid) != len(faces[0].Embedding) {
-			t.Errorf("cluster %d centroid dims = %d, want %d", c.ID, len(c.Centroid), len(faces[0].Embedding))
+		// FacesOfCluster drops the embeddings (ML-10): read them per face.
+		embs := make([][]float32, len(faces))
+		for k, fi := range faces {
+			f, ok := idx.Face(fi.ID)
+			if !ok {
+				t.Fatalf("Face(%d) not found", fi.ID)
+			}
+			embs[k] = f.Embedding
+		}
+		if len(c.Centroid) != len(embs[0]) {
+			t.Errorf("cluster %d centroid dims = %d, want %d", c.ID, len(c.Centroid), len(embs[0]))
 			continue
 		}
 		sum := make([]float64, len(c.Centroid))
-		for _, f := range faces {
-			for k, v := range f.Embedding {
+		for _, emb := range embs {
+			for k, v := range emb {
 				sum[k] += float64(v)
 			}
 		}

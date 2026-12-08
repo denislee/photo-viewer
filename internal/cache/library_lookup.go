@@ -76,6 +76,10 @@ func (i *Index) ListMediaDates() ([]DatedEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Deferred so a Scan error (a NULL or mistyped column in a legacy or
+	// hand-edited row) can't leak the rows: an open *sql.Rows pins a pooled
+	// connection and its read snapshot, which stops WAL checkpoints (ML-08).
+	defer rows.Close()
 	var out []DatedEntry
 	for rows.Next() {
 		var e DatedEntry
@@ -94,10 +98,6 @@ func (i *Index) ListMediaDates() ([]DatedEntry, error) {
 		out = append(out, e)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	return out, nil

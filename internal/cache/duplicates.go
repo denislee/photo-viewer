@@ -547,7 +547,8 @@ func (i *Index) RemoveEntry(path string) error {
 	if _, err := tx.Exec("DELETE FROM entries WHERE path = ?", path); err != nil {
 		return err
 	}
-	if err := subtractFacesTx(tx, path); err != nil {
+	touched, err := subtractFacesTx(tx, path)
+	if err != nil {
 		return err
 	}
 	// face_tags are kept on purpose: a delete goes to the trash, and a restore
@@ -556,6 +557,9 @@ func (i *Index) RemoveEntry(path string) error {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM faces WHERE path = ?", path); err != nil {
+		return err
+	}
+	if err := reapEmptyClustersTx(tx, touched...); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -585,7 +589,8 @@ func (i *Index) RemoveEntries(paths []string) error {
 		return err
 	}
 	defer delFaces.Close()
-	if err := subtractFacesTx(tx, paths...); err != nil {
+	touched, err := subtractFacesTx(tx, paths...)
+	if err != nil {
 		return err
 	}
 	delLinks, err := tx.Prepare("DELETE FROM face_tag_links WHERE face_id IN (SELECT id FROM faces WHERE path = ?)")
@@ -597,6 +602,9 @@ func (i *Index) RemoveEntries(paths []string) error {
 		_, _ = delEntry.Exec(p)
 		_, _ = delLinks.Exec(p)
 		_, _ = delFaces.Exec(p)
+	}
+	if err := reapEmptyClustersTx(tx, touched...); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

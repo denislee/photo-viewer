@@ -334,7 +334,7 @@ func TestFacesOfPersonOutlierFirst(t *testing.T) {
 		t.Fatalf("FacesOfPerson returned %d faces, want 3", len(fs))
 	}
 	if fs[0].ID != ids[2] {
-		t.Errorf("first face = %d (emb %.2f), want the vec(0,0.2) face %d", fs[0].ID, fs[0].Embedding[0], ids[2])
+		t.Errorf("first face = %d (dist %.2f), want the vec(0,0.2) face %d", fs[0].ID, fs[0].Dist, ids[2])
 	}
 	if fs[0].Dist <= fs[1].Dist {
 		t.Errorf("first face dist %.4f <= second %.4f, want farthest first", fs[0].Dist, fs[1].Dist)

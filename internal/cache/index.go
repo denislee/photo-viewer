@@ -149,22 +149,56 @@ func addColumn(db *sql.DB, alterSQL string) error {
 // per-version notes in Load.
 const schemaVersion = 11
 
-func Load(dbPath string) (*Index, error) {
+// sqlOpen is sql.Open; a package var so a test can capture the *sql.DB Load
+// opens and check that an early error closes it (ML-20).
+var sqlOpen = sql.Open
+
+// Pool limits (ML-07). Every connection carries its own page cache of up to
+// 64 MB (_cache_size=-64000), so the pool size bounds that C heap:
+//   - maxOpenConns caps how many connections can exist at once. SQLite (WAL)
+//     runs one writer at a time anyway and the app's concurrent readers (UI,
+//     webserver, scan, warm-up, up to 4 face workers) fit well inside it;
+//     database/sql queues a caller past the cap until a connection frees up.
+//     No code path holds a connection (a *sql.Rows or *sql.Tx) while it
+//     waits for a second one, so the cap cannot deadlock; it is kept well
+//     above 2 anyway.
+//   - connMaxIdleTime closes a connection that sat idle that long, handing
+//     its page cache back, so a burst (a rebuild plus a face pass) no longer
+//     pins up to maxOpenConns × 64 MB for the rest of the session. The idle
+//     pool still keeps connections warm between the bursts of one activity.
+//
+// Package vars so a test can shrink them.
+var (
+	maxOpenConns    = min(max(runtime.NumCPU(), 4), 12)
+	connMaxIdleTime = 3 * time.Minute
+)
+
+func Load(dbPath string) (idx *Index, err error) {
 	// Open through pvDriverName so the mmap_size/temp_store PRAGMAs (carried by
 	// its ConnectHook) and the DSN PRAGMAs apply to every pooled connection —
 	// see registerDriver/pvDSN. The former single-connection PRAGMA block only
 	// configured one of the pool's connections.
 	registerDriver()
-	db, err := sql.Open(pvDriverName, pvDSN(dbPath))
+	db, err := sqlOpen(pvDriverName, pvDSN(dbPath))
 	if err != nil {
 		return nil, err
 	}
+	// Every error return below must release the pool (ML-20): err is the named
+	// result, so this one deferred close covers every early return.
+	defer func() {
+		if err != nil {
+			_ = db.Close()
+		}
+	}()
 	// database/sql keeps only 2 idle connections by default, so a burst of
 	// concurrent readers (webserver thumbnails + UI + scan + faces) closes the
 	// extras and reopens them later, each reopen paying the open, a schema
 	// parse, the PRAGMAs, a cold 64 MB page cache and re-prepared statements
-	// (C4-04).
-	db.SetMaxIdleConns(max(runtime.NumCPU(), 4))
+	// (C4-04). The idle ones now expire after connMaxIdleTime, and the pool
+	// is capped at maxOpenConns (ML-07).
+	db.SetMaxOpenConns(maxOpenConns)
+	db.SetMaxIdleConns(maxOpenConns)
+	db.SetConnMaxIdleTime(connMaxIdleTime)
 
 	_, err = db.Exec(`
 		CREATE TABLE IF NOT EXISTS entries (
@@ -292,7 +326,6 @@ func Load(dbPath string) (*Index, error) {
 	// destructive migrations (v1 NULLs quick_hash, v4 deletes the faces).
 	userVersion, err := readUserVersion(db)
 	if err != nil {
-		_ = db.Close()
 		return nil, fmt.Errorf("read schema version: %w", err)
 	}
 	if userVersion < 1 {
@@ -409,7 +442,6 @@ func Load(dbPath string) (*Index, error) {
 	}
 
 	if err := migrateV9(db, userVersion); err != nil {
-		_ = db.Close()
 		return nil, fmt.Errorf("schema v9: %w", err)
 	}
 
@@ -421,7 +453,6 @@ func Load(dbPath string) (*Index, error) {
 			path        TEXT PRIMARY KEY,
 			thumb_mtime INTEGER NOT NULL
 		) WITHOUT ROWID`); err != nil {
-		_ = db.Close()
 		return nil, fmt.Errorf("schema v11: %w", err)
 	}
 
@@ -1085,9 +1116,19 @@ func (i *Index) MovePath(oldPath, newPath string) error {
 	return tx.Commit()
 }
 
-// Clear empties the index in place — every entry, face, and face cluster is
-// deleted in a single transaction (the people and face_tags tables survive) while the database file and connection stay
-// open. This is the "Rebuild index" primitive.
+// Clear empties the index in place — every entry except the favorites is
+// deleted in a single transaction while the database file and connection stay
+// open. The face layer (faces, clusters, people, tags) survives too. This is
+// the "Rebuild index" primitive.
+//
+// Favorites are a column on their entries row, so deleting every row used to
+// drop every favorite on a Rebuild (U-8). Their rows are kept instead, and the
+// rescan's upsert leaves the favorite flag alone: it refreshes size, mtime,
+// type, year and thumb_id like for any row, and NULLs the cached hashes and
+// media_date of a file whose bytes changed. A favorite whose file is gone
+// keeps its row, as an incremental scan would: the Favorites grid hides it
+// (ui.dropMissing) and RelinkMovedFavorites moves the flag when the file
+// turns up under another path.
 //
 // Resetting the live handle (rather than deleting the db file and reopening a
 // fresh *Index) is deliberate: the old file-delete path left the WAL/SHM
@@ -1112,7 +1153,7 @@ func (i *Index) Clear() error {
 		`INSERT INTO face_scan_keep (path, thumb_mtime)
 			SELECT path, face_thumb_mtime FROM entries WHERE face_thumb_mtime IS NOT NULL
 			ON CONFLICT(path) DO UPDATE SET thumb_mtime = excluded.thumb_mtime`,
-		"DELETE FROM entries",
+		"DELETE FROM entries WHERE favorite = 0",
 		// people and face_tags are the durable user layer and are never
 		// cleared either.
 	} {

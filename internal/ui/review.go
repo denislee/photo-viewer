@@ -117,11 +117,21 @@ func (r *ReviewView) Show(t ReviewTarget) {
 	}
 }
 
-// Close hides the overlay.
+// Close hides the overlay and lets go of its face lists (ML-10): a big
+// person's faces and the per-cell clickables stayed pinned until the next
+// Show. Bumping gen makes a load still in flight publish nothing.
 func (r *ReviewView) Close() {
 	r.Open = false
 	r.picker.Close()
 	r.marked = nil
+	r.faces = nil
+	clear(r.clicks)
+	r.clicks = nil
+	r.mu.Lock()
+	r.gen++
+	r.loaded = nil
+	r.loading = false
+	r.mu.Unlock()
 }
 
 // TextInput reports whether a text editor (the person picker) is on top, so

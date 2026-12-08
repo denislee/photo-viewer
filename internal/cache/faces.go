@@ -65,10 +65,15 @@ func DecodeEmbedding(b []byte) []float32 {
 // ran against (entries.face_thumb_mtime) — for paths with and without faces
 // (F5-01). The face pipeline pre-loads this on start so its per-job freshness
 // checks are answered from memory rather than one query per submit.
+//
+// A failed read returns nil, never an empty map: the pipeline treats a nil
+// mirror as "not loaded" and retries on the next check, whereas an empty one
+// would be taken as authoritative and make every photo look stale (U-2).
 func (i *Index) LoadFaceFreshness() map[string]int64 {
 	rows, err := i.db.Query("SELECT path, face_thumb_mtime FROM entries WHERE face_thumb_mtime IS NOT NULL")
 	if err != nil {
-		return map[string]int64{}
+		log.Printf("cache: LoadFaceFreshness: %v", err)
+		return nil
 	}
 	defer rows.Close()
 	out := make(map[string]int64, 1024)
@@ -81,6 +86,7 @@ func (i *Index) LoadFaceFreshness() map[string]int64 {
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("cache: LoadFaceFreshness: %v", err)
+		return nil
 	}
 	return out
 }
@@ -166,7 +172,8 @@ func (i *Index) WriteFacesForPath(path string, thumbMtime int64, ops []FaceOp) (
 	// Take the path's previous faces out of their clusters' centroids before
 	// dropping the rows; the ops' UpdatedCentroid values were computed by the
 	// pipeline against the same corrected base (I-04 6c).
-	if err := subtractFacesTx(tx, path); err != nil {
+	touched, err := subtractFacesTx(tx, path)
+	if err != nil {
 		return nil, err
 	}
 	// The old rows' tag links go with them; linkTagsTx re-attaches the
@@ -199,8 +206,21 @@ func (i *Index) WriteFacesForPath(path string, thumbMtime int64, ops []FaceOp) (
 		// creates the cluster, then points the face at it.
 		if op.ExistingClusterID > 0 {
 			clusterID := op.ExistingClusterID
-			if _, err := updCluster.Exec(EncodeEmbedding(op.UpdatedCentroid), clusterID); err != nil {
+			upd, err := updCluster.Exec(EncodeEmbedding(op.UpdatedCentroid), clusterID)
+			if err != nil {
 				return nil, err
+			}
+			// The caller's cluster cache can name a cluster that is gone: an
+			// emptied one reaped by a delete the cache was not told about
+			// (ML-19). Recreate it under the same id (AUTOINCREMENT never
+			// reuses one), so the face doesn't point at a missing cluster.
+			if n, err := upd.RowsAffected(); err != nil {
+				return nil, err
+			} else if n == 0 {
+				if _, err := tx.Exec("INSERT INTO face_clusters (id, centroid) VALUES (?, ?)",
+					clusterID, EncodeEmbedding(op.UpdatedCentroid)); err != nil {
+					return nil, err
+				}
 			}
 			res, err := ins.Exec(append([]any{
 				f.Path, thumbMtime, f.BBox[0], f.BBox[1], f.BBox[2], f.BBox[3], EncodeEmbedding(f.Embedding), clusterID,
@@ -250,6 +270,10 @@ func (i *Index) WriteFacesForPath(path string, thumbMtime int64, ops []FaceOp) (
 		results[k] = FaceOpResult{FaceID: faceID, ClusterID: clusterID}
 	}
 
+	// Clusters the old faces left empty and no new face rejoined go (ML-19).
+	if err := reapEmptyClustersTx(tx, touched...); err != nil {
+		return nil, err
+	}
 	// Re-attach the path's durable tags to the new rows and re-derive their
 	// identity — this is what keeps names and fixes across re-detection.
 	if err := linkTagsTx(tx, path); err != nil {
@@ -500,7 +524,7 @@ func (i *Index) RestoreFaceScan(complete bool) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if err := subtractFacesTx(tx, gone...); err != nil {
+		if _, err := subtractFacesTx(tx, gone...); err != nil {
 			return 0, err
 		}
 		for _, q := range []string{
