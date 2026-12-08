@@ -3,6 +3,7 @@ package scan
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -151,6 +152,18 @@ func GetMediaInfo(path string) MediaInfo {
 	return info
 }
 
+// exifScanLimit caps how much of a file the goexif fallback may read. goexif
+// ReadAlls a TIFF-family file (most RAWs) before parsing it, so an unbounded
+// read held about twice the whole RAW in memory per call (ML-32). EXIF IFDs
+// sit near the start of every format we index, well inside this prefix; a file
+// whose EXIF lies beyond it falls back to its mtime. A var only for tests.
+var exifScanLimit int64 = 8 << 20
+
+// decodeExifLimited runs goexif over at most exifScanLimit bytes of r.
+func decodeExifLimited(r io.Reader) (*exif.Exif, error) {
+	return exif.Decode(io.LimitReader(r, exifScanLimit))
+}
+
 // goexifInfo reads path with goexif, the fallback GetMediaInfo uses when
 // exiftool itself failed. Nothing has been filled in at that point, so every
 // tag is read unconditionally.
@@ -160,7 +173,7 @@ func goexifInfo(path string) (info MediaInfo, dateFound bool) {
 		return info, false
 	}
 	defer f.Close()
-	x, err := exif.Decode(f)
+	x, err := decodeExifLimited(f)
 	if err != nil {
 		return info, false
 	}
@@ -331,7 +344,7 @@ func readMetadataDate(path string) (time.Time, bool) {
 	}
 	if f, err := openExifFile(path); err == nil {
 		defer f.Close()
-		if x, err := exif.Decode(f); err == nil {
+		if x, err := decodeExifLimited(f); err == nil {
 			if tm, err := x.DateTime(); err == nil {
 				return tm, true
 			}

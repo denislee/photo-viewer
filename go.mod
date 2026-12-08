@@ -6,6 +6,7 @@ require (
 	gioui.org v0.9.0
 	github.com/mattn/go-sqlite3 v1.14.44
 	github.com/rwcarlsen/goexif v0.0.0-20190401172101-9e8deecbddbd
+	go.uber.org/goleak v1.3.0
 	golang.org/x/exp/shiny v0.0.0-20250408133849-7e4ce0ab07d0
 	golang.org/x/image v0.45.0
 	golang.org/x/sys v0.47.0

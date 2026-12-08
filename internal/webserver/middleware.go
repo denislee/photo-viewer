@@ -280,9 +280,113 @@ func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.ResponseWri
 func (g *gzipResponseWriter) Close() error {
 	if g.gz != nil {
 		err := g.gz.Close()
+		// Drop the reference to this response's writer before pooling, so an
+		// idle pooled gzip.Writer does not pin a finished response (ML-29).
+		g.gz.Reset(io.Discard)
 		gzipPool.Put(g.gz)
 		g.gz = nil
 		return err
 	}
 	return nil
 }
+
+// writeStallTimeout is how long one write to a client may block before the
+// connection is dropped (ML-29). The server runs with WriteTimeout 0 so a long
+// video stream is never cut by a total budget; this per-write deadline instead
+// catches a client that stopped reading, which used to keep its goroutine, fd
+// and buffers forever. A var only so tests can shrink it.
+var writeStallTimeout = 60 * time.Second
+
+// stallChunk is the most a single ReadFrom pass sends under one write
+// deadline, so a multi-GB sendfile is re-armed as it progresses instead of
+// being cut writeStallTimeout after it started.
+const stallChunk = 1 << 20
+
+// writeStallDeadline re-arms the connection's write deadline before every
+// write, so a stalled client is disconnected after writeStallTimeout while a
+// steady stream of any length keeps going.
+func writeStallDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := &stallWriter{ResponseWriter: w, rc: http.NewResponseController(w)}
+		// Replace a deadline a previous request on this keep-alive connection
+		// left behind, so nothing the server writes for this one inherits it.
+		sw.arm()
+		next.ServeHTTP(sw, r)
+	})
+}
+
+type stallWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func (w *stallWriter) arm() { _ = w.rc.SetWriteDeadline(time.Now().Add(writeStallTimeout)) }
+
+func (w *stallWriter) WriteHeader(status int) {
+	w.arm()
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *stallWriter) Write(p []byte) (int, error) {
+	w.arm()
+	return w.ResponseWriter.Write(p)
+}
+
+// FlushError lets http.ResponseController (and the gzip middleware's Flush)
+// flush through the wrapper under a fresh deadline.
+func (w *stallWriter) FlushError() error {
+	w.arm()
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// Flush implements http.Flusher for callers that type-assert it.
+func (w *stallWriter) Flush() { _ = w.FlushError() }
+
+// Unwrap exposes the underlying ResponseWriter to http.ResponseController.
+func (w *stallWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// ReadFrom keeps net/http's sendfile fast path (http.ServeContent copies a file
+// with io.CopyN, i.e. ReadFrom(*io.LimitedReader{R: *os.File})) while
+// re-arming the deadline every stallChunk bytes. A LimitedReader is split into
+// single-level LimitedReaders over the same source, the one shape the kernel
+// sendfile path still recognises.
+func (w *stallWriter) ReadFrom(src io.Reader) (int64, error) {
+	rf, ok := w.ResponseWriter.(io.ReaderFrom)
+	if !ok {
+		return io.Copy(writerOnly{w}, src)
+	}
+	inner, remain := src, int64(-1)
+	if lr, ok := src.(*io.LimitedReader); ok {
+		inner, remain = lr.R, lr.N
+	}
+	var total int64
+	for remain != 0 {
+		n := int64(stallChunk)
+		if remain > 0 && remain < n {
+			n = remain
+		}
+		w.arm()
+		written, err := rf.ReadFrom(&io.LimitedReader{R: inner, N: n})
+		total += written
+		if remain > 0 {
+			remain -= written
+		}
+		if err != nil {
+			return total, err
+		}
+		if written < n {
+			break // source exhausted
+		}
+	}
+	if lr, ok := src.(*io.LimitedReader); ok {
+		lr.N = remain
+		if remain < 0 {
+			lr.N = 0
+		}
+	}
+	return total, nil
+}
+
+// writerOnly hides every method but Write, so io.Copy cannot recurse into
+// ReadFrom.
+type writerOnly struct{ io.Writer }

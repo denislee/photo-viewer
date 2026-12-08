@@ -15,6 +15,7 @@ import (
 	"github.com/dns/photo-viewer/internal/cache"
 	"github.com/dns/photo-viewer/internal/cliutil"
 	"github.com/dns/photo-viewer/internal/export"
+	"github.com/dns/photo-viewer/internal/scan"
 )
 
 func main() {
@@ -84,6 +85,10 @@ func main() {
 		JpegQuality: *jpegQ,
 		VideoCRF:    *videoCRF,
 	}, progress)
+	// Export may read metadata through the exiftool daemon pool; ExifTool
+	// daemons are not reaped by our exit, so close them before any os.Exit
+	// below (ML-01).
+	scan.CloseExiftoolPool()
 	// Close (and its PRAGMA optimize) before any exit below: os.Exit skips
 	// defers. Nothing uses the index after Favorites returns.
 	if cerr := idx.Close(); cerr != nil {

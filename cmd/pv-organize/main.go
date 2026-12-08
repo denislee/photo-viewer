@@ -41,6 +41,9 @@ func main() {
 
 	ctx := cliutil.InterruptContext()
 	count, failures := organize(ctx, *srcDir, absDst, *dryRun, scan.ExiftoolPoolSize(), os.Stdout)
+	// Every metadata read is done; ExifTool daemons are not reaped by our exit,
+	// so close them before any os.Exit below (ML-01).
+	scan.CloseExiftoolPool()
 
 	if ctx.Err() != nil {
 		if *dryRun {

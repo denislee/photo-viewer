@@ -193,6 +193,9 @@ func (s *Server) handler(password string) http.Handler {
 	if password != "" {
 		handler = basicAuth(handler, password)
 	}
+	// Drop clients that stop reading (ML-29): the server has no total
+	// WriteTimeout, so a per-write stall deadline is the only bound.
+	handler = writeStallDeadline(handler)
 	// Outermost wrapper so hardening headers (W-11) land on every response,
 	// including the 401/429 that basicAuth returns before the mux is reached.
 	handler = secureHeaders(handler)

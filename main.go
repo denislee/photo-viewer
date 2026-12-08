@@ -11,6 +11,7 @@ import (
 	"gioui.org/unit"
 
 	"github.com/dns/photo-viewer/internal/cache"
+	"github.com/dns/photo-viewer/internal/debugpprof"
 	"github.com/dns/photo-viewer/internal/ui"
 )
 
@@ -18,6 +19,11 @@ func main() {
 	var rootFlag string
 	flag.StringVar(&rootFlag, "root", "", "library root (defaults to the current working directory)")
 	flag.Parse()
+
+	// PV_PPROF=localhost:6060 serves net/http/pprof (ML-34); off by default.
+	if _, err := debugpprof.StartFromEnv(); err != nil {
+		log.Printf("pprof: %v", err)
+	}
 
 	// An explicit --root keeps the cache and index inside that library; the
 	// working-directory default uses this computer's user cache instead.

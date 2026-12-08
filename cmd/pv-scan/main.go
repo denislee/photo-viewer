@@ -14,6 +14,7 @@ import (
 
 	"github.com/dns/photo-viewer/internal/cache"
 	"github.com/dns/photo-viewer/internal/cliutil"
+	"github.com/dns/photo-viewer/internal/debugpprof"
 	"github.com/dns/photo-viewer/internal/format"
 	"github.com/dns/photo-viewer/internal/scan"
 )
@@ -38,6 +39,11 @@ func main() {
 	root := flag.String("root", "", "library root to scan (required)")
 	verbose := flag.Bool("v", false, "print one line per file (debug firehose) instead of periodic progress")
 	flag.Parse()
+
+	// PV_PPROF=localhost:6060 serves net/http/pprof (ML-34); off by default.
+	if _, err := debugpprof.StartFromEnv(); err != nil {
+		log.Printf("pv-scan: pprof: %v", err)
+	}
 
 	absRoot, err := resolveRoot(*root)
 	if err != nil {
@@ -131,6 +137,9 @@ func main() {
 	}
 	close(thumbJobs)
 	wg.Wait()
+	// The RAW preview probe ran through the exiftool daemon pool; ExifTool
+	// daemons are not reaped by our exit, so close them now (ML-01).
+	scan.CloseExiftoolPool()
 	fmt.Println(prog.line())
 
 	if ctx.Err() != nil {

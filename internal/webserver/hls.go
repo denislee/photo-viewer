@@ -224,26 +224,41 @@ func (s *Server) transcodeSegment(ctx context.Context, e cache.Entry, k int, dst
 	}
 	s.hlsInit()
 
-	// Singleflight on the destination path.
-	s.hlsFlightMu.Lock()
-	if ch, ok := s.hlsInflight[dst]; ok {
+	// Singleflight on the destination path. A follower whose leader ends
+	// without a segment loops and takes the lead itself (U-4): the leader may
+	// only have given up because *its* client disconnected, which says nothing
+	// about this client. Each pass either finds the segment, waits out another
+	// leader, or becomes the leader, so the loop ends.
+	var ch, waited chan struct{}
+	for {
+		s.hlsFlightMu.Lock()
+		leader, ok := s.hlsInflight[dst]
+		if !ok {
+			ch = make(chan struct{})
+			s.hlsInflight[dst] = ch
+			s.hlsFlightMu.Unlock()
+			break
+		}
 		s.hlsFlightMu.Unlock()
+		if leader == waited {
+			// A leader deletes its entry before closing the channel, so a
+			// closed channel still registered means a broken leader; fail
+			// rather than spin on it.
+			return fmt.Errorf("hls segment generation failed for %s", e.Path)
+		}
+		waited = leader
 		// Wait for the leader, but not on a dead transcode: if *this* client
 		// has disconnected (Safari seeked away), bail immediately rather than
 		// block on a leader that may itself be a minutes-long transcode.
 		select {
-		case <-ch:
+		case <-leader:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 		if info, err := os.Stat(dst); err == nil && !info.ModTime().Before(e.ModTime) {
 			return nil
 		}
-		return fmt.Errorf("hls segment generation failed for %s", e.Path)
 	}
-	ch := make(chan struct{})
-	s.hlsInflight[dst] = ch
-	s.hlsFlightMu.Unlock()
 	defer func() {
 		s.hlsFlightMu.Lock()
 		delete(s.hlsInflight, dst)
@@ -314,6 +329,7 @@ func (s *Server) transcodeSegment(ctx context.Context, e cache.Entry, k int, dst
 		return err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp) // sweepHLSDir would reap it only after an hour (ML-29)
 		return err
 	}
 	// Each new segment grows the cache; nudge the throttled sweeper so a long

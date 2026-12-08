@@ -1190,7 +1190,7 @@ func makeDisplayJPEG(t *testing.T, w, h int) []byte {
 // exist on disk so /display can serve/render them. It seeds two entries sharing
 // one set of JPEG bytes: small.jpg (a natively-renderable original, under the
 // pass-through threshold) and photo.dng (typed RAW; the JPEG magic makes
-// LoadRAWPreview return the bytes whole, so the rendition needs no exiftool).
+// loadRAWPreview return the bytes whole, so the rendition needs no exiftool).
 func displayFixture(t *testing.T) (ts *httptest.Server, ids map[string]string, jpegBytes []byte, mtime time.Time, cleanup func()) {
 	t.Helper()
 	tmp, err := os.MkdirTemp("", "pv-display-")

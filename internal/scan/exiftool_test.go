@@ -116,54 +116,24 @@ func TestRunExiftoolTimeoutRetiresAndFallsBack(t *testing.T) {
 }
 
 // resetExifPool tears down and forgets the package daemon pool so a test can
-// start from a clean slate. Sequential-test only: it assumes no request is
-// mid-flight (nothing is checked out) when it runs.
+// start from a clean slate.
 func resetExifPool() {
-	exifPoolMu.Lock()
-	old := exifPool
-	exifPool = nil
-	exifPoolMu.Unlock()
+	CloseExiftoolPool()
 	exifFailedAt.Store(0)
-	if old != nil {
-		for {
-			select {
-			case d := <-old:
-				if d != nil {
-					_ = d.close()
-				}
-			default:
-				return
-			}
-		}
-	}
 }
 
-// livePoolDaemons drains the pool and reports how many slots held a live
-// daemon, restoring every slot afterwards. Sequential-test only.
+// livePoolDaemons reports how many live daemons the current pool owns, idle or
+// checked out.
 func livePoolDaemons() int {
 	exifPoolMu.Lock()
-	pool := exifPool
+	p := exifPool
 	exifPoolMu.Unlock()
-	if pool == nil {
+	if p == nil {
 		return 0
 	}
-	var drained []*exiftoolDaemon
-	for i := 0; i < cap(pool); i++ {
-		select {
-		case d := <-pool:
-			drained = append(drained, d)
-		default:
-			i = cap(pool) // pool momentarily short a slot; stop scanning
-		}
-	}
-	live := 0
-	for _, d := range drained {
-		if d != nil {
-			live++
-		}
-		pool <- d
-	}
-	return live
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.live)
 }
 
 // fakeExiftoolDaemonScript is a working stand-in `exiftool`. In -stay_open mode
