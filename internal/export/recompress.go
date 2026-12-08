@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dns/photo-viewer/internal/imgorient"
 	"github.com/dns/photo-viewer/internal/scan"
@@ -97,6 +98,13 @@ func recompressImage(ctx context.Context, src, dst string, maxEdge, quality int)
 		return err
 	}
 	img, err := thumb.DecodeFit(ctx, data, maxEdge)
+	if errors.Is(err, thumb.ErrTooLarge) && haveFfmpeg() {
+		// Beyond the in-process decode budget (ML-04): ffmpeg scales while it
+		// decodes, in its own process, so a 100 MP TIFF never becomes a
+		// gigabyte of RGBA64 plus resampler scratch in ours. (data is dead from
+		// here on, so the GC can already reclaim the source bytes.)
+		return recompressImageViaFfmpeg(ctx, src, dst, maxEdge, quality, info.ModTime())
+	}
 	if err != nil {
 		return err
 	}
@@ -148,6 +156,21 @@ func recompressImage(ctx context.Context, src, dst string, maxEdge, quality int)
 	return nil
 }
 
+// recompressImageViaFfmpeg is recompressImage's path for an image beyond the
+// in-process decode budget: one ffmpeg pass decodes, fits the long edge to
+// maxEdge and writes the JPEG, durably, then stamps the source's mtime.
+func recompressImageViaFfmpeg(ctx context.Context, src, dst string, maxEdge, quality int, mtime time.Time) error {
+	tmp := dst + ".tmp.jpg"
+	if err := runHEICRecompress(ctx, src, tmp, []string{"-vf", heicScaleFilter(maxEdge)}, quality); err != nil {
+		return err
+	}
+	if err := publishTemp(tmp, dst); err != nil {
+		return err
+	}
+	_ = os.Chtimes(dst, mtime, mtime)
+	return nil
+}
+
 // recompressHEIC re-encodes a HEIF source to a downscaled JPEG at dst.
 //
 // It prefers a SINGLE ffmpeg pass (decode HEIC → scale → JPEG-encode in one
@@ -189,17 +212,21 @@ func recompressHEIC(ctx context.Context, src, dst string, maxEdge, quality int) 
 		return errors.New("recompress HEIC: no HEIC decoder available")
 	}
 
-	tmpFull, err := os.CreateTemp("", "pv-export-*.jpg")
+	// A directory, not a file: for a multi-image HEIC (burst, stack, HDR pair)
+	// heif-convert writes <stem>-1.jpg, <stem>-2.jpg … and never the requested
+	// name, so removing only that name left full-resolution JPEGs in $TMPDIR
+	// forever (ML-21). thumb.HEICToJPEG picks whichever JPEG it produced, as
+	// the thumbnail path does; ffmpeg already had its turn above.
+	tmpDir, err := os.MkdirTemp("", "pv-export-heic-")
 	if err != nil {
 		return err
 	}
-	tmpFull.Close()
-	defer os.Remove(tmpFull.Name())
-
-	if _, err := tools.Run(ctx, nil, "heif-convert", "-q", "95", src, tmpFull.Name()); err != nil {
+	defer os.RemoveAll(tmpDir)
+	jpg, err := thumb.HEICToJPEG(ctx, src, tmpDir, true)
+	if err != nil {
 		return err
 	}
-	if err := recompressImage(ctx, tmpFull.Name(), dst, maxEdge, quality); err != nil {
+	if err := recompressImage(ctx, jpg, dst, maxEdge, quality); err != nil {
 		return err
 	}
 	// Override the intermediate-temp mtime recompressImage stamped with the

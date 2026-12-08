@@ -126,6 +126,14 @@ func decodeFit(data []byte, fit func(w, h int) (minW, minH int)) (*image.RGBA, C
 		return nil, cfg, err
 	}
 	cfg = Config{Width: w, Height: ht}
+	// Refuse a decompression bomb from its header alone (ML-04), and arm
+	// libjpeg-turbo's own limit as a backstop for the decompress call.
+	if int64(w)*int64(ht) > maxSrcPixels {
+		return nil, cfg, fmt.Errorf("%w: %dx%d JPEG", ErrTooLarge, w, ht)
+	}
+	if C.tj3Set(h, C.TJPARAM_MAXPIXELS, C.int(maxSrcPixels)) != 0 {
+		return nil, cfg, tjError(h, "max pixels")
+	}
 	// libjpeg-turbo can't convert CMYK/YCCK to RGB; let image/jpeg handle it.
 	if cs := C.tj3Get(h, C.TJPARAM_COLORSPACE); cs == C.TJCS_CMYK || cs == C.TJCS_YCCK {
 		return nil, cfg, errors.New("jpegturbo: CMYK JPEG")
@@ -135,6 +143,10 @@ func decodeFit(data []byte, fit func(w, h int) (minW, minH int)) (*image.RGBA, C
 		minW, minH = fit(w, ht)
 	}
 	num, denom := pickScale(scalingFactors(), w, ht, minW, minH)
+	num, denom, ok := budgetScale(scalingFactors(), w, ht, num, denom, maxOutPixels)
+	if !ok {
+		return nil, cfg, fmt.Errorf("%w: %dx%d JPEG", ErrTooLarge, w, ht)
+	}
 	sf := C.tjscalingfactor{num: C.int(num), denom: C.int(denom)}
 	if C.tj3SetScalingFactor(h, sf) != 0 {
 		return nil, cfg, tjError(h, "scaling factor")

@@ -46,6 +46,9 @@ const DisplaySize = 2048
 // DisplayDir is the cache subdirectory of the DisplaySize tier.
 const DisplayDir = "display"
 
+// FacesDir is the cache subdirectory of the face-crop avatars (face.ThumbPath).
+const FacesDir = "faces"
+
 // thumbGenTimeout bounds a single thumbnail generation. Each of the four
 // thumbnailers shells out under exec.CommandContext, but nothing ever fed
 // them a deadline — so a hung ffmpeg/exiftool/heif-convert would block its
@@ -55,7 +58,18 @@ const DisplayDir = "display"
 // thumbnails until restart" failure mode. Arming the ctx here is what
 // actually fires the thumbnailers' kill paths; a timeout then unwinds
 // exactly like any other generation failure.
-const thumbGenTimeout = 30 * time.Second
+//
+// The deadline is armed only once the work holds its semaphore slot (genCtx):
+// started before the prioSem wait, a generation queued behind a busy pool
+// began with an expired context, failed, and was memoized as failed for
+// failMemoTTL (U-1). A var so tests can shorten it.
+var thumbGenTimeout = 30 * time.Second
+
+// genCtx returns a context bounded by thumbGenTimeout. Call it after acquiring
+// the semaphore slot the work runs under, never before.
+func genCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), thumbGenTimeout)
+}
 
 // staleTmpMaxAge bounds how long a half-written "*.tmp" rendition may linger in
 // a shard directory before a startup sweep reclaims it. Path() writes each
@@ -190,6 +204,12 @@ func newStore(cacheDir, subdir string, size int, cpuSem, extSem *prioSem, fam *f
 	// goroutine at init). Targets this store's own root, so a display store
 	// gets swept alongside the thumb store (W-03) for free.
 	go sweepStaleTmp(d, staleTmpMaxAge, time.Now())
+	if fam == nil {
+		// A root store also sweeps the face-crop cache next to it, which has
+		// no store of its own but writes its crops the same temp-and-rename
+		// way (ML-31).
+		go sweepStaleTmp(filepath.Join(cacheDir, FacesDir), staleTmpMaxAge, time.Now())
+	}
 	s := &ThumbStore{
 		dir:      d,
 		size:     size,
@@ -402,16 +422,18 @@ func (s *ThumbStore) PathInfo(e Entry, prio Prio) (string, os.FileInfo, error) {
 	s.waitLargerInflight(e.ThumbID)
 
 	fromSource := false
-	err := s.writeRendition(e, dst, true, func(ctx context.Context, tmp string) error {
+	err := s.writeRendition(e, dst, true, func(tmp string) error {
 		// A larger rendition that fails to decode (truncated by a crash) is
 		// no reason to fail: go back to the source.
-		if src := s.largerFresh(e); src != "" && s.derive(ctx, src, tmp, prio) == nil {
+		if src := s.largerFresh(e); src != "" && s.derive(src, tmp, prio) == nil {
 			return nil
 		}
 		fromSource = true
 		sem := s.semFor(e.Type)
 		sem.acquire(prio)
 		defer sem.release()
+		ctx, cancel := genCtx()
+		defer cancel()
 		return s.generate(ctx, e, tmp)
 	})
 	if err != nil {
@@ -439,8 +461,9 @@ func (s *ThumbStore) endFlight(id string, ch chan struct{}) {
 
 // writeRendition runs gen into a unique temp file next to dst, stamps it with
 // e's mtime and renames it into place. With memo, a gen failure is memoized
-// (memoFail). The caller holds dst's singleflight.
-func (s *ThumbStore) writeRendition(e Entry, dst string, memo bool, gen func(ctx context.Context, tmp string) error) error {
+// (memoFail). The caller holds dst's singleflight. gen bounds its own work
+// with genCtx once it holds its semaphore slot (U-1).
+func (s *ThumbStore) writeRendition(e Entry, dst string, memo bool, gen func(tmp string) error) error {
 	// Unique temp name. The GUI and pv-scan share this cache directory, so a
 	// fixed "<id>.jpg.tmp" would collide across processes and let one truncate
 	// the other's half-written thumb; os.CreateTemp gives each writer its own.
@@ -461,15 +484,12 @@ func (s *ThumbStore) writeRendition(e Entry, dst string, memo bool, gen func(ctx
 	tmp := tmpf.Name()
 	tmpf.Close()
 
-	// Bound generation so a wedged decoder can't hold the semaphore slot (or
-	// the singleflight channel) forever. On timeout gen returns the context
-	// error just like any other failure: the caller's deferred endFlight still
-	// fires, releasing followers, and the caller falls back to a placeholder —
-	// never a hang.
-	ctx, cancel := context.WithTimeout(context.Background(), thumbGenTimeout)
-	err = gen(ctx, tmp)
-	cancel()
-	if err != nil {
+	// gen bounds its work with genCtx so a wedged decoder can't hold the
+	// semaphore slot (or the singleflight channel) forever. On timeout gen
+	// returns the context error just like any other failure: the caller's
+	// deferred endFlight still fires, releasing followers, and the caller
+	// falls back to a placeholder — never a hang.
+	if err = gen(tmp); err != nil {
 		os.Remove(tmp)
 		if memo {
 			s.memoFail(e, err)
@@ -553,14 +573,19 @@ func (s *ThumbStore) largerFresh(e Entry) string {
 
 // derive writes this store's rendition into dst from a larger rendition file
 // src: a DCT-scaled decode plus FitEncode, under the CPU semaphore. src is
-// already upright, so no orientation step.
-func (s *ThumbStore) derive(ctx context.Context, src, dst string, prio Prio) error {
+// already upright, so no orientation step. The read and the decode each get
+// their own thumbGenTimeout, the decode's armed only once it holds its slot.
+func (s *ThumbStore) derive(src, dst string, prio Prio) error {
+	ctx, cancel := genCtx()
 	data, err := thumb.ReadFile(ctx, src)
+	cancel()
 	if err != nil {
 		return err
 	}
 	s.cpuSem.acquire(prio)
 	defer s.cpuSem.release()
+	ctx, cancel = genCtx()
+	defer cancel()
 	return thumb.Derive(ctx, data, dst, s.size)
 }
 
@@ -599,8 +624,8 @@ func (s *ThumbStore) fanOut(e Entry, src string, prio Prio) {
 	}
 	// Not memoized: a failed derive says nothing about the source, and the
 	// base tier's own Path must still be free to generate from it.
-	_ = base.writeRendition(e, dst, false, func(ctx context.Context, tmp string) error {
-		return base.derive(ctx, src, tmp, prio)
+	_ = base.writeRendition(e, dst, false, func(tmp string) error {
+		return base.derive(src, tmp, prio)
 	})
 }
 

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/dns/photo-viewer/internal/leakcheck"
+	"github.com/dns/photo-viewer/internal/scan"
 	"github.com/dns/photo-viewer/internal/tools"
 )
 
@@ -227,11 +229,14 @@ func TestHEICThumbStreamShapeCheck(t *testing.T) {
 	}
 }
 
-// TestMain removes the shared HEIF fixtures after the package's tests.
+// TestMain removes the shared HEIF fixtures after the package's tests, closes
+// the exiftool daemon pool the RAW tests used (ML-01) and checks for leaked
+// goroutines (ML-34).
 func TestMain(m *testing.M) {
-	code := m.Run()
-	if heifFiles != nil {
-		os.RemoveAll(filepath.Dir(heifFiles["grid"]))
-	}
-	os.Exit(code)
+	leakcheck.Main(m, func() {
+		if heifFiles != nil {
+			os.RemoveAll(filepath.Dir(heifFiles["grid"]))
+		}
+		scan.CloseExiftoolPool()
+	}, leakcheck.ExiftoolSpawner())
 }

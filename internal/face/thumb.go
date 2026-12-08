@@ -80,7 +80,7 @@ var decodeSourceHook func(srcThumb string)
 // cache.FaceCropKey), using the same first-2-hex-char sharding as
 // cache.ThumbStore.
 func ThumbPath(cacheDir, key string) string {
-	return filepath.Join(cacheDir, "faces", key[:2], key+".jpg")
+	return filepath.Join(cacheDir, cache.FacesDir, key[:2], key+".jpg")
 }
 
 // EnsureThumbs materializes the face crops for every entry in faces, decoding
@@ -190,11 +190,14 @@ func writeCrop(dst string, src image.Image, c FaceCrop) error {
 	scaled := image.NewRGBA(image.Rect(0, 0, tw, th))
 	draw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), src, rect, draw.Src, nil)
 
-	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	// A unique temp per writer (ML-31): two builders of one crop (the GUI and
+	// the web server) no longer share a fixed dst+".tmp", and the ".tmp" suffix
+	// lets the cache's startup sweep reclaim one a crash strands here.
+	out, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+"-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	if err := jpeg.Encode(out, scaled, &jpeg.Options{Quality: 82}); err != nil {
 		out.Close()
 		os.Remove(tmp)

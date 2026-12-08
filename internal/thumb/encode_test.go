@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"math/rand"
+	"runtime"
 	"testing"
 
 	"golang.org/x/image/draw"
@@ -140,18 +141,56 @@ func TestScaleCatmullRomFlatStaysExact(t *testing.T) {
 	}
 }
 
-// TestScaleCatmullRomNonRGBAExact covers the fallback: a non-RGBA source still
-// goes through x/image/draw and matches it exactly.
+// TestScaleCatmullRomNonRGBAExact covers the fallback: a non-RGBA source at a
+// large downscale (sw ≥ 8·dw, where x/image's dw×sh scratch is the smaller
+// peak) still goes through x/image/draw and matches it exactly.
 func TestScaleCatmullRomNonRGBAExact(t *testing.T) {
+	rgba := randomRGBA(3, 1200, 200)
+	src := image.NewNRGBA(rgba.Rect)
+	copy(src.Pix, rgba.Pix)
+	want := image.NewRGBA(image.Rect(0, 0, 150, 25))
+	draw.CatmullRom.Scale(want, want.Rect, src, src.Bounds(), draw.Src, nil)
+	got := image.NewRGBA(want.Rect)
+	ScaleCatmullRom(got, got.Rect, src, src.Bounds())
+	if !bytes.Equal(got.Pix, want.Pix) {
+		t.Fatal("non-RGBA ScaleCatmullRom differs from draw.CatmullRom.Scale")
+	}
+}
+
+// TestScaleCatmullRomNonRGBAConverted covers ML-04: a non-RGBA source at a
+// modest downscale (sw < 8·dw) is converted to RGBA and takes the fixed-point
+// resampler, which matches x/image/draw within ±1 per channel.
+func TestScaleCatmullRomNonRGBAConverted(t *testing.T) {
 	rgba := randomRGBA(3, 300, 200)
+	for i := 3; i < len(rgba.Pix); i += 4 {
+		rgba.Pix[i] = 0xff // opaque: NRGBA and RGBA then mean the same pixels
+	}
 	src := image.NewNRGBA(rgba.Rect)
 	copy(src.Pix, rgba.Pix)
 	want := image.NewRGBA(image.Rect(0, 0, 150, 100))
 	draw.CatmullRom.Scale(want, want.Rect, src, src.Bounds(), draw.Src, nil)
 	got := image.NewRGBA(want.Rect)
 	ScaleCatmullRom(got, got.Rect, src, src.Bounds())
-	if !bytes.Equal(got.Pix, want.Pix) {
-		t.Fatal("non-RGBA ScaleCatmullRom differs from draw.CatmullRom.Scale")
+	if d := maxChannelDiff(got, want); d > 1 {
+		t.Fatalf("converted non-RGBA: max channel diff %d, want ≤ 1", d)
+	}
+}
+
+// TestScaleCatmullRomNonRGBAPeak pins ML-04's peak: scaling a non-RGBA source
+// to a display-sized output must not allocate x/image/draw's dw×sh float64
+// plane (32 bytes per sample, 48 MB here); converting the source costs 4 bytes
+// per source pixel (12 MB).
+func TestScaleCatmullRomNonRGBAPeak(t *testing.T) {
+	const sw, sh, dw, dh = 2000, 1500, 1000, 750
+	src := image.NewNRGBA(image.Rect(0, 0, sw, sh))
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	ScaleCatmullRom(dst, dst.Rect, src, src.Bounds())
+	runtime.ReadMemStats(&after)
+	alloc := after.TotalAlloc - before.TotalAlloc
+	if plane := uint64(dw * sh * 32); alloc >= plane {
+		t.Fatalf("ScaleCatmullRom(NRGBA %dx%d → %dx%d) allocated %d MB, the x/image scratch plane is %d MB", sw, sh, dw, dh, alloc>>20, plane>>20)
 	}
 }
 

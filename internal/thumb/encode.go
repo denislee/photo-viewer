@@ -2,6 +2,7 @@ package thumb
 
 import (
 	"image"
+	stddraw "image/draw"
 	"image/jpeg"
 	"io"
 	"sync"
@@ -53,6 +54,19 @@ var (
 func ScaleCatmullRom(dst *image.RGBA, dr image.Rectangle, src image.Image, sr image.Rectangle) {
 	if rgba, ok := src.(*image.RGBA); ok && sr.In(rgba.Rect) && dr.In(dst.Rect) {
 		resampleRGBA(dst, dr, rgba, sr)
+		return
+	}
+	// x/image/draw's scaler keeps a dw×sh plane of [4]float64 (32 bytes per
+	// sample), the fixed-point resampler one row. Converting the source region
+	// to RGBA first costs 4 bytes per source pixel, so it is the smaller peak
+	// whenever sw < 8·dw — every display rendition and export of a non-RGBA
+	// source (PNG, TIFF, a CMYK or non-turbo JPEG), where the draw scratch of
+	// a 100 MP source at 2048 px is ~570 MB (ML-04). A large downscale (a 256 px
+	// thumbnail) keeps the draw path, whose plane is then the smaller one.
+	if dr.In(dst.Rect) && sr.In(src.Bounds()) && sr.Dx() < 8*dr.Dx() && !sr.Empty() {
+		rgba := image.NewRGBA(image.Rect(0, 0, sr.Dx(), sr.Dy()))
+		stddraw.Draw(rgba, rgba.Rect, src, sr.Min, stddraw.Src)
+		resampleRGBA(dst, dr, rgba, rgba.Rect)
 		return
 	}
 	key := scalerKey{dw: dr.Dx(), dh: dr.Dy(), sw: sr.Dx(), sh: sr.Dy()}

@@ -1,6 +1,7 @@
 package thumb
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
 
+	"github.com/dns/photo-viewer/internal/fsutil"
 	"github.com/dns/photo-viewer/internal/imgfit"
 	"github.com/dns/photo-viewer/internal/imgorient"
 	"github.com/dns/photo-viewer/internal/jpegturbo"
@@ -62,8 +64,10 @@ func Image(ctx context.Context, src, dst string, size int) error {
 			}
 		}
 	}
+	ffmpegTried := false
 	if info, err := os.Stat(src); err == nil && info.Size() >= imageFfmpegThreshold {
 		if haveFfmpeg() {
+			ffmpegTried = true
 			if err := imageViaFfmpeg(ctx, src, dst, size); err == nil {
 				return nil
 			}
@@ -71,13 +75,34 @@ func Image(ctx context.Context, src, dst string, size int) error {
 			// it can't read); the in-process path is more permissive.
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	img, _, err := image.Decode(in)
+	// Read the header first and refuse a decode beyond the pixel budget
+	// (ML-04): a small PNG declaring 50000×50000 would otherwise ask for 10 GB.
+	// ffmpeg scales while decoding, in its own process, so it gets the file if
+	// it has not refused it already.
+	if err := checkDecodeBudget(bufio.NewReader(in)); err != nil {
+		if !ffmpegTried && haveFfmpeg() {
+			if ferr := imageViaFfmpeg(ctx, src, dst, size); ferr == nil {
+				return nil
+			}
+		}
+		return err
+	}
+	if _, err := in.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	img, _, err := image.Decode(fsutil.NewContextReader(ctx, bufio.NewReader(in)))
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		return err
 	}
 	// Go's image decoders ignore the EXIF Orientation tag (and jpeg.Encode
@@ -181,12 +206,47 @@ func imageBytesViaFfmpeg(ctx context.Context, data []byte, dst string, size int)
 	return runFfmpegThumb(ctx, dst, size, bytes.NewReader(data), "-f", "image2pipe", "-i", "pipe:0")
 }
 
-// rgbaPool recycles the destination RGBA used by FitEncode. The thumbnail
-// size is fixed at the package level (cache.ThumbSize) so essentially every
-// buffer is reusable as-is; the slice length is reset before scaling and
-// the original capacity preserved when returning to the pool.
-var rgbaPool = sync.Pool{
-	New: func() any { return &image.RGBA{} },
+// rgbaClasses are the pooled destination-buffer sizes of FitEncode, in bytes:
+// the 256 px and 512 px grid tiers and the 2048 px display tier (cache
+// ThumbSize, the 512 tier, DisplaySize). Each class has its own pool and
+// every buffer in it has exactly the class's capacity, so a display-sized
+// buffer is never handed to a 256 px thumbnail: one shared pool used to drift
+// to the largest size ever requested (an export at Max edge 4096 is 64 MB)
+// and keep a dozen of those for 256 KB jobs (ML-05). Larger requests (export
+// at a big Max edge) are allocated per call and left to the GC.
+var rgbaClasses = [...]int{4 * 256 * 256, 4 * 512 * 512, 4 * 2048 * 2048}
+
+var rgbaPools [len(rgbaClasses)]sync.Pool
+
+// getRGBA returns an RGBA of tw×th from the smallest size class that holds it,
+// or a fresh one when it is larger than every class. Its Pix is not zeroed.
+func getRGBA(tw, th int) *image.RGBA {
+	needed := 4 * tw * th
+	for i, c := range rgbaClasses {
+		if needed > c {
+			continue
+		}
+		img, _ := rgbaPools[i].Get().(*image.RGBA)
+		if img == nil {
+			img = &image.RGBA{Pix: make([]uint8, c)}
+		}
+		img.Pix = img.Pix[:needed]
+		img.Stride = 4 * tw
+		img.Rect = image.Rect(0, 0, tw, th)
+		return img
+	}
+	return image.NewRGBA(image.Rect(0, 0, tw, th))
+}
+
+// putRGBA returns img to the pool of its size class. A buffer whose capacity
+// is not exactly a class's (an oversize one-off) is dropped.
+func putRGBA(img *image.RGBA) {
+	for i, c := range rgbaClasses {
+		if cap(img.Pix) == c {
+			rgbaPools[i].Put(img)
+			return
+		}
+	}
 }
 
 // FitEncode resamples src to fit within maxEdge×maxEdge, bakes in the given
@@ -199,17 +259,8 @@ func FitEncode(w io.Writer, src image.Image, maxEdge, orientation, quality int) 
 	b := src.Bounds()
 	w0, h0 := b.Dx(), b.Dy()
 	tw, th := imgfit.Within(w0, h0, maxEdge)
-	thumb := rgbaPool.Get().(*image.RGBA)
-	defer rgbaPool.Put(thumb)
-
-	needed := 4 * tw * th
-	if cap(thumb.Pix) < needed {
-		thumb.Pix = make([]uint8, needed)
-	} else {
-		thumb.Pix = thumb.Pix[:needed]
-	}
-	thumb.Stride = 4 * tw
-	thumb.Rect = image.Rect(0, 0, tw, th)
+	thumb := getRGBA(tw, th)
+	defer putRGBA(thumb)
 	// draw.Src overwrites every destination pixel, so reusing the buffer
 	// without zeroing is safe. CatmullRom (a 4×4 cubic kernel) is used over
 	// ApproxBiLinear because bilinear aliases badly at the large downscale

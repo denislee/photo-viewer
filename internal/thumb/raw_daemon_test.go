@@ -149,10 +149,10 @@ func TestExtractEmbeddedMatchesOneShot(t *testing.T) {
 	}
 }
 
-// TestLoadRAWPreviewOrientationFromProbe checks that the preview probe reports
+// TestRAWPreviewOrientationFromProbe checks that the preview probe reports
 // both the embedded preview and the RAW's Orientation, so loadRAWPreview
 // returns the right orientation without a second open of the file.
-func TestLoadRAWPreviewOrientationFromProbe(t *testing.T) {
+func TestRAWPreviewOrientationFromProbe(t *testing.T) {
 	requireRAWDaemonTools(t)
 	src := rawDaemonFixture(t)
 

@@ -298,6 +298,16 @@ func readPreviewRange(src string, r previewRange) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	// A RAW truncated by an interrupted copy still carries the preview's
+	// offset and length in its header: check them against the real size
+	// before allocating up to maxPreviewBytes for a read that must fail (ML-23).
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if r.start < 0 || r.start > info.Size() || r.length > info.Size()-r.start {
+		return nil, errBadPreviewRange
+	}
 	b := make([]byte, r.length)
 	if _, err := f.ReadAt(b, r.start); err != nil {
 		return nil, errBadPreviewRange

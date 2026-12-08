@@ -3,6 +3,8 @@ package thumb
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"image"
 	"io"
 	"os"
@@ -24,10 +26,40 @@ func DecodeScaled(ctx context.Context, data []byte, minW, minH int) (image.Image
 	return img, err
 }
 
+// ErrTooLarge is returned instead of decoding an image beyond the decode pixel
+// budget (MaxDecodePixels; ML-04). Callers fall back to a smaller rendition
+// or to ffmpeg, which scales while decoding in its own process.
+var ErrTooLarge = jpegturbo.ErrTooLarge
+
+// MaxDecodePixels is the largest image (in pixels) any in-process decode may
+// produce: a 100 MP PNG is 400 MB once decoded, and a small file declaring
+// 50000×50000 would ask for 10 GB.
+const MaxDecodePixels = jpegturbo.MaxPixels
+
+// maxDecodePixels is the budget checkDecodeBudget enforces; a var so tests
+// can lower it.
+var maxDecodePixels = int64(MaxDecodePixels)
+
+// checkDecodeBudget reads only the image header from r and returns
+// ErrTooLarge when a full decode would exceed the pixel budget. An unreadable
+// header is not this check's business: the decode that follows reports it.
+func checkDecodeBudget(r io.Reader) error {
+	c, format, err := image.DecodeConfig(r)
+	if err != nil {
+		return nil
+	}
+	if int64(c.Width)*int64(c.Height) > maxDecodePixels {
+		return fmt.Errorf("%w: %dx%d %s", ErrTooLarge, c.Width, c.Height, format)
+	}
+	return nil
+}
+
 // DecodeFitFunc is DecodeScaled with the DCT minimum chosen by fit from the
 // JPEG's stored size, in one header parse (jpegturbo.DecodeFit). cfg is the
 // stored size whenever the JPEG header could be read (also when libjpeg-turbo
-// then failed and image.Decode took over), zero otherwise.
+// then failed and image.Decode took over), zero otherwise. An image beyond
+// the decode pixel budget returns ErrTooLarge without being decoded (ML-04);
+// a JPEG within it is DCT-scaled to fit it instead.
 func DecodeFitFunc(ctx context.Context, data []byte, fit func(w, h int) (minW, minH int)) (image.Image, jpegturbo.Config, error) {
 	var cfg jpegturbo.Config
 	if jpegturbo.Available() && jpegturbo.IsJPEG(data) {
@@ -36,6 +68,12 @@ func DecodeFitFunc(ctx context.Context, data []byte, fit func(w, h int) (minW, m
 			return img, c, nil
 		}
 		cfg = c
+		if errors.Is(err, ErrTooLarge) {
+			return nil, cfg, err
+		}
+	}
+	if err := checkDecodeBudget(bytes.NewReader(data)); err != nil {
+		return nil, cfg, err
 	}
 	img, _, err := image.Decode(fsutil.NewContextReader(ctx, bytes.NewReader(data)))
 	if err != nil {
