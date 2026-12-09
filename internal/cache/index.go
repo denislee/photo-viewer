@@ -1284,7 +1284,7 @@ func (i *Index) Vacuum() (err error) {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }() // db.Close above reports a real failure
 	for _, q := range []string{
 		"PRAGMA temp_store = FILE",
 		"PRAGMA cache_size = -2000",
