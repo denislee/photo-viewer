@@ -348,8 +348,29 @@ func (d *daemon) Detect(ctx context.Context, imagePath string) ([]Detection, err
 	}
 }
 
-// Close signals EOF to the daemon and reaps the child. Safe to call once.
+// daemonCloseTimeout bounds how long Close waits for the helper to exit on
+// EOF before killing it (ML-58).
+const daemonCloseTimeout = 3 * time.Second
+
+// Close signals EOF to the daemon and reaps the child. A helper that does
+// not exit on EOF within daemonCloseTimeout (stuck in a C extension) is
+// killed, so an idle close, a respawn or Stop never parks on Wait (ML-58;
+// mirrors exiftoolDaemon.close). Safe to call once.
 func (d *daemon) Close() {
 	_ = d.stdin.Close()
-	_ = d.cmd.Wait()
+	done := make(chan struct{})
+	go func() {
+		_ = d.cmd.Wait()
+		close(done)
+	}()
+	t := time.NewTimer(daemonCloseTimeout)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+		if d.cmd.Process != nil {
+			_ = d.cmd.Process.Kill()
+		}
+		<-done
+	}
 }

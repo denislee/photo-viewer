@@ -2,6 +2,7 @@ package face
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -98,21 +99,24 @@ func TestAssignAndPersistClustersAndReleasesLock(t *testing.T) {
 // fails spawnDaemon (helper absent) and exits, driving liveWorkers to 0, after
 // which SubmitBlocking must return false instead of blocking.
 func TestSubmitBlockingDoesNotHangWithoutHelper(t *testing.T) {
-	if Available() {
-		t.Skip("pv-face-detect is installed; this test needs the no-consumer path")
-	}
+	failSpawns(t)
 	p := NewPipeline(testIndex(t), nil)
 	p.enabled.Store(true) // pretend the helper works so Start spawns workers
 	p.Start(context.Background())
 	defer p.Stop()
 
-	// Wait for all workers to fail spawnDaemon and exit (liveWorkers -> 0).
-	deadline := time.Now().Add(3 * time.Second)
-	for p.liveWorkers.Load() > 0 {
+	// Daemons spawn lazily (ML-42), so feed jobs until every worker has hit
+	// the failed-spawn cap and exited (liveWorkers -> 0).
+	deadline := time.Now().Add(5 * time.Second)
+	for i := 0; p.liveWorkers.Load() > 0; i++ {
 		if time.Now().After(deadline) {
 			t.Fatal("workers did not exit after failing to spawn the helper")
 		}
-		time.Sleep(2 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		j := photoJob()
+		j.Entry.Path = fmt.Sprintf("/x%d.jpg", i)
+		p.SubmitBlocking(ctx, j)
+		cancel()
 	}
 
 	done := make(chan bool, 1)

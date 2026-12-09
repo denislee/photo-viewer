@@ -33,6 +33,8 @@ const (
 	// maxDaemonRespawns caps how many times a worker will restart a crashing
 	// helper before giving up, so a permanently-broken install (e.g. a dlib
 	// segfault on every thumb) degrades loudly instead of spin-restarting.
+	// It also caps consecutive failed spawns (with spawnRetryBackoff between
+	// them) before a worker gives up.
 	maxDaemonRespawns = 3
 )
 
@@ -47,6 +49,19 @@ var daemonIdleTimeout = 60 * time.Second
 // spawnDaemonFn starts a helper daemon; a var so tests can count spawns
 // and substitute a stand-in process.
 var spawnDaemonFn = spawnDaemon
+
+// spawnRetryBackoff is how long a worker whose daemon failed to spawn stops
+// taking jobs before it tries again on the next one (B-1): the venv being
+// rebuilt by `make face-deps`, a Python upgrade or EMFILE is usually
+// transient. After maxDaemonRespawns consecutive failures the worker gives
+// up; Start rebuilds a pool whose workers all gave up. A var so tests can
+// shorten it.
+var spawnRetryBackoff = 30 * time.Second
+
+// freshnessRetryBackoff is how long a failed bulk load of the freshness
+// mirror is not retried (B-12): on a persistent DB error every Submit would
+// otherwise re-run the full-table query under the freshness write lock.
+const freshnessRetryBackoff = 10 * time.Second
 
 // Job is one unit of face work.
 type Job struct {
@@ -110,6 +125,17 @@ type Pipeline struct {
 	// scan), would otherwise queue them a second time and detect twice.
 	// Reset by Start, since jobs left in an old queue are never processed.
 	pending map[string]int64
+	// freshLoadFailed is when the last bulk load of the mirror failed
+	// (zero if none), guarded by freshnessMu (B-12).
+	freshLoadFailed time.Time
+
+	// The pipeline-level idle release (ML-50): freshUse is the UnixNano of
+	// the last freshness check, and idleArmed is set while a timer is
+	// pending that releases the caches once no check happened for the idle
+	// timeout. Worker idle timers only run when a job reached that worker,
+	// so a pass whose submits are all rejected as fresh needs this one.
+	freshUse  atomic.Int64
+	idleArmed atomic.Bool
 }
 
 // NewPipeline returns a pipeline. If pv-face-detect is missing, the pipeline
@@ -142,12 +168,25 @@ func (p *Pipeline) Recheck() Status {
 	return s
 }
 
-// Start spins up workers. Calling Start more than once is a no-op.
+// Start spins up workers. Calling Start while workers are running is a
+// no-op; when every worker has given up (the helper kept failing to spawn
+// or kept crashing), Start retires that dead pool and builds a new one
+// (B-1), so a Recheck after the helper is repaired brings detection back.
 func (p *Pipeline) Start(parent context.Context) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.cancel != nil || !p.enabled.Load() {
+	if !p.enabled.Load() {
 		return
+	}
+	if p.cancel != nil {
+		if p.liveWorkers.Load() > 0 {
+			return
+		}
+		// Every worker has returned from its loop (liveWorkers is
+		// decremented on the way out), so nothing reads the old channels;
+		// Stop's wg.Wait still covers their last deferred steps.
+		p.cancel()
+		p.cancel = nil
 	}
 	ctx, cancel := context.WithCancel(parent)
 	p.cancel = cancel
@@ -326,14 +365,56 @@ func (p *Pipeline) hasFreshCached(path string, thumbMod int64) bool {
 	p.freshnessMu.RUnlock()
 	if m == nil {
 		p.freshnessMu.Lock()
-		if p.freshness == nil {
+		// A failed load is not retried for freshnessRetryBackoff (B-12);
+		// until then nothing reads as fresh, as with a failed load.
+		if p.freshness == nil && time.Since(p.freshLoadFailed) >= freshnessRetryBackoff {
 			p.freshness = p.idx.LoadFaceFreshness()
+			if p.freshness == nil {
+				p.freshLoadFailed = time.Now()
+			}
 		}
 		p.freshnessMu.Unlock()
 	}
+	p.armIdleRelease()
 	p.freshnessMu.RLock()
 	defer p.freshnessMu.RUnlock()
 	return p.freshness[path] == thumbMod
+}
+
+// armIdleRelease records a use of the freshness mirror and makes sure a
+// pipeline-level timer will release the caches once they have gone unused
+// for the idle timeout (ML-50). Cheap enough for every Submit: an atomic
+// store, and a timer only when none is pending.
+func (p *Pipeline) armIdleRelease() {
+	p.freshUse.Store(time.Now().UnixNano())
+	if p.idleArmed.Load() || !p.idleArmed.CompareAndSwap(false, true) {
+		return
+	}
+	// Read the timeout here, not in the callback, which may outlive a test
+	// that shortened it.
+	timeout := daemonIdleTimeout
+	time.AfterFunc(timeout, func() { p.idleReleaseCheck(timeout) })
+}
+
+// idleReleaseCheck runs from the idle timer: it waits out the rest of the
+// timeout when the mirror was used since, else releases the caches. While
+// work is pending releaseIdle declines; the timer is then re-armed as long
+// as the mirror is still loaded (a worker's own idle timer also covers it).
+func (p *Pipeline) idleReleaseCheck(timeout time.Duration) {
+	if wait := timeout - time.Since(time.Unix(0, p.freshUse.Load())); wait > 0 {
+		time.AfterFunc(wait, func() { p.idleReleaseCheck(timeout) })
+		return
+	}
+	p.idleArmed.Store(false)
+	if p.releaseIdle() {
+		return
+	}
+	p.freshnessMu.RLock()
+	loaded := p.freshness != nil
+	p.freshnessMu.RUnlock()
+	if loaded && p.idleArmed.CompareAndSwap(false, true) {
+		time.AfterFunc(timeout, func() { p.idleReleaseCheck(timeout) })
+	}
 }
 
 // markFresh records that path now has faces written against thumbMod, so the
@@ -356,17 +437,12 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 	defer p.wg.Done()
 	defer p.liveWorkers.Add(-1)
 
-	// The first spawn is eager, so a missing or broken helper takes the
-	// worker down at once (liveWorkers reaches 0 and SubmitBlocking stops
-	// waiting) instead of on the first job.
-	d, err := spawnDaemonFn()
-	if err != nil {
-		log.Printf("face: spawn helper: %v", err)
-		return
-	}
-	// d is reassigned on respawn and nil while the worker is idle; the
-	// deferred close skips a nil d so we never double-close (double Wait
-	// errors).
+	// The daemon is spawned lazily by the first job (ML-42): Available()
+	// already ran --check, and an eager spawn cost 300–500 MB per worker for
+	// a minute on every start, even with nothing to detect. d is nil while
+	// the worker is idle; the deferred close skips a nil d so we never
+	// double-close (double Wait errors).
+	var d *daemon
 	defer func() {
 		if d != nil {
 			d.Close()
@@ -379,8 +455,19 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 	idle := time.NewTimer(daemonIdleTimeout)
 	defer idle.Stop()
 
-	respawns := 0
+	// retry is non-nil while the worker backs off after a failed spawn; it
+	// takes no job until it fires, so the queue goes to the other workers.
+	var retry <-chan time.Time
+	retryTimer := time.NewTimer(spawnRetryBackoff)
+	retryTimer.Stop()
+	defer retryTimer.Stop()
+
+	respawns, spawnFails := 0, 0
 	for {
+		in := jobs
+		if retry != nil {
+			in = nil
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -388,13 +475,15 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 			// Graceful stop: process whatever is already buffered, then exit.
 			p.drain(ctx, &d, jobs)
 			return
+		case <-retry:
+			retry = nil
 		case <-idle.C:
 			if d != nil {
 				d.Close()
 				d = nil
 			}
 			p.releaseIdle()
-		case j, ok := <-jobs:
+		case j, ok := <-in:
 			if !ok {
 				return // defensive: jobs is never closed
 			}
@@ -402,20 +491,32 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 			if d == nil {
 				nd, err := spawnDaemonFn()
 				if err != nil {
-					log.Printf("face: respawn idle helper: %v", err)
+					// Keep the worker (B-1): drop this job (the next pass
+					// re-submits it) and try again after a backoff. Only a
+					// helper that keeps failing takes the worker down.
 					p.unmarkPending(j)
-					return
+					spawnFails++
+					if spawnFails >= maxDaemonRespawns {
+						log.Printf("face: spawn helper failed %d times; stopping this worker: %v", spawnFails, err)
+						return
+					}
+					log.Printf("face: spawn helper (retrying in %s): %v", spawnRetryBackoff, err)
+					retryTimer.Reset(spawnRetryBackoff)
+					retry = retryTimer.C
+					continue
 				}
+				spawnFails = 0
 				d = nd
 			}
 			if p.process(ctx, d, j) {
 				continue
 			}
 			// Transport error: the helper died mid-request (a dlib segfault on
-			// a corrupt thumb is the classic trigger). Reap it and spawn a
-			// fresh one so this worker doesn't become a black-hole consumer
-			// that silently eats every subsequent job. Cap respawns so a
-			// permanently-broken helper degrades loudly instead of spinning.
+			// a corrupt thumb is the classic trigger). Reap it; the next job
+			// spawns a fresh one, so this worker doesn't become a black-hole
+			// consumer that silently eats every subsequent job. Cap respawns
+			// so a permanently-broken helper degrades loudly instead of
+			// spinning.
 			d.Close()
 			d = nil
 			if ctx.Err() != nil {
@@ -426,12 +527,6 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 				log.Printf("face: helper crashed %d times; stopping this worker", respawns)
 				return
 			}
-			nd, err := spawnDaemonFn()
-			if err != nil {
-				log.Printf("face: respawn helper: %v", err)
-				return
-			}
-			d = nd
 		}
 	}
 }
@@ -441,18 +536,19 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 // included) with the exemplars and the assigner, and the freshness mirror,
 // whose keys of deleted and moved paths were never pruned. Each reloads
 // lazily from the index on the next job, as after InvalidateClusters.
-// Called by an idle worker; a no-op while work is pending.
-func (p *Pipeline) releaseIdle() {
+// Called by an idle worker and by the pipeline idle timer (ML-50); a no-op
+// while work is pending, which it reports by returning false.
+func (p *Pipeline) releaseIdle() bool {
 	p.mu.Lock()
 	jobs := p.jobs
 	p.mu.Unlock()
 	if len(jobs) > 0 {
-		return
+		return false
 	}
 	p.freshnessMu.Lock()
 	if len(p.pending) > 0 {
 		p.freshnessMu.Unlock()
-		return
+		return false
 	}
 	p.freshness = nil
 	p.freshnessMu.Unlock()
@@ -462,6 +558,7 @@ func (p *Pipeline) releaseIdle() {
 	p.assigner = nil
 	p.clusterCacheOK = false
 	p.clusterMu.Unlock()
+	return true
 }
 
 // drain best-effort processes jobs already sitting in the buffer at Stop time

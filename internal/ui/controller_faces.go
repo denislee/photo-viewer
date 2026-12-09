@@ -249,6 +249,15 @@ func (c *Controller) RecheckFaces() {
 		c.setToast(recheckToast(st))
 		c.bumpPeople()
 		if st.Working && FacesEnabled() {
+			// A running pipeline whose workers all gave up (the helper
+			// failed to spawn while being repaired) is rebuilt here; Start
+			// is a no-op while any worker is alive (B-1).
+			c.faces.mu.Lock()
+			ctx := c.faces.ctx
+			c.faces.mu.Unlock()
+			if p != nil && ctx != nil {
+				p.Start(ctx)
+			}
 			c.StartFaces()
 		}
 	}()

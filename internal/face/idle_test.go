@@ -3,8 +3,10 @@ package face
 import (
 	"bufio"
 	"context"
+	"errors"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -19,6 +21,9 @@ import (
 type fakeDaemons struct {
 	mu   sync.Mutex
 	pids []int
+	// failNext makes that many coming spawns fail (counted in failed).
+	failNext atomic.Int32
+	failed   atomic.Int32
 }
 
 func (f *fakeDaemons) install(t *testing.T) {
@@ -28,6 +33,11 @@ func (f *fakeDaemons) install(t *testing.T) {
 	}
 	orig := spawnDaemonFn
 	spawnDaemonFn = func() (*daemon, error) {
+		if f.failNext.Add(-1) >= 0 {
+			f.failed.Add(1)
+			return nil, errors.New("fake spawn failure")
+		}
+		f.failNext.Store(0)
 		cmd := exec.Command("cat")
 		in, err := cmd.StdinPipe()
 		if err != nil {
