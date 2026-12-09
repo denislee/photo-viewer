@@ -157,6 +157,14 @@ type Viewer struct {
 	playerMu    sync.Mutex
 	playerTried bool
 	player      atomic.Pointer[video.Player]
+	// playerShut is set by Shutdown (under playerMu): no player is built
+	// after it, so a preload that had not started yet can't build one
+	// during exit (B-17).
+	playerShut bool
+	// preloads counts preload goroutines that have been started and not
+	// finished. A preload that has not reached playerMu yet still counts as
+	// building, so a Close racing it arms the idle timer (ML-44).
+	preloads atomic.Int32
 
 	// videoMu guards videoGen, which every navigation, Stop and Close bumps.
 	// A preload goroutine captures the generation it was started under and
@@ -495,9 +503,12 @@ func (v *Viewer) scheduleIdleClose(gen uint64) {
 	v.idleTimer = time.AfterFunc(viewerPlayerIdleClose, func() { v.closePlayerIf(gen) })
 }
 
-// playerBuilding reports whether a preload goroutine is inside the player
-// constructor right now.
+// playerBuilding reports whether a preload goroutine may still build the
+// player: one is pending (started, not finished) or inside the constructor.
 func (v *Viewer) playerBuilding() bool {
+	if v.preloads.Load() > 0 {
+		return true
+	}
 	if v.playerMu.TryLock() {
 		v.playerMu.Unlock()
 		return false
@@ -533,6 +544,9 @@ func (v *Viewer) Shutdown() {
 		v.idleTimer.Stop()
 		v.idleTimer = nil
 	}
+	v.playerMu.Lock()
+	v.playerShut = true
+	v.playerMu.Unlock()
 	v.closePlayerIf(0)
 }
 
@@ -584,7 +598,14 @@ func (v *Viewer) preloadVideoIfNeeded() {
 	if e.Type != scan.TypeVideo {
 		return
 	}
+	v.preloads.Add(1)
 	go func(path string) {
+		defer v.preloads.Add(-1)
+		// Retired before it started (Enter + Esc in one event batch):
+		// building a player nobody will load would leave it idle (ML-44).
+		if !v.videoGenIs(gen) {
+			return
+		}
 		p, created := v.ensurePlayer()
 		if p == nil {
 			return
@@ -596,6 +617,13 @@ func (v *Viewer) preloadVideoIfNeeded() {
 			v.invalidate()
 		}
 	}(e.Path)
+}
+
+// videoGenIs reports whether videoGen is still gen.
+func (v *Viewer) videoGenIs(gen uint64) bool {
+	v.videoMu.Lock()
+	defer v.videoMu.Unlock()
+	return v.videoGen == gen
 }
 
 // loadIfCurrent loads path into p unless videoGen moved past gen since the
@@ -625,6 +653,23 @@ func (v *Viewer) cachePut(e cache.Entry, d decodedImage) {
 func (v *Viewer) cachePutZoom(e cache.Entry, d decodedImage, zoomed, replace bool) {
 	v.recentMu.Lock()
 	defer v.recentMu.Unlock()
+	v.cachePutLocked(e, d, zoomed, replace)
+}
+
+// cachePutLive is cachePut for a background decode: it drops d if ctx was
+// cancelled meanwhile, checked under recentMu, so a decode cancelled by Warm
+// or Close can't land after their trim and undo it (ML-39).
+func (v *Viewer) cachePutLive(ctx context.Context, e cache.Entry, d decodedImage) {
+	v.recentMu.Lock()
+	defer v.recentMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	v.cachePutLocked(e, d, false, false)
+}
+
+// cachePutLocked is cachePutZoom with recentMu held.
+func (v *Viewer) cachePutLocked(e cache.Entry, d decodedImage, zoomed, replace bool) {
 	// A smaller decode never replaces a larger one of the same source version
 	// (a late prefetch landing after an upgrade), unless it is the fit-size
 	// decode replacing a zoom-size one.
@@ -849,6 +894,9 @@ var newPlayer = video.New
 func (v *Viewer) ensurePlayer() (p *video.Player, created bool) {
 	v.playerMu.Lock()
 	defer v.playerMu.Unlock()
+	if v.playerShut {
+		return nil, false
+	}
 	if v.playerTried {
 		return v.player.Load(), false
 	}
@@ -1383,9 +1431,11 @@ func (v *Viewer) kickDecode(e cache.Entry, target image.Point, delay time.Durati
 		if !ok || ctx.Err() != nil {
 			return
 		}
-		// A zoom decode no larger than a fit-size one could be (a small
-		// source) needs no swapping back.
-		big := d.sz.X > 2*base.X || d.sz.Y > 2*base.Y
+		// A zoom decode no larger than the fitted area (a small source)
+		// needs no swapping back. Not "twice the area": zoom decodes are
+		// capped at viewerMaxPreviewSide, so on an area wider than half of
+		// that one never was, and was kept after Close (ML-43).
+		big := d.sz.X > base.X || d.sz.Y > base.Y
 		v.cachePutZoom(e, d, zoomed && big, !zoomed)
 		v.logTiming(e, navAt, "decode")
 		if v.invalidate != nil {
@@ -1406,8 +1456,8 @@ func (v *Viewer) logTiming(e cache.Entry, since time.Time, how string) {
 func (v *Viewer) decodeWork(e cache.Entry) func(context.Context) {
 	return func(ctx context.Context) {
 		d, ok := decodeOriginal(ctx, e, v.targetSize(), v.display)
-		if ok && ctx.Err() == nil {
-			v.cachePut(e, d)
+		if ok {
+			v.cachePutLive(ctx, e, d)
 		}
 	}
 }
@@ -1454,6 +1504,9 @@ func (v *Viewer) Warm(e cache.Entry) {
 		v.warmJob.cancel()
 	}
 	v.warmJob = nil
+	if !v.Open {
+		v.trimForWarm(e.Path)
+	}
 	if !decodable(e.Type) {
 		return
 	}
@@ -1461,6 +1514,23 @@ func (v *Viewer) Warm(e cache.Entry) {
 		return
 	}
 	v.warmJob = v.startPrefetch(e, -1, viewerWarmDelay, v.decodeWork(e))
+}
+
+// trimForWarm keeps only the current image and warm's decode while the
+// viewer is closed: only the selected cell's warm-up can still be useful, and
+// each one that rests 250 ms would otherwise refill the cache Close trimmed,
+// up to viewerRecentCap images (ML-39). UI goroutine only.
+func (v *Viewer) trimForWarm(warm string) {
+	cur := ""
+	if p := v.curPath.Load(); p != nil {
+		cur = *p
+	}
+	v.recentMu.Lock()
+	defer v.recentMu.Unlock()
+	v.recent = slices.DeleteFunc(v.recent, func(r recentImage) bool {
+		return r.path != cur && r.path != warm
+	})
+	v.shrinkRecentLocked()
 }
 
 // startPrefetch runs work for e as a background job under prefetchSem and

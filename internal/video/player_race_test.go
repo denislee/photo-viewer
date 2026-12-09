@@ -125,3 +125,48 @@ func TestCloseDuringFileLoaded(t *testing.T) {
 		p.Close()
 	}
 }
+
+// TestClosedPlayerKeepsSharedEGLDisplay covers B-2: every player's headless
+// GL context lives on the one process-wide surfaceless EGL display, so closing
+// one player (the idle close) while another is alive must not terminate the
+// display under it; the last player to close terminates it.
+func TestClosedPlayerKeepsSharedEGLDisplay(t *testing.T) {
+	path := os.Getenv("PV_CROP_VIDEO")
+	if path == "" {
+		t.Skip("set PV_CROP_VIDEO to a video file to run the shared EGL display test")
+	}
+	old, err := New(func() {})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if old.gl == nil {
+		old.Close()
+		t.Skip("no headless OpenGL context in this environment")
+	}
+	cur, err := New(func() {})
+	if err != nil {
+		old.Close()
+		t.Fatalf("New: %v", err)
+	}
+	defer cur.Close()
+	if err := cur.Load(path); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	old.Close()
+
+	rendered := false
+	for deadline := time.Now().Add(5 * time.Second); !rendered && time.Now().Before(deadline); {
+		_, rendered = cur.Render(64, 36)
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !rendered {
+		t.Fatal("the surviving player cannot render after the other one closed")
+	}
+	if cur.gl == nil {
+		t.Fatal("the surviving player fell back to software rendering")
+	}
+	cur.Close()
+	if n := glDisplayRefs(); n != 0 {
+		t.Fatalf("EGL display still has %d references after every player closed", n)
+	}
+}

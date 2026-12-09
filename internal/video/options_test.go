@@ -73,3 +73,50 @@ func TestCloseAndStopTrimHeap(t *testing.T) {
 	p.Close()
 	waitTrims(t, before+1)
 }
+
+// TestStopTrimsAfterTeardown covers ML-40: mpv tears a stopped file down on
+// its core thread some 30 ms after Stop returns, so a trim started by Stop
+// itself finds the decoder and demuxer buffers still allocated. The trim must
+// wait until mpv is idle, when the heap it sees is what is left after the stop.
+func TestStopTrimsAfterTeardown(t *testing.T) {
+	path := os.Getenv("PV_CROP_VIDEO")
+	if path == "" {
+		t.Skip("set PV_CROP_VIDEO to a video file to run the Stop trim test")
+	}
+	if heapInUse() == 0 {
+		t.Skip("no mallinfo2 on this libc")
+	}
+	p, err := New(func() {})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer p.Close()
+	if err := p.Load(path); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// Play for a while so the demuxer and decoders hold their buffers.
+	for deadline := time.Now().Add(1500 * time.Millisecond); time.Now().Before(deadline); {
+		p.Render(640, 360)
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitTrims(t, trims.Load())
+	playing := heapInUse()
+	before := trims.Load()
+	p.Stop()
+	waitTrims(t, before+1)
+	// Whatever the stop frees is freed by now, and every trim it causes ran.
+	time.Sleep(500 * time.Millisecond)
+	waitTrims(t, before+1)
+	after := heapInUse()
+	atTrim := trimHeapInUse.Load()
+	freed := playing - after
+	t.Logf("C heap in use: playing %d KiB, at the last trim %d KiB, settled %d KiB",
+		playing>>10, atTrim>>10, after>>10)
+	if freed < 1<<20 {
+		t.Skipf("the stop freed only %d KiB; use a larger clip", freed>>10)
+	}
+	if atTrim-after > freed/4 {
+		t.Fatalf("the last trim after Stop ran with %d KiB of the %d KiB the stop frees still allocated",
+			(atTrim-after)>>10, freed>>10)
+	}
+}

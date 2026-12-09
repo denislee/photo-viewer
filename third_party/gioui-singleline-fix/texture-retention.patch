@@ -1,15 +1,16 @@
 --- a/gpu/caches.go
 +++ b/gpu/caches.go
-@@ -5,6 +5,8 @@
+@@ -5,6 +5,9 @@
  import (
  	"fmt"
  	"image"
 +	"sort"
 +	"time"
++	"unsafe"
  )
  
  type textureCacheKey struct {
-@@ -14,12 +16,35 @@
+@@ -14,12 +17,35 @@
  
  type textureCache struct {
  	res map[textureCacheKey]resourceCacheValue
@@ -47,7 +48,7 @@
  
  // opCache is like a resourceCache but using concrete types and a
  // freelist instead of two maps to avoid runtime.mapaccess2 calls
-@@ -44,6 +69,7 @@
+@@ -44,6 +70,7 @@
  func newTextureCache() *textureCache {
  	return &textureCache{
  		res: make(map[textureCacheKey]resourceCacheValue),
@@ -55,7 +56,7 @@
  	}
  }
  
-@@ -70,15 +96,70 @@
+@@ -70,15 +97,83 @@
  }
  
  func (r *textureCache) frame() {
@@ -71,18 +72,23 @@
 +	// idle texture per frame whose src is the very buffer just drawn again;
 +	// those can never be drawn again, so they are released at once instead of
 +	// filling the idle budget and evicting textures that will be (G5-03).
-+	liveSrc := make(map[*image.RGBA]struct{})
++	// Buffers are keyed by their pixel array, not the *image.RGBA header: the
++	// player builds a new header over the same Pix whenever the frame size
++	// changes, and a texture under the old header is just as dead (ML-45).
++	liveSrc := make(map[*uint8]struct{})
 +	for _, v := range r.res {
-+		if t, ok := v.resource.(*texture); ok && v.used && t.src != nil {
-+			liveSrc[t.src] = struct{}{}
++		if t, ok := v.resource.(*texture); ok && v.used {
++			if p := srcPix(t); p != nil {
++				liveSrc[p] = struct{}{}
++			}
 +		}
 +	}
 +	var idles []idle
 +	idleBytes := 0
  	for k, v := range r.res {
 -		if v.used {
-+		if t, ok := v.resource.(*texture); ok && !v.used && t.src != nil {
-+			if _, live := liveSrc[t.src]; live {
++		if t, ok := v.resource.(*texture); ok && !v.used {
++			if _, live := liveSrc[srcPix(t)]; live {
 +				delete(r.res, k)
 +				v.resource.release()
 +				continue
@@ -119,6 +125,14 @@
 +	}
 +}
 +
++// srcPix returns the first byte of t's source pixel array, or nil.
++func srcPix(t *texture) *uint8 {
++	if t.src == nil {
++		return nil
++	}
++	return unsafe.SliceData(t.src.Pix)
++}
++
 +// resourceBytes estimates a cached resource's pixel memory.
 +func resourceBytes(res resource) int {
 +	if t, ok := res.(*texture); ok && t.src != nil {
@@ -130,7 +144,7 @@
  func (r *textureCache) release() {
 --- a/gpu/caches_idle_test.go
 +++ b/gpu/caches_idle_test.go
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,82 @@
 +// SPDX-License-Identifier: Unlicense OR MIT
 +
 +package gpu
@@ -183,5 +197,33 @@
 +	}
 +	if live.released {
 +		t.Fatal("a texture in use every frame was released")
++	}
++}
++
++// TestTextureCacheReleasesResizedFrameBuffer covers ML-45: the video player
++// builds a new *image.RGBA header over the same pixel array when the frame
++// size changes, so the texture under the old header is dead and must be
++// released in the frame the new header is drawn, not held against the idle
++// budget until it expires.
++func TestTextureCacheReleasesResizedFrameBuffer(t *testing.T) {
++	c := newTextureCache()
++	pix := make([]uint8, 4*64*64)
++	big := &image.RGBA{Pix: pix, Stride: 4 * 64, Rect: image.Rect(0, 0, 64, 64)}
++	small := &image.RGBA{Pix: pix[:4*32*32], Stride: 4 * 32, Rect: image.Rect(0, 0, 32, 32)}
++
++	okey := textureCacheKey{handle: "frame-1"}
++	c.put(okey, &texture{src: big})
++	c.frame()
++
++	tkey := textureCacheKey{handle: "thumb"}
++	c.put(tkey, &texture{src: image.NewRGBA(image.Rect(0, 0, 4, 4))})
++	c.put(textureCacheKey{handle: "frame-2"}, &texture{src: small})
++	c.frame()
++	if _, ok := c.res[okey]; ok {
++		t.Fatal("the texture of the old frame-buffer header is still cached")
++	}
++	c.frame()
++	if _, ok := c.res[tkey]; !ok {
++		t.Fatal("an unrelated idle texture was released")
 +	}
 +}

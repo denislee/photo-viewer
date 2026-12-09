@@ -7,6 +7,7 @@ import (
 	"image"
 	"sort"
 	"time"
+	"unsafe"
 )
 
 type textureCacheKey struct {
@@ -108,17 +109,22 @@ func (r *textureCache) frame() {
 	// idle texture per frame whose src is the very buffer just drawn again;
 	// those can never be drawn again, so they are released at once instead of
 	// filling the idle budget and evicting textures that will be (G5-03).
-	liveSrc := make(map[*image.RGBA]struct{})
+	// Buffers are keyed by their pixel array, not the *image.RGBA header: the
+	// player builds a new header over the same Pix whenever the frame size
+	// changes, and a texture under the old header is just as dead (ML-45).
+	liveSrc := make(map[*uint8]struct{})
 	for _, v := range r.res {
-		if t, ok := v.resource.(*texture); ok && v.used && t.src != nil {
-			liveSrc[t.src] = struct{}{}
+		if t, ok := v.resource.(*texture); ok && v.used {
+			if p := srcPix(t); p != nil {
+				liveSrc[p] = struct{}{}
+			}
 		}
 	}
 	var idles []idle
 	idleBytes := 0
 	for k, v := range r.res {
-		if t, ok := v.resource.(*texture); ok && !v.used && t.src != nil {
-			if _, live := liveSrc[t.src]; live {
+		if t, ok := v.resource.(*texture); ok && !v.used {
+			if _, live := liveSrc[srcPix(t)]; live {
 				delete(r.res, k)
 				v.resource.release()
 				continue
@@ -152,6 +158,14 @@ func (r *textureCache) frame() {
 		v.resource.release()
 		idleBytes -= it.bytes
 	}
+}
+
+// srcPix returns the first byte of t's source pixel array, or nil.
+func srcPix(t *texture) *uint8 {
+	if t.src == nil {
+		return nil
+	}
+	return unsafe.SliceData(t.src.Pix)
 }
 
 // resourceBytes estimates a cached resource's pixel memory.

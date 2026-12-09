@@ -21,7 +21,9 @@ points `gioui.org` here with a `replace` directive.
   (`internal/ui/texture_expiry.go`) to let an idle window release them (ML-15). An idle texture whose source `*image.RGBA`
   was drawn again this frame under a new handle (a video frame buffer reused across frames) is
   released at once, so dead video frames don't fill that budget and evict grid thumbnails
-  (G5-03). This is a performance patch, not a fix, so it can be dropped at any time; see G6 in
+  (G5-03). Sources are matched by their pixel array (`Pix`), not the `*image.RGBA` header,
+  because the player builds a new header over the same `Pix` whenever the frame size changes
+  (ML-45). This is a performance patch, not a fix, so it can be dropped at any time; see G6 in
   `PLAN.md`.
 - **Patch:** [`pointer-gestures.patch`](pointer-gestures.patch), which touches only `app/`.
   Upstream Gio ignores touchpad pinch gestures on Wayland. The patch binds

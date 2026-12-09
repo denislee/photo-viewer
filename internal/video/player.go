@@ -32,12 +32,23 @@ package video
 #include <string.h>
 #include <unistd.h>
 #include <malloc.h>
+#include <pthread.h>
 
 // pv_malloc_trim hands the heap pages libmpv freed back to the OS. glibc only
 // (musl has no malloc_trim); elsewhere it does nothing.
 static void pv_malloc_trim(void) {
 #if defined(__GLIBC__)
     malloc_trim(0);
+#endif
+}
+
+// pv_heap_in_use reports the bytes glibc's malloc has handed out and not
+// yet had back (mallinfo2), or 0 without glibc 2.33+. For tests.
+static size_t pv_heap_in_use(void) {
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    return mallinfo2().uordblks;
+#else
+    return 0;
 #endif
 }
 
@@ -150,6 +161,52 @@ typedef struct pv_gl {
     void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
 } pv_gl;
 
+// The surfaceless display is one EGLDisplay per process: every
+// eglGetPlatformDisplay call returns the same handle, eglInitialize on an
+// initialised display does nothing, and eglTerminate ends it for every user.
+// An idle-closed player and its replacement can overlap (B-2), so the old
+// one's terminate must not land after the new one's initialise: the display
+// is ref-counted, and initialise/terminate are serialised by pv_dpy_mu.
+static pthread_mutex_t pv_dpy_mu = PTHREAD_MUTEX_INITIALIZER;
+static EGLDisplay pv_dpy = EGL_NO_DISPLAY;
+static int pv_dpy_refs;
+
+// pv_dpy_acquire returns the initialised surfaceless display, taking a
+// reference, or EGL_NO_DISPLAY (no reference) when there is none.
+static EGLDisplay pv_dpy_acquire(void) {
+    pthread_mutex_lock(&pv_dpy_mu);
+    if (pv_dpy_refs == 0) {
+        EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+        if (d == EGL_NO_DISPLAY || !eglInitialize(d, NULL, NULL)) {
+            pthread_mutex_unlock(&pv_dpy_mu);
+            return EGL_NO_DISPLAY;
+        }
+        pv_dpy = d;
+    }
+    pv_dpy_refs++;
+    EGLDisplay d = pv_dpy;
+    pthread_mutex_unlock(&pv_dpy_mu);
+    return d;
+}
+
+// pv_dpy_release drops a reference and terminates the display with the last.
+static void pv_dpy_release(void) {
+    pthread_mutex_lock(&pv_dpy_mu);
+    if (pv_dpy_refs > 0 && --pv_dpy_refs == 0) {
+        eglTerminate(pv_dpy);
+        pv_dpy = EGL_NO_DISPLAY;
+    }
+    pthread_mutex_unlock(&pv_dpy_mu);
+}
+
+// pv_dpy_refcount reports the display's references, for tests.
+static int pv_dpy_refcount(void) {
+    pthread_mutex_lock(&pv_dpy_mu);
+    int n = pv_dpy_refs;
+    pthread_mutex_unlock(&pv_dpy_mu);
+    return n;
+}
+
 static void *pv_gl_proc(void *ctx, const char *name) {
     (void)ctx;
     return (void *)eglGetProcAddress(name);
@@ -192,7 +249,7 @@ static void pv_gl_destroy(pv_gl *g) {
         eglDestroyContext(g->dpy, g->ctx);
     }
     // No eglReleaseThread: it would also unbind Gio's context on this thread.
-    if (g->dpy != EGL_NO_DISPLAY) eglTerminate(g->dpy);
+    if (g->dpy != EGL_NO_DISPLAY) pv_dpy_release();
     if (g->drm_fd >= 0) close(g->drm_fd);
     free(g);
 }
@@ -208,11 +265,8 @@ static pv_gl *pv_gl_create(void) {
     g->dpy = EGL_NO_DISPLAY;
     g->ctx = EGL_NO_CONTEXT;
     g->drm_fd = -1;
-    g->dpy = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
-    if (g->dpy == EGL_NO_DISPLAY || !eglInitialize(g->dpy, NULL, NULL)) {
-        g->dpy = EGL_NO_DISPLAY;
-        goto fail;
-    }
+    g->dpy = pv_dpy_acquire();
+    if (g->dpy == EGL_NO_DISPLAY) goto fail;
     if (!eglBindAPI(EGL_OPENGL_API)) goto fail;
     EGLint core[] = {
         EGL_CONTEXT_MAJOR_VERSION, 3,
@@ -772,8 +826,10 @@ func (p *Player) Stop() {
 		return
 	}
 	// The stop frees mpv's decoder and demuxer buffers, but glibc keeps the
-	// pages in its arenas; trim them off the UI goroutine once it is done.
-	defer trimHeapAsync()
+	// pages in its arenas. mpv tears the file down on its core thread some
+	// 25-35 ms after this returns (and the VO later still), so the trim
+	// waits for MPV_EVENT_IDLE (drainEvents); trimming here would find the
+	// arenas still full (ML-40).
 	p.command("stop")
 	p.current.Store(nil)
 	p.nativeW.Store(0)
@@ -1067,15 +1123,25 @@ func trimHeapAsync() {
 	trims.Add(1)
 	go func() {
 		defer trimming.Store(false)
+		trimHeapInUse.Store(heapInUse())
 		C.pv_malloc_trim()
 	}()
 }
+
+// glDisplayRefs is the surfaceless EGL display's reference count, for tests.
+func glDisplayRefs() int { return int(C.pv_dpy_refcount()) }
+
+// heapInUse is the C heap glibc has handed out, 0 where unknown.
+func heapInUse() int64 { return int64(C.pv_heap_in_use()) }
 
 var (
 	// trimming is set while a trimHeapAsync goroutine runs.
 	trimming atomic.Bool
 	// trims counts the trims started, for tests.
 	trims atomic.Int64
+	// trimHeapInUse is heapInUse at the start of the latest trim, for tests:
+	// a trim that runs before libmpv freed its buffers sees them in use.
+	trimHeapInUse atomic.Int64
 )
 
 // drainEvents pumps mpv's event queue so it never blocks waiting for the
@@ -1100,6 +1166,14 @@ func (p *Player) drainEvents() {
 			}
 		case C.MPV_EVENT_VIDEO_RECONFIG:
 			p.readNativeSize()
+		case C.MPV_EVENT_IDLE:
+			// Idle after a Stop (or a file that failed): the demuxer,
+			// decoders and VO of the file are freed by now, so hand their
+			// pages back (ML-40). The event is deprecated in favour of the
+			// idle-active property, but that one flips before the VO is
+			// torn down, missing its last frames (~7 MB at 1080p);
+			// MPV_EVENT_IDLE is sent after it.
+			trimHeapAsync()
 		default:
 			// MPV_EVENT_COMMAND_REPLY (e.g. from the asynchronous seek
 			// SeekRelative issues) and every other event need no handling.
