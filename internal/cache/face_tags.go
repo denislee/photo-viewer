@@ -269,8 +269,15 @@ func reassignFaceTx(tx *sql.Tx, faceID, toCluster, newPerson int64) (int64, int6
 			from.Int64, from.Int64).Scan(&cb, &n)
 		if err == nil {
 			if n <= 1 {
-				// Its last member is leaving: drop the empty cluster.
-				if _, err := tx.Exec("DELETE FROM face_clusters WHERE id = ?", from.Int64); err != nil {
+				// Its last member is leaving: drop the empty cluster unless
+				// it is named (B-10). A named one keeps its centroid, which
+				// sends a re-detected face of that person back to the name,
+				// as reapEmptyClustersTx does (ML-19).
+				if _, err := tx.Exec("DELETE FROM face_clusters WHERE id = ? AND person_id IS NULL", from.Int64); err != nil {
+					return 0, 0, err
+				}
+				if _, err := tx.Exec("UPDATE face_clusters SET sample_face_id = NULL WHERE id = ? AND sample_face_id = ?",
+					from.Int64, faceID); err != nil {
 					return 0, 0, err
 				}
 			} else if _, err := tx.Exec("UPDATE face_clusters SET centroid = ?, sample_face_id = CASE WHEN sample_face_id = ? THEN NULL ELSE sample_face_id END WHERE id = ?",

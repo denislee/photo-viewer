@@ -530,7 +530,9 @@ func (i *Index) RestoreFaceScan(complete bool) (int, error) {
 		for _, q := range []string{
 			"DELETE FROM face_tag_links WHERE face_id IN (SELECT id FROM faces WHERE path NOT IN (SELECT path FROM entries))",
 			"DELETE FROM faces WHERE path NOT IN (SELECT path FROM entries)",
-			"DELETE FROM face_clusters WHERE id NOT IN (SELECT cluster_id FROM faces WHERE cluster_id IS NOT NULL)",
+			// Only unnamed emptied clusters go; a named one is kept (B-10, as
+			// in reapEmptyClustersTx).
+			"DELETE FROM face_clusters WHERE person_id IS NULL AND id NOT IN (SELECT cluster_id FROM faces WHERE cluster_id IS NOT NULL)",
 			"UPDATE face_clusters SET sample_face_id = NULL WHERE sample_face_id IS NOT NULL AND sample_face_id NOT IN (SELECT id FROM faces)",
 			"DELETE FROM face_scan_keep",
 		} {

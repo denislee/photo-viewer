@@ -285,7 +285,8 @@ func TestReassignFace(t *testing.T) {
 	if f.ClusterID.Valid {
 		t.Errorf("face %d cluster_id = %d, want NULL", moving, f.ClusterID.Int64)
 	}
-	if _, ok := clusterByID(idx, named); ok {
-		t.Errorf("cluster %d still exists after its last member left", named)
+	// The emptied cluster is named, so it stays with its centroid (B-10).
+	if _, ok := clusterByID(idx, named); !ok {
+		t.Errorf("named cluster %d deleted after its last member left", named)
 	}
 }

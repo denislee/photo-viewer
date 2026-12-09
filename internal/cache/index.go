@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"crypto/sha1"
 	"database/sql"
 	"encoding/hex"
@@ -103,6 +104,9 @@ const (
 // Index is the SQLite database representation of the media cache.
 type Index struct {
 	db *sql.DB
+	// path is the database file Load opened; Vacuum opens its own one-off
+	// handle on it (ML-38).
+	path string
 
 	// generation is bumped by Clear so that caches keyed on the index contents
 	// (e.g. the webserver's ttlCache users) can detect a rebuild and
@@ -147,7 +151,7 @@ func addColumn(db *sql.DB, alterSQL string) error {
 // Load opens the SQLite database index.
 // schemaVersion is the PRAGMA user_version Load brings a database to; see the
 // per-version notes in Load.
-const schemaVersion = 11
+const schemaVersion = 12
 
 // sqlOpen is sql.Open; a package var so a test can capture the *sql.DB Load
 // opens and check that an early error closes it (ML-20).
@@ -166,11 +170,16 @@ var sqlOpen = sql.Open
 //     its page cache back, so a burst (a rebuild plus a face pass) no longer
 //     pins up to maxOpenConns × 64 MB for the rest of the session. The idle
 //     pool still keeps connections warm between the bursts of one activity.
+//   - connMaxLifetime recycles a connection however busy it is (ML-38):
+//     database/sql hands out the most recently returned connection first, so
+//     the busiest one never idles long enough for connMaxIdleTime and would
+//     otherwise keep whatever heap SQLite grew on it for the whole session.
 //
 // Package vars so a test can shrink them.
 var (
 	maxOpenConns    = min(max(runtime.NumCPU(), 4), 12)
 	connMaxIdleTime = 3 * time.Minute
+	connMaxLifetime = 15 * time.Minute
 )
 
 func Load(dbPath string) (idx *Index, err error) {
@@ -199,6 +208,7 @@ func Load(dbPath string) (idx *Index, err error) {
 	db.SetMaxOpenConns(maxOpenConns)
 	db.SetMaxIdleConns(maxOpenConns)
 	db.SetConnMaxIdleTime(connMaxIdleTime)
+	db.SetConnMaxLifetime(connMaxLifetime)
 
 	_, err = db.Exec(`
 		CREATE TABLE IF NOT EXISTS entries (
@@ -322,6 +332,11 @@ func Load(dbPath string) (idx *Index, err error) {
 	// v11 (FR-02) adds face_scan_keep, where Clear parks each path's
 	// face_thumb_mtime so a Rebuild keeps the face layer instead of
 	// re-detecting the whole library — created unconditionally below.
+	//
+	// v12 (ML-54) deletes the empty unnamed face_clusters rows older builds
+	// left behind before ML-19 reaped them as they emptied; AllClusters loaded
+	// every one on each cluster-cache fill until a Regroup. A named empty
+	// cluster is kept: its centroid sends a re-detected face back to the name.
 	// A failed read must not be taken as version 0: that would re-run the
 	// destructive migrations (v1 NULLs quick_hash, v4 deletes the faces).
 	userVersion, err := readUserVersion(db)
@@ -456,11 +471,18 @@ func Load(dbPath string) (idx *Index, err error) {
 		return nil, fmt.Errorf("schema v11: %w", err)
 	}
 
+	if userVersion < 12 {
+		if _, err := db.Exec(`DELETE FROM face_clusters WHERE person_id IS NULL
+			AND id NOT IN (SELECT cluster_id FROM faces WHERE cluster_id IS NOT NULL)`); err != nil {
+			return nil, fmt.Errorf("schema v12: %w", err)
+		}
+	}
+
 	if userVersion < schemaVersion {
 		_, _ = db.Exec("PRAGMA user_version = " + strconv.Itoa(schemaVersion))
 	}
 
-	return &Index{db: db}, nil
+	return &Index{db: db, path: dbPath}, nil
 }
 
 // readUserVersion reads PRAGMA user_version. A package var so a test can
@@ -1189,11 +1211,52 @@ func (i *Index) Clear() error {
 // planner's stats describe a library that no longer exists until the
 // PRAGMA optimize on Close catches up. One full ANALYZE right after the rescan
 // gives the next session's queries current row estimates from the start.
-func (i *Index) Vacuum() error {
-	if _, err := i.db.Exec("VACUUM"); err != nil {
+//
+// Both run on a one-off handle that is closed afterwards (ML-38). On a
+// pooled connection VACUUM built its copy of the database in memory
+// (temp_store=MEMORY, set pool-wide by registerDriver) through a 64 MB page
+// cache, and that connection — the most recently used, so never idle long
+// enough to expire — kept the grown heap for the rest of the session: about
+// +250 MB measured on a 190 MB database. The one-off handle spills the copy
+// to a temp file with a 2 MB page cache, and its Close hands back whatever
+// it grew.
+func (i *Index) Vacuum() (err error) {
+	db, err := sqlOpen(pvDriverName, pvDSN(i.path))
+	if err != nil {
 		return err
 	}
-	_, err := i.db.Exec("ANALYZE")
+	defer func() {
+		if cerr := db.Close(); err == nil {
+			err = cerr
+		}
+	}()
+	db.SetMaxOpenConns(1)
+	// Pin the one connection, so every statement below runs where the
+	// PRAGMAs were set.
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	for _, q := range []string{
+		"PRAGMA temp_store = FILE",
+		"PRAGMA cache_size = -2000",
+		"VACUUM",
+		"ANALYZE",
+	} {
+		if err := vacuumExec(ctx, conn, q); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// vacuumExec runs one of Vacuum's statements on its one-off connection; a
+// package var so a test can inspect that connection's settings when VACUUM
+// runs.
+var vacuumExec = func(ctx context.Context, conn *sql.Conn, q string) error {
+	_, err := conn.ExecContext(ctx, q)
 	return err
 }
 

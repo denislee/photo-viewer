@@ -251,7 +251,11 @@ func (i *Index) ReplaceClusters(clusters []RegroupCluster) error {
 	for _, q := range []string{
 		"UPDATE faces SET cluster_id = m.cid FROM temp.regroup_map m WHERE m.face_id = faces.id AND faces.cluster_id IS NOT m.cid",
 		"UPDATE faces SET cluster_id = NULL WHERE cluster_id IS NOT NULL AND id NOT IN (SELECT face_id FROM temp.regroup_map)",
-		"DELETE FROM face_clusters WHERE id NOT IN (SELECT DISTINCT cid FROM temp.regroup_map)",
+		// Old clusters the regroup did not reuse go, except a named one
+		// (B-10, as in reapEmptyClustersTx): it is left empty, keeping the
+		// centroid that sends a re-detected face back to the name.
+		"DELETE FROM face_clusters WHERE person_id IS NULL AND id NOT IN (SELECT DISTINCT cid FROM temp.regroup_map)",
+		"UPDATE face_clusters SET sample_face_id = NULL WHERE id NOT IN (SELECT DISTINCT cid FROM temp.regroup_map)",
 		"DELETE FROM temp.regroup_map",
 	} {
 		if _, err := tx.Exec(q); err != nil {
