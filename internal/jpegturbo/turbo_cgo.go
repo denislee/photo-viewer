@@ -160,10 +160,11 @@ func decodeFit(data []byte, fit func(w, h int) (minW, minH int)) (*image.RGBA, C
 	if cs := C.tj3Get(h, C.TJPARAM_COLORSPACE); cs == C.TJCS_CMYK || cs == C.TJCS_YCCK {
 		return nil, cfg, errors.New("jpegturbo: CMYK JPEG")
 	}
-	// A progressive JPEG keeps every coefficient of the stored image, at any
-	// DCT scale (ML-37): refuse one beyond the coefficient budget so the
-	// caller hands it to ffmpeg.
-	if C.tj3Get(h, C.TJPARAM_PROGRESSIVE) == 1 {
+	// A progressive JPEG, or a sequential one whose first scan is
+	// non-interleaved, keeps every coefficient of the stored image at any DCT
+	// scale (ML-37): refuse one beyond the coefficient budget so the caller
+	// hands it to ffmpeg.
+	if C.tj3Get(h, C.TJPARAM_PROGRESSIVE) == 1 || needsFullCoefBuffer(data) {
 		mw, mh, nc := mcuSize(C.tj3Get(h, C.TJPARAM_SUBSAMP))
 		if b := coefBytes(w, ht, mw, mh, nc); b > maxCoefBytes {
 			return nil, cfg, fmt.Errorf("%w: %dx%d progressive JPEG needs ~%d MB of coefficients", ErrTooLarge, w, ht, b>>20)

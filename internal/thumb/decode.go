@@ -136,7 +136,8 @@ type jpegFrame struct {
 func readJPEGFrame(ra io.ReaderAt, size int64) jpegFrame {
 	var seg [4]byte
 	off := int64(2)
-	for range 4096 {
+	markers := 0
+	for markers < 4096 {
 		if off+4 > size {
 			return jpegFrame{}
 		}
@@ -156,6 +157,7 @@ func readJPEGFrame(ra io.ReaderAt, size int64) jpegFrame {
 			return parseSOF(ra, off+4, n-2, m)
 		}
 		off += 2 + n
+		markers++
 	}
 	return jpegFrame{}
 }
@@ -186,6 +188,20 @@ func parseSOF(ra io.ReaderAt, off, n int64, marker byte) jpegFrame {
 	}
 	// SOF2, SOF6, SOF10 and SOF14 are the progressive frames.
 	return jpegFrame{blocks: blocks, progressive: marker&0x03 == 0x02}
+}
+
+// worstJPEGBlocks is the 8×8 block count of a w×h JPEG with every component
+// at full resolution, the most c's components can carry: the cost an SOF
+// readJPEGFrame could not parse is charged at (fail closed).
+func worstJPEGBlocks(c image.Config) int64 {
+	nc := int64(3)
+	switch c.ColorModel {
+	case color.GrayModel:
+		nc = 1
+	case color.CMYKModel:
+		nc = 4
+	}
+	return (int64(c.Width) + 7) / 8 * ((int64(c.Height) + 7) / 8) * nc
 }
 
 // bytesPerPixel is the decoded size of one pixel of an image of color model m.
@@ -247,6 +263,11 @@ func checkDecodeBudget(ra io.ReaderAt, size int64, fit func(w, h int) (int, int)
 	var frame jpegFrame
 	if format == "jpeg" {
 		frame = readJPEGFrame(ra, size)
+		if frame.blocks == 0 {
+			// An SOF the walk could not reach is charged at the worst case
+			// (fail closed) rather than let through uncharged.
+			frame = jpegFrame{blocks: worstJPEGBlocks(c), progressive: true}
+		}
 	}
 	dw := 0
 	if fit != nil {

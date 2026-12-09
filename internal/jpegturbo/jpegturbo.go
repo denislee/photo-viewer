@@ -65,6 +65,57 @@ func coefBytes(w, h, mcuW, mcuH, ncomp int) int64 {
 	return 2 * (luma + int64(ncomp-1)*chroma)
 }
 
+// needsFullCoefBuffer reports whether libjpeg would buffer the whole
+// coefficient image for data: a progressive frame (SOF2/6/10/14), or a
+// sequential one whose first scan carries fewer components than the frame
+// (non-interleaved, so libjpeg sets has_multiple_scans). A stream it cannot
+// walk to the first SOS returns true: fail closed.
+func needsFullCoefBuffer(data []byte) bool {
+	frameComps := 0
+	off := 2
+	for off+4 <= len(data) {
+		if data[off] != 0xFF {
+			return true
+		}
+		m := data[off+1]
+		if m == 0xFF { // fill byte
+			off++
+			continue
+		}
+		if m == 0xD8 || (m >= 0xD0 && m <= 0xD7) || m == 0x01 {
+			off += 2
+			continue
+		}
+		n := int(data[off+2])<<8 | int(data[off+3])
+		if n < 2 {
+			return true
+		}
+		switch {
+		case m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC:
+			if m&0x03 == 0x02 {
+				return true
+			}
+			if off+4+6 > len(data) {
+				return true
+			}
+			frameComps = int(data[off+4+5])
+		case m == 0xDA: // SOS
+			if frameComps == 0 {
+				return true
+			}
+			if off+4 >= len(data) {
+				return true
+			}
+			ns := int(data[off+4])
+			return ns < frameComps
+		case m == 0xD9: // EOI before any frame header
+			return true
+		}
+		off += 2 + n
+	}
+	return true
+}
+
 // budgetScale returns num/denom unchanged when the scaled w×h fits maxPix
 // pixels, else the largest factor from factors whose output does; ok is false
 // when even the strongest factor exceeds it. A caller asking for full size of

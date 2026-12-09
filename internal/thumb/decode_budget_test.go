@@ -218,6 +218,58 @@ func TestReadJPEGFrame(t *testing.T) {
 	}
 }
 
+// TestCheckDecodeBudgetUnparsedJPEGFailsClosed: a JPEG whose marker walk cannot
+// reach the SOF is charged at the worst case for its size instead of being let
+// through uncharged. Fill bytes do not defeat the walk (they are not marker
+// segments), so an unread frame is built from more marker segments than the
+// walk's 4096 cap, all of which image.DecodeConfig skips.
+func TestCheckDecodeBudgetUnparsedJPEGFailsClosed(t *testing.T) {
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 64, 64)), nil); err != nil {
+		t.Fatal(err)
+	}
+	orig := buf.Bytes()
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(orig))
+	if err != nil {
+		t.Skipf("image.DecodeConfig on the tiny JPEG: %v", err)
+	}
+	if f := readJPEGFrame(bytes.NewReader(orig), int64(len(orig))); f.blocks == 0 {
+		t.Skip("readJPEGFrame cannot parse the tiny JPEG")
+	}
+
+	inside := func(pad []byte) []byte {
+		return append(append(append([]byte{}, orig[:2]...), pad...), orig[2:]...)
+	}
+	fillPadded := inside(bytes.Repeat([]byte{0xFF}, 5000))
+	if _, _, err := image.DecodeConfig(bytes.NewReader(fillPadded)); err != nil {
+		t.Skipf("image.DecodeConfig on the fill-padded JPEG: %v", err)
+	}
+	var manyMarkers []byte
+	for range 5000 {
+		manyMarkers = append(manyMarkers, 0xFF, 0xE0, 0x00, 0x02) // empty APP0
+	}
+	markerPadded := inside(manyMarkers)
+	if _, _, err := image.DecodeConfig(bytes.NewReader(markerPadded)); err != nil {
+		t.Skipf("image.DecodeConfig on the marker-padded JPEG: %v", err)
+	}
+
+	parsed := decodeCost(cfg, readJPEGFrame(bytes.NewReader(orig), int64(len(orig))), 0)
+	worst := decodeCost(cfg, jpegFrame{blocks: worstJPEGBlocks(cfg), progressive: true}, 0)
+	old := maxDecodeBytes
+	t.Cleanup(func() { maxDecodeBytes = old })
+	maxDecodeBytes = (parsed + worst) / 2
+
+	if err := checkDecodeBudget(bytes.NewReader(orig), int64(len(orig)), nil); err != nil {
+		t.Fatalf("original JPEG within the parsed budget: %v", err)
+	}
+	if err := checkDecodeBudget(bytes.NewReader(fillPadded), int64(len(fillPadded)), nil); err != nil {
+		t.Fatalf("fill-padded JPEG is parsed and within the parsed budget: %v", err)
+	}
+	if err := checkDecodeBudget(bytes.NewReader(markerPadded), int64(len(markerPadded)), nil); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("unparsed-frame JPEG: err = %v, want ErrTooLarge", err)
+	}
+}
+
 // setSOF rewrites data's SOF marker: frame size w×h, SOF2 (progressive) when
 // prog, and every component at 1×1 sampling (4:4:4) when full. The scan data
 // is left alone, so the result only has a valid header.
