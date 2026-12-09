@@ -173,6 +173,7 @@ func Run(w *app.Window, ctrl *Controller) error {
 			if !ctrl.StopImportIndexing(3 * time.Second) {
 				log.Printf("import: exiting with an index scan still running")
 			}
+			ShutdownZenity() // no orphaned pickers / warnings (B-6)
 			ctrl.StopFaces()
 			viewer.Shutdown() // close libmpv (I-19)
 			if !ctrl.DrainDeletions(3 * time.Second) {

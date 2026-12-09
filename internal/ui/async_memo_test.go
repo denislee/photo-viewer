@@ -33,6 +33,10 @@ func TestAsyncMemoOneWorkerNoDuplicates(t *testing.T) {
 		return "v:" + p
 	}
 	for i := range 50 {
+		if i > 0 && i%asyncMemoQueueCap == 0 {
+			// Stay within the queue cap (B-7) so every path gets computed.
+			waitMemoIdle(t, &m)
+		}
 		p := fmt.Sprint(i)
 		if got := m.get(p, "…", compute, nil); got != "…" {
 			t.Fatalf("first get(%s) = %q, want pending", p, got)
@@ -110,4 +114,59 @@ func (a *asyncMemo[T]) set(path string, v T) {
 	}
 	a.m[path] = memoSlot[T]{v: v, ready: true}
 	a.mu.Unlock()
+}
+
+// waitMemoIdle waits until the memo's worker has drained its queue.
+func waitMemoIdle[T any](t *testing.T, a *asyncMemo[T]) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		a.mu.Lock()
+		idle := !a.running
+		a.mu.Unlock()
+		if idle {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("memo worker never went idle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestAsyncMemoQueueCapped covers B-7: holding an arrow key through many
+// items while the worker is busy must not queue a lookup per item. Only the
+// newest few run once the worker frees up, and a dropped path is queued
+// again (not stuck pending) when it is asked for later.
+func TestAsyncMemoQueueCapped(t *testing.T) {
+	var m asyncMemo[int]
+	release := make(chan struct{})
+	var computed atomic.Int32
+	compute := func(p string) int {
+		if p == "busy" {
+			<-release
+		}
+		computed.Add(1)
+		return 1
+	}
+	m.get("busy", 0, compute, nil)
+	time.Sleep(10 * time.Millisecond) // let the worker pick "busy"
+	const n = 200
+	for i := range n {
+		m.get(fmt.Sprint(i), 0, compute, nil)
+	}
+	close(release)
+	waitMemoIdle(t, &m)
+	// "busy" + at most asyncMemoQueueCap of the 200 held-key requests.
+	if got := computed.Load(); got > asyncMemoQueueCap+1 {
+		t.Fatalf("computed %d lookups after paging through %d items, want <= %d", got, n, asyncMemoQueueCap+1)
+	}
+	if got := m.get(fmt.Sprint(n-1), 0, compute, nil); got != 1 {
+		t.Errorf("newest path = %d, want its computed value", got)
+	}
+	m.get("0", 0, compute, nil) // dropped earlier: must be queued again
+	waitMemoIdle(t, &m)
+	if got := m.get("0", 0, compute, nil); got != 1 {
+		t.Errorf("dropped path re-requested = %d, want computed", got)
+	}
 }

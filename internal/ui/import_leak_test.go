@@ -49,6 +49,7 @@ func stubRootUnmount(t *testing.T, fn func(mount string, pw []byte) error) {
 // so a later Close retries it with the same credential. After
 // maxUnmountTries failures it is given up and its password wiped.
 func TestFailedUnmountKeepsAuthAndRequeues(t *testing.T) {
+	installFakeRetryClock(t) // no real retry timer outliving the stub
 	fail := true
 	var calls []string
 	stubRootUnmount(t, func(mount string, pw []byte) error {

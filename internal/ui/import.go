@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -60,6 +59,16 @@ var (
 	unmountDeviceFn = unmountDevice
 	mountAsRootFn   = mountDeviceAsRoot
 	unmountAsRootFn = unmountDeviceAsRoot
+)
+
+// stopper is the part of *time.Timer the unmount retry uses.
+type stopper interface{ Stop() bool }
+
+// importNow and unmountRetryAfterFn are the clock of the unmount retry
+// (ML-56); tests swap in a fake one.
+var (
+	importNow           = time.Now
+	unmountRetryAfterFn = func(d time.Duration, f func()) stopper { return time.AfterFunc(d, f) }
 )
 
 // inboxProbe reports whether the Inbox holds at least one importable file,
@@ -144,6 +153,22 @@ type ImportView struct {
 	sdBtns     []widget.Clickable
 	sdAuthDev  *removableDevice
 
+	// Mount lifecycle (ML-56, B-5), guarded by mu. mountOps counts the
+	// mounts and releases in flight, so Shutdown can wait for them;
+	// mountOpsIdle is closed when it drops to zero. opsCtx parents every
+	// mount/unmount attempt and is cancelled when Shutdown's deadline passes.
+	// shutDown is set when Shutdown starts (no new mounts, no retry timer);
+	// shutDrained once it has taken the final sdMounts, after which a release
+	// that fails abandons the mount (password wiped) instead of requeueing
+	// it. retryTimer is the backoff retry of releases that failed.
+	mountOps     int
+	mountOpsIdle chan struct{}
+	opsCtx       context.Context
+	opsCancel    context.CancelFunc
+	shutDown     bool
+	shutDrained  bool
+	retryTimer   stopper
+
 	// UI state.
 	closeBtn      widget.Clickable
 	startBtn      widget.Clickable
@@ -169,6 +194,7 @@ type sdMount struct {
 	MountPath  string    // where it is mounted: the import source it backs
 	auth       *rootAuth // non-nil when mounted with sudo
 	tries      int       // failed unmount attempts so far (maxUnmountTries)
+	failedAt   time.Time // first failed unmount (unmountPasswordDeadline)
 }
 
 // NewImportView wires the import overlay.
@@ -215,7 +241,7 @@ func (v *ImportView) Show() {
 	v.sdMounts = nil
 	v.sdBtns = nil
 	if len(stale) > 0 {
-		go v.unmountAll(stale)
+		v.goUnmountAllLocked(stale)
 	}
 	cfg := GetConfig()
 	v.deleteCheck.Value = cfg.ImportDeleteSource
@@ -290,11 +316,13 @@ func (v *ImportView) Close() {
 	// A password request dies with the overlay (ML-24): nothing waits for the
 	// editor any more, so a typed but unsubmitted password must not stay in it.
 	v.sdAuthDev = nil
+	if len(mounts) > 0 {
+		// Registered before mu is released, so a Shutdown racing this Close
+		// waits for the release instead of missing it (B-5).
+		v.goUnmountAllLocked(mounts)
+	}
 	v.mu.Unlock()
 	v.clearPassword()
-	if len(mounts) > 0 {
-		go v.unmountAll(mounts)
-	}
 	if v.OnClose != nil {
 		v.OnClose()
 	}
@@ -313,33 +341,187 @@ func (v *ImportView) clearPassword() {
 	}
 }
 
+// shutdownMountGrace is how long Shutdown still waits, after its deadline
+// cancelled them, for in-flight mounts and releases to return.
+const shutdownMountGrace = time.Second
+
 // maxUnmountTries bounds how often a mount whose release failed is retried
-// (each Show / Close / run cleanup retries the queue once) before the app
-// gives up on it, wipes its password and logs the path for manual cleanup.
-const maxUnmountTries = 3
+// before the app gives up on it, wipes its password and logs the path for
+// manual cleanup. The view retries on its own after unmountRetryDelays
+// (ML-56); a Show, Close or run cleanup in between retries it too.
+const maxUnmountTries = 4
+
+// unmountRetryDelays[i] is the wait before retrying a mount that has failed
+// i+1 times: 15 s, 2 min, 10 min, then the fourth failure abandons it.
+var unmountRetryDelays = []time.Duration{15 * time.Second, 2 * time.Minute, 10 * time.Minute}
+
+// unmountPasswordDeadline is the longest a failed mount keeps its sudo
+// password, counted from its first failed release, whatever its try count
+// (ML-56: ML-24 keeps the password only as long as the mount needs it).
+const unmountPasswordDeadline = 15 * time.Minute
+
+func unmountRetryDelay(tries int) time.Duration {
+	return unmountRetryDelays[min(max(tries-1, 0), len(unmountRetryDelays)-1)]
+}
+
+// beginMountOpLocked registers a mount or release in flight (B-5) and
+// returns the context its attempts derive from, plus whether Shutdown has
+// already taken the final sdMounts. Every call must be paired with
+// endMountOp. mu must be held.
+func (v *ImportView) beginMountOpLocked() (context.Context, bool) {
+	if v.opsCtx == nil {
+		v.opsCtx, v.opsCancel = context.WithCancel(context.Background())
+	}
+	v.mountOps++
+	return v.opsCtx, v.shutDrained
+}
+
+func (v *ImportView) beginMountOp() (context.Context, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.beginMountOpLocked()
+}
+
+func (v *ImportView) endMountOp() {
+	v.mu.Lock()
+	v.mountOps--
+	if v.mountOps == 0 && v.mountOpsIdle != nil {
+		close(v.mountOpsIdle)
+		v.mountOpsIdle = nil
+	}
+	v.mu.Unlock()
+}
+
+// waitMountOps waits until no mount or release is in flight, or ctx ends.
+// It reports whether they all finished.
+func (v *ImportView) waitMountOps(ctx context.Context) bool {
+	v.mu.Lock()
+	if v.mountOps == 0 {
+		v.mu.Unlock()
+		return true
+	}
+	if v.mountOpsIdle == nil {
+		v.mountOpsIdle = make(chan struct{})
+	}
+	idle := v.mountOpsIdle
+	v.mu.Unlock()
+	select {
+	case <-idle:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
 
 // unmountAll releases mounts, 30 s per mount. A mount whose release fails
-// (busy, a wedged udisks) is put back on sdMounts with its password kept, so
-// the next Show, Close, run cleanup or Shutdown retries it, instead of
-// leaving it mounted with a credential the app has already wiped (ML-25).
+// (busy, a wedged udisks) is put back on sdMounts with its password kept and
+// retried on a backoff timer (ML-56), instead of leaving it mounted with a
+// credential the app has already wiped (ML-25). After maxUnmountTries
+// failures, or unmountPasswordDeadline, it is abandoned and its password
+// wiped.
 func (v *ImportView) unmountAll(mounts []sdMount) {
-	failed := v.unmountEach(context.Background(), mounts)
+	ctx, down := v.beginMountOp()
+	defer v.endMountOp()
+	v.releaseMounts(ctx, mounts, down)
+}
+
+// goUnmountAllLocked is unmountAll on its own goroutine, registered with the
+// in-flight count before it returns so Shutdown cannot miss it (B-5). mu
+// must be held.
+func (v *ImportView) goUnmountAllLocked(mounts []sdMount) {
+	ctx, down := v.beginMountOpLocked()
+	go func() {
+		defer v.endMountOp()
+		v.releaseMounts(ctx, mounts, down)
+	}()
+}
+
+// releaseMounts is the body of unmountAll for an already registered op.
+func (v *ImportView) releaseMounts(ctx context.Context, mounts []sdMount, down bool) {
+	failed := v.unmountEach(ctx, mounts)
 	if len(failed) == 0 {
 		return
 	}
+	now := importNow()
 	var requeue []sdMount
 	for _, m := range failed {
-		if m.tries >= maxUnmountTries {
+		if down || m.tries >= maxUnmountTries || now.Sub(m.failedAt) >= unmountPasswordDeadline {
 			v.abandonMount(m)
 			continue
 		}
 		requeue = append(requeue, m)
 	}
-	if len(requeue) > 0 {
-		v.mu.Lock()
-		v.sdMounts = append(v.sdMounts, requeue...)
-		v.mu.Unlock()
+	if len(requeue) == 0 {
+		return
 	}
+	v.mu.Lock()
+	if v.shutDrained {
+		// Shutdown no longer looks at sdMounts. (Before it drains, the
+		// mount is requeued and Shutdown retries it once.)
+		v.mu.Unlock()
+		for _, m := range requeue {
+			v.abandonMount(m)
+		}
+		return
+	}
+	v.sdMounts = append(v.sdMounts, requeue...)
+	v.armUnmountRetryLocked()
+	v.mu.Unlock()
+}
+
+// armUnmountRetryLocked schedules the next retry of the failed mounts on
+// sdMounts, unless one is already scheduled. mu must be held.
+func (v *ImportView) armUnmountRetryLocked() {
+	if v.retryTimer != nil || v.shutDown {
+		return
+	}
+	now := importNow()
+	delay := time.Duration(-1)
+	for _, m := range v.sdMounts {
+		if m.tries == 0 {
+			continue
+		}
+		d := unmountRetryDelay(m.tries)
+		if left := m.failedAt.Add(unmountPasswordDeadline).Sub(now); left < d {
+			d = max(left, 0)
+		}
+		if delay < 0 || d < delay {
+			delay = d
+		}
+	}
+	if delay < 0 {
+		return
+	}
+	v.retryTimer = unmountRetryAfterFn(delay, v.retryUnmounts)
+}
+
+// retryUnmounts is the retry timer's callback: it takes every mount whose
+// release already failed off sdMounts and tries again. No Show or Close is
+// needed, so a password never outlives the retries (ML-56).
+func (v *ImportView) retryUnmounts() {
+	v.mu.Lock()
+	v.retryTimer = nil
+	if v.shutDown {
+		v.mu.Unlock()
+		return
+	}
+	var due, keep []sdMount
+	for _, m := range v.sdMounts {
+		if m.tries > 0 {
+			due = append(due, m)
+		} else {
+			keep = append(keep, m)
+		}
+	}
+	if len(due) == 0 {
+		v.mu.Unlock()
+		return
+	}
+	v.sdMounts = keep
+	ctx, down := v.beginMountOpLocked()
+	v.mu.Unlock()
+	defer v.endMountOp()
+	v.releaseMounts(ctx, due, down)
 }
 
 // unmountEach tries to release each mount once, each attempt bounded by 30 s
@@ -358,6 +540,9 @@ func (v *ImportView) unmountEach(parent context.Context, mounts []sdMount) (fail
 		cancel()
 		if err != nil {
 			m.tries++
+			if m.failedAt.IsZero() {
+				m.failedAt = importNow()
+			}
 			v.appendLog("[WARN] Could not unmount " + m.DevicePath + ": " + err.Error())
 			failed = append(failed, m)
 			continue
@@ -385,15 +570,32 @@ func (v *ImportView) abandonMount(m sdMount) {
 // import, waits for its cleanup (which releases the mounts it read from), then
 // releases every mount the view still holds — all within timeout. A mount
 // that cannot be released in time has its password wiped and its path logged.
+//
+// It also waits for mounts still being released by Close's goroutine or
+// still being mounted by mountAndAdd (B-5), and its deadline bounds them:
+// when it passes, opsCtx is cancelled, which cuts every attempt's own 30 s
+// context short.
 func (v *ImportView) Shutdown(timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	v.mu.Lock()
 	v.Open = false
 	v.sdAuthDev = nil
+	v.shutDown = true
+	if v.retryTimer != nil {
+		v.retryTimer.Stop()
+		v.retryTimer = nil
+	}
+	if v.opsCtx == nil {
+		v.opsCtx, v.opsCancel = context.WithCancel(context.Background())
+	}
+	opsCancel := v.opsCancel
 	stop, done := v.cancelImport, v.runDone
 	running := v.running
 	v.mu.Unlock()
+	defer opsCancel()
+	stopOps := context.AfterFunc(ctx, opsCancel)
+	defer stopOps()
 	if running && stop != nil {
 		stop()
 	}
@@ -404,9 +606,19 @@ func (v *ImportView) Shutdown(timeout time.Duration) {
 			log.Printf("import: exiting with the import still running")
 		}
 	}
+	if !v.waitMountOps(ctx) {
+		// The deadline cancelled opsCtx: the attempts' tools are being
+		// killed, so they return (and abandon their mounts) promptly.
+		grace, cancelGrace := context.WithTimeout(context.Background(), shutdownMountGrace)
+		if !v.waitMountOps(grace) {
+			log.Printf("import: exiting with a mount or unmount still in flight")
+		}
+		cancelGrace()
+	}
 	v.mu.Lock()
 	mounts := v.sdMounts
 	v.sdMounts = nil
+	v.shutDrained = true
 	v.mu.Unlock()
 	for _, m := range v.unmountEach(ctx, mounts) {
 		v.abandonMount(m)
@@ -455,7 +667,11 @@ func (v *ImportView) handleSDDeviceClick(dev removableDevice) { v.mountAndAdd(de
 func (v *ImportView) mountAndAdd(dev removableDevice, password []byte) {
 	auth := &rootAuth{pw: password}
 	v.mu.Lock()
-	if v.sdBusyDev != "" {
+	// Registered so Shutdown waits for a mount in flight and releases it,
+	// instead of exiting with the card mounted (B-5).
+	opsCtx, _ := v.beginMountOpLocked()
+	defer v.endMountOp()
+	if v.sdBusyDev != "" || v.shutDown {
 		v.mu.Unlock()
 		auth.wipe()
 		return
@@ -471,7 +687,7 @@ func (v *ImportView) mountAndAdd(dev removableDevice, password []byte) {
 	mountPath := dev.Mountpoint
 	mountedByUs := false
 	if mountPath == "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(opsCtx, 30*time.Second)
 		var path string
 		var err error
 		if password != nil {
@@ -523,10 +739,11 @@ func (v *ImportView) mountAndAdd(dev removableDevice, password []byte) {
 	}
 	v.mu.Lock()
 	v.sdBusyDev = ""
-	if mountedByUs && !v.Open && !v.running {
-		// The overlay was closed while the mount was in flight: Close has
-		// already released the mounts it knew about, so release this one now
-		// instead of leaving the card mounted (IMP-18).
+	if mountedByUs && (v.shutDown || (!v.Open && !v.running)) {
+		// The overlay was closed (or the app is exiting) while the mount was
+		// in flight: Close / Shutdown has already released the mounts it knew
+		// about, so release this one now instead of leaving the card mounted
+		// (IMP-18, B-5).
 		v.mu.Unlock()
 		v.unmountAll([]sdMount{m})
 		return
@@ -1027,20 +1244,6 @@ func (v *ImportView) pickSources(asDir bool) {
 	if added && v.invalidate != nil {
 		v.invalidate()
 	}
-}
-
-// runZenity invokes zenity with the given args and returns the trimmed stdout.
-// Exit code 1 is "user cancelled" — return empty string with no error.
-func runZenity(args ...string) (string, error) {
-	cmd := exec.Command("zenity", args...)
-	out, err := cmd.Output()
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 1 {
-			return "", nil
-		}
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
 }
 
 // commitAddPath consumes the editor input. asDir=true treats it as a folder,

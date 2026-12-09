@@ -11,7 +11,8 @@ import "sync"
 // worker takes the most recently requested path first, so the item on screen
 // is answered before the ones the user has already paged past. The map holds
 // a not-ready slot for a queued path, which is how a second get knows not to
-// queue it again (G6-04). It is bulk-cleared of ready values once it reaches
+// queue it again (G6-04). The queue keeps only the newest asyncMemoQueueCap
+// paths (B-7). The map is bulk-cleared of ready values once it reaches
 // viewerMetaCap; recomputing is cheap, so that beats a full LRU.
 //
 // The zero value is ready to use.
@@ -21,6 +22,11 @@ type asyncMemo[T any] struct {
 	queue   []string // paths waiting for the worker, newest last
 	running bool
 }
+
+// asyncMemoQueueCap bounds the paths waiting for the worker. The viewer only
+// asks for the item on screen, so anything beyond the last few requests is
+// an item the user has already paged past (B-7).
+const asyncMemoQueueCap = 4
 
 type memoSlot[T any] struct {
 	v     T
@@ -44,6 +50,19 @@ func (a *asyncMemo[T]) get(path string, pending T, compute func(string) T, inval
 		a.m = make(map[string]memoSlot[T])
 	}
 	a.m[path] = memoSlot[T]{}
+	if len(a.queue) >= asyncMemoQueueCap {
+		// Holding an arrow key through N items would otherwise queue N
+		// lookups that run long after the key is released (B-7). The oldest
+		// queued paths are the ones paged past longest ago: drop them and
+		// their not-ready slots, so a later get for one queues it again.
+		drop := len(a.queue) - asyncMemoQueueCap + 1
+		for _, p := range a.queue[:drop] {
+			delete(a.m, p)
+		}
+		n := copy(a.queue, a.queue[drop:])
+		clear(a.queue[n:])
+		a.queue = a.queue[:n]
+	}
 	a.queue = append(a.queue, path)
 	if !a.running {
 		a.running = true

@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"gioui.org/io/pointer"
@@ -59,6 +60,16 @@ type DuplicatesView struct {
 	groups    []cache.DuplicateGroup
 	selected  int
 	statusMsg string
+
+	// haveResult is true while groups holds a finished pass's result. Show
+	// reuses it instead of re-hashing (B-8) as long as the index generation
+	// is still resultGen (a Rebuild bumps it). Once the view has stayed
+	// closed for resultTTL the result is released (ML-49), so the next Show
+	// hashes again.
+	haveResult   bool
+	resultGen    uint64
+	releaseTimer *time.Timer
+	resultTTL    time.Duration // 0 = dupResultTTL; tests shorten it
 
 	cancel context.CancelFunc
 
@@ -120,18 +131,64 @@ func (d *DuplicatesView) removeOne(path string) bool {
 	return true
 }
 
+// dupResultTTL is how long a finished result is kept while the view is
+// closed (after Close, or after a pass finishes behind a closed view)
+// before it is released.
+const dupResultTTL = 2 * time.Minute
+
 // Show opens the overlay. If a hashing pass is already running (because a
 // previous Close just hid the window) the live state is preserved so the
-// user can keep watching its progress; otherwise a fresh pass kicks off.
+// user can keep watching its progress. A finished result that has not been
+// released yet, and whose index generation still matches, is shown again
+// without re-hashing (B-8). Otherwise a fresh pass kicks off.
 func (d *DuplicatesView) Show() {
 	d.mu.Lock()
-	if d.hashing {
+	if d.hashing || (d.haveResult && d.idx.Generation() == d.resultGen) {
 		d.Open = true
+		d.stopReleaseLocked()
 		d.mu.Unlock()
 		return
 	}
 	d.mu.Unlock()
 	d.startHash()
+}
+
+// armReleaseLocked schedules the release of pass gen's result once the view
+// has stayed closed for resultTTL. d.mu must be held.
+func (d *DuplicatesView) armReleaseLocked(gen int) {
+	d.stopReleaseLocked()
+	if !d.haveResult && len(d.groups) == 0 {
+		return
+	}
+	ttl := d.resultTTL
+	if ttl <= 0 {
+		ttl = dupResultTTL
+	}
+	d.releaseTimer = time.AfterFunc(ttl, func() {
+		d.mu.Lock()
+		if d.gen == gen && !d.Open && !d.hashing {
+			d.releaseLocked()
+		}
+		d.mu.Unlock()
+	})
+}
+
+func (d *DuplicatesView) stopReleaseLocked() {
+	if d.releaseTimer != nil {
+		d.releaseTimer.Stop()
+		d.releaseTimer = nil
+	}
+}
+
+// releaseLocked drops the kept result (ML-49). d.mu must be held.
+func (d *DuplicatesView) releaseLocked() {
+	d.groups = nil
+	d.haveResult = false
+	d.selected = -1
+	d.confirming = false
+	d.confirmingAll = false
+	d.statusMsg = ""
+	d.releaseTimer = nil
 }
 
 // Rescan cancels any in-flight pass and restarts hashing from scratch. Bound
@@ -150,8 +207,10 @@ func (d *DuplicatesView) Rescan() {
 // startHash resets duplicate state and launches a fresh hashAndScan goroutine.
 func (d *DuplicatesView) startHash() {
 	d.mu.Lock()
+	d.stopReleaseLocked()
 	d.Open = true
 	d.groups = nil
+	d.haveResult = false
 	d.selected = -1
 	d.hashing = true
 	d.done = 0
@@ -176,9 +235,19 @@ func (d *DuplicatesView) startHash() {
 
 // Close hides the overlay. A hashing pass that is still running is left
 // running in the background so the user can reopen the overlay later to see
-// the result without restarting the work.
+// the result without restarting the work. A finished result is kept for
+// resultTTL so a quick reopen shows it, then released (ML-49). The row
+// Clickables are UI-goroutine state that Layout rebuilds lazily, so they
+// are dropped right away.
 func (d *DuplicatesView) Close() {
+	d.mu.Lock()
 	d.Open = false
+	if !d.hashing {
+		d.armReleaseLocked(d.gen)
+	}
+	d.mu.Unlock()
+	clear(d.groupClicks)
+	d.groupClicks = nil
 	if d.OnClose != nil {
 		d.OnClose()
 	}
@@ -249,13 +318,21 @@ func (d *DuplicatesView) hashAndScan(ctx context.Context, gen int, cancel contex
 	if ctx.Err() != nil {
 		return
 	}
+	idxGen := d.idx.Generation()
 	groups := d.pruneMissing(d.idx.FindDuplicates())
 	d.mu.Lock()
 	// Publish results only if we're still the current pass.
 	if d.gen == gen {
 		d.hashing = false
 		d.groups = groups
+		d.haveResult = true
+		d.resultGen = idxGen
 		d.statusMsg = fmt.Sprintf("%d duplicate group(s)", len(groups))
+		if !d.Open {
+			// Finished behind a closed view: keep it for a reopen, but
+			// not for the rest of the session (ML-49).
+			d.armReleaseLocked(gen)
+		}
 	}
 	d.mu.Unlock()
 	if d.invalidate != nil {
@@ -517,6 +594,8 @@ func (d *DuplicatesView) removeBatch(sets []DupResolution) {
 func (d *DuplicatesView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	if d.closeBtn.Clicked(gtx) {
 		d.Close()
+		// Drawing on would rebuild the row Clickables Close just dropped.
+		return layout.Dimensions{}
 	}
 	if d.rescanBtn.Clicked(gtx) {
 		d.Rescan()

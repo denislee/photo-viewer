@@ -2,6 +2,9 @@ package ui
 
 import (
 	"context"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -100,4 +103,64 @@ func TestPauseAfterCancelIsInert(t *testing.T) {
 	if p.IsPaused() {
 		t.Fatal("Pause after cancel closed the gate")
 	}
+}
+
+// TestPauseRacingCancelNeverStrands is the ML-55 regression: a Pause click
+// racing the context cancel must never leave the gate closed once the
+// cancel hook has run. Before the fix, the ctx check in Process.Pause and the
+// gate's Pause were not atomic with the hook's Resume, and about 50 of 200k
+// iterations stranded a closed gate (the worker parked in Wait forever).
+func TestPauseRacingCancelNeverStrands(t *testing.T) {
+	const iters = 200_000
+	reg := NewProcessRegistry(nil)
+	workers := max(runtime.GOMAXPROCS(0), 1)
+	var stuckN atomic.Int64
+	var wg sync.WaitGroup
+	for w := range workers {
+		n := iters / workers
+		if w == 0 {
+			n += iters % workers
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stuckN.Add(int64(pauseCancelRaces(reg, n)))
+		}()
+	}
+	wg.Wait()
+	if stuck := stuckN.Load(); stuck != 0 {
+		t.Fatalf("%d of %d gates stayed closed after cancel", stuck, iters)
+	}
+}
+
+// pauseCancelRaces runs n Pause-vs-cancel races and returns how many left
+// the gate closed once the cancel hook had had time to run.
+func pauseCancelRaces(reg *ProcessRegistry, n int) int {
+	stuck := 0
+	start := make(chan struct{})
+	for range n {
+		ctx, cancel := context.WithCancel(context.Background())
+		p := reg.Begin(ctx, ProcScan, "t", nil, true)
+		done := make(chan struct{})
+		go func() {
+			<-start
+			p.Pause()
+			close(done)
+		}()
+		start <- struct{}{}
+		cancel()
+		<-done
+		if p.IsPaused() {
+			// The AfterFunc may simply not have run yet; give it time.
+			deadline := time.Now().Add(200 * time.Millisecond)
+			for p.IsPaused() && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if p.IsPaused() {
+				stuck++
+			}
+		}
+		p.End()
+	}
+	return stuck
 }

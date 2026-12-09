@@ -52,10 +52,16 @@ func (k ProcKind) String() string {
 // loop boundaries. Pause() flips the gate closed; Resume() lets every
 // waiter through. Cancel paths must Resume() so workers can observe the
 // context cancellation and exit instead of sleeping forever.
+//
+// cancel() opens the gate for good: it is what the process's context hook
+// calls, and owning that state under g.mu makes a Pause racing the cancel
+// atomic with it. A Pause that lost the race used to close the gate after
+// its only automatic release had fired, parking the worker forever (ML-55).
 type PauseGate struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	paused bool
+	mu        sync.Mutex
+	cond      *sync.Cond
+	paused    bool
+	cancelled bool
 }
 
 func NewPauseGate() *PauseGate {
@@ -72,9 +78,21 @@ func (g *PauseGate) Wait() {
 	g.mu.Unlock()
 }
 
+// Pause closes the gate. It is a no-op once the gate has been cancelled.
 func (g *PauseGate) Pause() {
 	g.mu.Lock()
-	g.paused = true
+	if !g.cancelled {
+		g.paused = true
+	}
+	g.mu.Unlock()
+}
+
+// cancel opens the gate permanently and releases every waiter.
+func (g *PauseGate) cancel() {
+	g.mu.Lock()
+	g.cancelled = true
+	g.paused = false
+	g.cond.Broadcast()
 	g.mu.Unlock()
 }
 
@@ -162,7 +180,10 @@ func (p *Process) Pause() {
 		return
 	}
 	// A cancelled process must not re-close the gate: its AfterFunc already
-	// fired, so nothing would ever release the worker again (U5-03).
+	// fired, so nothing would ever release the worker again (U5-03). The
+	// ctx check covers a cancel whose hook has not run yet; the gate's own
+	// cancelled flag covers the hook running between the check and Pause
+	// (ML-55).
 	if p.gate != nil && p.ctx.Err() == nil {
 		p.gate.Pause()
 	}
@@ -372,7 +393,7 @@ func (r *ProcessRegistry) Begin(ctx context.Context, kind ProcKind, title string
 	}
 	p.ctx = ctx
 	if p.gate != nil {
-		p.stopResume = context.AfterFunc(ctx, p.gate.Resume)
+		p.stopResume = context.AfterFunc(ctx, p.gate.cancel)
 	}
 	r.procs = append(r.procs, p)
 	r.mu.Unlock()
