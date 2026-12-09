@@ -178,6 +178,9 @@ type Controller struct {
 	// but before RemoveEntries, leaving ghost rows until a Rebuild.
 	deletions sync.WaitGroup
 
+	// imports coalesces IndexImported's scans (ML-57); see importIndexer.
+	imports importIndexer
+
 	// faces is the face-recognition state (pipeline, detection pass, people
 	// undo stack); see controller_faces.go.
 	faces faceState
@@ -495,6 +498,20 @@ func (c *Controller) ApplyMove(oldPath, newPath string) error {
 	return c.index.RemoveEntry(oldPath)
 }
 
+// importIndexer is IndexImported's state (ML-57): at most one index scan
+// runs; flushes that arrive meanwhile merge their dirs and dates into the
+// pending set, which the running loop scans next. mu guards every field.
+type importIndexer struct {
+	mu      sync.Mutex
+	running bool
+	dirs    []string // pending, in arrival order
+	seen    map[string]bool
+	dates   map[string]time.Time
+	final   bool               // a pending final call: detect faces after the scan
+	cancel  context.CancelFunc // the running round's
+	done    chan struct{}      // closed when the running loop exits
+}
+
 // IndexImported indexes what an import filed into outbox, so the new files
 // show up in the grid and sidebar without a manual rescan (I-03 step 4). A
 // running import calls it every so often and once more at the end (final),
@@ -506,6 +523,12 @@ func (c *Controller) ApplyMove(oldPath, newPath string) error {
 // registers in the process bar like any other and refreshes the active
 // directory as it commits; the final call then detects faces. A dir outside
 // the library root is ignored: the index only covers the library.
+//
+// Calls are coalesced like scheduleRefreshOpts (ML-57): while a scan runs,
+// later calls only add their dirs and dates to a pending set that one more
+// scan picks up, so slow flushes never pile up concurrent walks. The scan
+// runs under a context Rebuild and the window's exit cancel
+// (stopImportIndexing).
 func (c *Controller) IndexImported(outbox string, dirs []string, dates map[string]time.Time, final bool) {
 	var inLib []string
 	for _, d := range dirs {
@@ -516,17 +539,109 @@ func (c *Controller) IndexImported(outbox string, dirs []string, dates map[strin
 	if len(inLib) == 0 && !final {
 		return
 	}
-	go func() {
-		if len(inLib) > 0 {
-			c.scanDirs(context.Background(), inLib, false)
-			if err := c.index.SetProbedMediaDates(dates); err != nil {
-				log.Printf("import: cache media dates: %v", err)
+	st := &c.imports
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, d := range inLib {
+		if !st.seen[d] {
+			if st.seen == nil {
+				st.seen = map[string]bool{}
+			}
+			st.seen[d] = true
+			st.dirs = append(st.dirs, d)
+		}
+	}
+	if len(inLib) > 0 && len(dates) > 0 {
+		if st.dates == nil {
+			st.dates = make(map[string]time.Time, len(dates))
+		}
+		for p, t := range dates {
+			st.dates[p] = t
+		}
+	}
+	st.final = st.final || final
+	if st.running {
+		return
+	}
+	st.running = true
+	st.done = make(chan struct{})
+	go c.runImportIndexing(st.done)
+}
+
+// runImportIndexing scans the pending import dirs until none are left.
+func (c *Controller) runImportIndexing(done chan struct{}) {
+	st := &c.imports
+	defer close(done)
+	for {
+		st.mu.Lock()
+		dirs, dates, final := st.dirs, st.dates, st.final
+		if len(dirs) == 0 && !final {
+			st.running = false
+			st.done = nil
+			st.mu.Unlock()
+			return
+		}
+		st.dirs, st.seen, st.dates, st.final = nil, nil, nil, false
+		ctx, cancel := context.WithCancel(context.Background())
+		st.cancel = cancel
+		st.mu.Unlock()
+
+		if len(dirs) > 0 {
+			importScan(c, ctx, dirs)
+			// A cancelled scan (Rebuild, exit) may not have written the rows;
+			// the backfill probes whatever is left without a date.
+			if ctx.Err() == nil {
+				if err := c.index.SetProbedMediaDates(dates); err != nil {
+					log.Printf("import: cache media dates: %v", err)
+				}
 			}
 		}
-		if final && c.facesRunning() {
+		if final && ctx.Err() == nil && c.facesRunning() {
 			c.DetectFaces()
 		}
+		cancel()
+		st.mu.Lock()
+		st.cancel = nil
+		st.mu.Unlock()
+	}
+}
+
+// stopImportIndexing cancels a running import index scan, drops the pending
+// dirs and waits for the loop to exit (Rebuild: before the index is wiped,
+// B-4). A later IndexImported starts afresh.
+func (c *Controller) stopImportIndexing() {
+	st := &c.imports
+	st.mu.Lock()
+	st.dirs, st.seen, st.dates, st.final = nil, nil, nil, false
+	if st.cancel != nil {
+		st.cancel()
+	}
+	done := st.done
+	st.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+// StopImportIndexing is stopImportIndexing bounded by timeout, for the
+// window's exit path (ML-57). It reports whether the scan stopped in time.
+func (c *Controller) StopImportIndexing(timeout time.Duration) bool {
+	stopped := make(chan struct{})
+	go func() {
+		c.stopImportIndexing()
+		close(stopped)
 	}()
+	select {
+	case <-stopped:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// importScan indexes the date folders an import filed into; a seam for tests.
+var importScan = func(c *Controller, ctx context.Context, dirs []string) {
+	c.scanDirs(ctx, dirs, false)
 }
 
 // inLibrary returns p's absolute path and whether it lies inside the library

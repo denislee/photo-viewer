@@ -168,6 +168,10 @@ func Run(w *app.Window, ctrl *Controller) error {
 			// Cancel a running import and release the cards it mounted
 			// (ML-25) before anything it uses is torn down.
 			imports.Shutdown(10 * time.Second)
+			// Its last OnFiled may have started an index scan (ML-57).
+			if !ctrl.StopImportIndexing(3 * time.Second) {
+				log.Printf("import: exiting with an index scan still running")
+			}
 			ctrl.StopFaces()
 			viewer.Shutdown() // close libmpv (I-19)
 			if !ctrl.DrainDeletions(3 * time.Second) {

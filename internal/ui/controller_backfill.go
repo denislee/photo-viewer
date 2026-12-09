@@ -55,19 +55,29 @@ func (c *Controller) backfill() {
 		return
 	}
 
-	// Step 2: probe the capture date of every row that lacks one.
-	paths, err := c.index.PathsMissingMediaDate(-1) // SQLite LIMIT -1 = no limit
+	// Step 2: probe the capture date of every row that lacks one, one keyset
+	// page at a time: a 100k-row library would otherwise hold every path for
+	// the whole ~40 min pass (ML-47).
+	total, err := c.index.CountMissingMediaDate()
 	if err != nil {
-		log.Printf("backfill: list missing media dates: %v", err)
+		log.Printf("backfill: count missing media dates: %v", err)
 		return
 	}
 	proc.SetStatus("Reading capture dates")
-	proc.SetTotal(int64(len(paths)))
+	proc.SetTotal(int64(total))
 
 	const chunkSize = 500
-	for start := 0; start < len(paths); start += chunkSize {
-		end := min(start+chunkSize, len(paths))
-		chunk := paths[start:end]
+	after := ""
+	for {
+		chunk, err := c.index.PathsMissingMediaDate(after, chunkSize)
+		if err != nil {
+			log.Printf("backfill: list missing media dates: %v", err)
+			return
+		}
+		if len(chunk) == 0 {
+			return
+		}
+		after = chunk[len(chunk)-1]
 		dates := make([]time.Time, len(chunk))
 		ok := make([]bool, len(chunk))
 		workpool.RunIndexed(ctx, len(chunk), 2, func(k int) {

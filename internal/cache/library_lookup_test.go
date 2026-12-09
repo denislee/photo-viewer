@@ -120,7 +120,7 @@ func TestPathsMissingMediaDate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := idx.PathsMissingMediaDate(10)
+	got, err := idx.PathsMissingMediaDate("", 10)
 	if err != nil {
 		t.Fatalf("PathsMissingMediaDate: %v", err)
 	}
@@ -128,12 +128,23 @@ func TestPathsMissingMediaDate(t *testing.T) {
 		t.Fatalf("PathsMissingMediaDate = %v, want [/lib/a.jpg /lib/c.jpg]", got)
 	}
 
-	limited, err := idx.PathsMissingMediaDate(1)
+	limited, err := idx.PathsMissingMediaDate("", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(limited) != 1 || limited[0] != "/lib/a.jpg" {
 		t.Fatalf("PathsMissingMediaDate(1) = %v, want [/lib/a.jpg]", limited)
+	}
+	// The next keyset page starts after the last path seen (ML-47).
+	next, err := idx.PathsMissingMediaDate(limited[0], 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next) != 1 || next[0] != "/lib/c.jpg" {
+		t.Fatalf("PathsMissingMediaDate(after a, 1) = %v, want [/lib/c.jpg]", next)
+	}
+	if n, err := idx.CountMissingMediaDate(); err != nil || n != 2 {
+		t.Fatalf("CountMissingMediaDate = %d, %v; want 2", n, err)
 	}
 }
 

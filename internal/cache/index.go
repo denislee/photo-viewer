@@ -878,15 +878,7 @@ func (i *Index) pageEntries(where string, args []any, visit func(Entry) bool) {
 	const pageSize = 1000
 	lastPath := ""
 	for {
-		qargs := append(append(make([]any, 0, len(args)+2), args...), lastPath, pageSize)
-		rows, err := i.db.Query(
-			entrySelect+" WHERE "+where+"path > ? ORDER BY path LIMIT ?",
-			qargs...)
-		if err != nil {
-			return
-		}
-		page := scanEntries(rows, pageSize)
-		rows.Close()
+		page := i.entriesPage(where, args, lastPath, pageSize)
 		if len(page) == 0 {
 			return
 		}
@@ -897,6 +889,21 @@ func (i *Index) pageEntries(where string, args []any, visit func(Entry) bool) {
 			}
 		}
 	}
+}
+
+// entriesPage is one keyset page: up to limit entries matching where (empty
+// or ending with " AND ") whose path sorts after `after`, in path order. Its
+// rows are closed before it returns. A query error returns nil.
+func (i *Index) entriesPage(where string, args []any, after string, limit int) []Entry {
+	qargs := append(append(make([]any, 0, len(args)+2), args...), after, limit)
+	rows, err := i.db.Query(
+		entrySelect+" WHERE "+where+"path > ? ORDER BY path LIMIT ?",
+		qargs...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	return scanEntries(rows, limit)
 }
 
 // ForEachEntry calls visit for every entry in path order. The pager closes each
@@ -919,8 +926,47 @@ func (i *Index) ForEachFaceStale(types []scan.MediaType, visit func(Entry) bool)
 	if len(types) == 0 {
 		return
 	}
+	in, args := faceCandidateWhere(types, true)
+	i.pageEntries(in+" AND ", args, visit)
+}
+
+// faceCandidateWhere is the filter FaceCandidatesPage and
+// CountFaceCandidates share: the given types and, with staleOnly, only the
+// rows ForEachFaceStale streams.
+func faceCandidateWhere(types []scan.MediaType, staleOnly bool) (string, []any) {
 	in, args := typeIn(types)
-	i.pageEntries(in+" AND (face_thumb_mtime IS NULL OR face_thumb_mtime <> mtime) AND ", args, visit)
+	if staleOnly {
+		in += " AND (face_thumb_mtime IS NULL OR face_thumb_mtime <> mtime)"
+	}
+	return in, args
+}
+
+// FaceCandidatesPage returns, in path order, up to limit entries of the given
+// types whose path sorts after `after`; with staleOnly only those whose face
+// scan is not known fresh (ForEachFaceStale's filter, valid only while the
+// thumbnail store is stamped). The detection pass pages through it with the
+// last path it saw instead of collecting every candidate first (ML-47), so it
+// holds one page however long the pass runs.
+func (i *Index) FaceCandidatesPage(types []scan.MediaType, staleOnly bool, after string, limit int) []Entry {
+	if len(types) == 0 || limit <= 0 {
+		return nil
+	}
+	in, args := faceCandidateWhere(types, staleOnly)
+	return i.entriesPage(in+" AND ", args, after, limit)
+}
+
+// CountFaceCandidates counts the rows FaceCandidatesPage pages through, for a
+// pass's progress total.
+func (i *Index) CountFaceCandidates(types []scan.MediaType, staleOnly bool) int {
+	if len(types) == 0 {
+		return 0
+	}
+	in, args := faceCandidateWhere(types, staleOnly)
+	var n int
+	if err := i.db.QueryRow("SELECT COUNT(*) FROM entries WHERE "+in, args...).Scan(&n); err != nil {
+		return 0
+	}
+	return n
 }
 
 // CountFaceFresh counts the entries of the given types ForEachFaceStale

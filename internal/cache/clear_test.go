@@ -141,6 +141,26 @@ func TestForEachFaceStale(t *testing.T) {
 	if len(got) != 0 {
 		t.Errorf("video filter streamed %v", got)
 	}
+	// The paged form the detection pass uses (ML-47) applies the same filter.
+	types := []scan.MediaType{scan.TypePhoto}
+	if n := idx.CountFaceCandidates(types, true); n != 2 {
+		t.Errorf("CountFaceCandidates(stale) = %d, want 2", n)
+	}
+	if n := idx.CountFaceCandidates(types, false); n != 3 {
+		t.Errorf("CountFaceCandidates(all) = %d, want 3", n)
+	}
+	var paged []string
+	for after := ""; ; {
+		page := idx.FaceCandidatesPage(types, true, after, 1)
+		if len(page) == 0 {
+			break
+		}
+		paged = append(paged, page[0].Path)
+		after = page[0].Path
+	}
+	if want := []string{fat, unscanned}; !slices.Equal(paged, want) {
+		t.Errorf("paged stale = %v, want %v", paged, want)
+	}
 	if len(all) != 3 {
 		t.Errorf("negative control: ForEachEntry streamed %d, want 3", len(all))
 	}

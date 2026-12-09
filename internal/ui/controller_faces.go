@@ -110,6 +110,8 @@ type faceState struct {
 	regroupRunning bool
 	regroupPending bool
 	regroupCancel  context.CancelFunc
+	regroupDone    chan struct{} // closed when the running regroup loop exits
+	passPending    bool          // a DetectFaces request during a pass: re-run once after it (B-3)
 	toast          string
 	toastEnd       time.Time
 	debounce       *time.Timer
@@ -350,91 +352,179 @@ func (c *Controller) cancelFacePass() {
 	c.faces.mu.Unlock()
 }
 
+// faceSink is what a detection pass feeds: the pipeline, or a test stub.
+type faceSink interface {
+	Enabled() bool
+	SubmitBlocking(ctx context.Context, j face.Job) bool
+}
+
+// facePassSink returns the running pipeline a pass feeds, or nil when there
+// is none. The caller holds c.faces.mu. A seam for tests.
+var facePassSink = func(c *Controller) faceSink {
+	if c.faces.pipe == nil || c.faces.stop == nil {
+		return nil
+	}
+	return c.faces.pipe
+}
+
+// faceSubmitEntry hands one candidate to the pass's sink: it reports whether
+// the photo was sent for detection, and stop when the pipeline was disabled
+// under the pass. A seam for tests.
+var faceSubmitEntry = func(c *Controller, ctx context.Context, p faceSink, e cache.Entry) (sent, stop bool) {
+	// Background priority: on-screen grid cells generate ahead of the
+	// pass (TC-08). PathInfo hands back the stat it already did (TC-12).
+	thumb, info, err := c.store.PathInfo(e, cache.PrioBackground)
+	if err != nil || thumb == "" {
+		return false, false
+	}
+	// Blocking submit: this goroutine is the pass, so back-pressure paces it
+	// to the workers instead of dropping jobs. false also means "already
+	// fresh": only a disabled pipeline ends the pass.
+	if p.SubmitBlocking(ctx, face.Job{Entry: e, ThumbPath: thumb, ThumbMod: info.ModTime().Unix()}) {
+		return true, false
+	}
+	return false, ctx.Err() == nil && !p.Enabled()
+}
+
 // DetectFaces starts a background pass that feeds every face candidate not
 // known fresh to the pipeline (generating missing thumbnails), shown as a
 // cancellable "Detecting faces" process-bar task. Fresh files are filtered
 // out in SQL (FR-05) or by the pipeline's freshness mirror, so a re-run is
-// cheap.
-func (c *Controller) DetectFaces() { go c.detectFaces(context.Background()) }
+// cheap. A request while a pass runs (a completed SelectDir scan, a restore,
+// an import) does not cancel it: it is remembered and the pass runs once more
+// when it completes, so browsing during a long first pass neither resets its
+// progress nor re-runs the stale query each time (B-3).
+func (c *Controller) DetectFaces() {
+	c.faces.mu.Lock()
+	if c.faces.pass != nil {
+		c.faces.passPending = true
+		c.faces.mu.Unlock()
+		return
+	}
+	ctx, cancel, gen := c.beginPassLocked(context.Background())
+	c.faces.mu.Unlock()
+	go c.runFacePasses(context.Background(), ctx, cancel, gen)
+}
 
-// detectFaces is the blocking pass; returns false when it was cancelled or
-// the pipeline is not running.
+// detectFaces is the blocking pass, which supersedes (cancels) a running
+// one; returns false when it was cancelled or the pipeline is not running.
 func (c *Controller) detectFaces(parent context.Context) bool {
 	c.faces.mu.Lock()
-	p, running := c.faces.pipe, c.faces.stop != nil
+	ctx, cancel, gen := c.beginPassLocked(parent)
+	c.faces.mu.Unlock()
+	return c.runFacePasses(parent, ctx, cancel, gen)
+}
+
+// beginPassLocked cancels the running pass, if any, and registers a new one.
+// The caller holds c.faces.mu.
+func (c *Controller) beginPassLocked(parent context.Context) (context.Context, context.CancelFunc, int) {
 	if c.faces.pass != nil {
 		c.faces.pass()
 	}
 	ctx, cancel := context.WithCancel(parent)
 	c.faces.pass = cancel
 	c.faces.passGen++
-	gen := c.faces.passGen
+	return ctx, cancel, c.faces.passGen
+}
+
+// runFacePasses runs the registered pass, then once more for each batch of
+// requests that arrived while it ran (B-3).
+func (c *Controller) runFacePasses(parent, ctx context.Context, cancel context.CancelFunc, gen int) bool {
+	for {
+		ok, again := c.facePass(ctx, cancel, gen)
+		if !again {
+			return ok
+		}
+		c.faces.mu.Lock()
+		ctx, cancel, gen = c.beginPassLocked(parent)
+		c.faces.mu.Unlock()
+	}
+}
+
+// facePassPage is how many candidates a pass reads at a time (ML-47).
+const facePassPage = 1000
+
+// facePass is one detection pass. ok is false when it was cancelled or the
+// pipeline is not running; again asks the caller to run one more pass for a
+// request that arrived meanwhile.
+func (c *Controller) facePass(ctx context.Context, cancel context.CancelFunc, gen int) (ok, again bool) {
+	c.faces.mu.Lock()
+	p := facePassSink(c)
 	c.faces.mu.Unlock()
+	completed := false
 	defer func() {
 		cancel()
 		c.faces.mu.Lock()
 		if c.faces.passGen == gen {
-			c.faces.pass = nil
+			if completed && c.faces.passPending {
+				// Keep c.faces.pass set until the re-run registers, so a
+				// request in between still only marks it pending.
+				again = true
+			} else {
+				c.faces.pass = nil
+			}
+			c.faces.passPending = false
 		}
 		c.faces.mu.Unlock()
 		c.bumpPeople()
 	}()
-	if p == nil || !running || !p.Enabled() {
-		return false
+	if p == nil || !p.Enabled() {
+		return false, false
 	}
 
 	// With stamped renditions the freshness test runs in SQL: a photo whose
 	// face scan recorded its source's mtime is skipped without a stat or a
 	// thumbnail generation (FR-05). Legacy stores take every candidate
-	// through the thumbnail check, as before.
-	var cands []cache.Entry
-	collect := func(e cache.Entry) bool {
-		if face.Candidate(e.Type) {
-			cands = append(cands, e)
-		}
-		return ctx.Err() == nil
-	}
+	// through the thumbnail check, as before. Candidates are read a keyset
+	// page at a time (ML-47): a first pass over 100k photos would otherwise
+	// hold ~20 MB of entries for hours. Photos indexed behind the cursor
+	// while the pass runs are picked up by the next one (a completed scan
+	// requests it).
+	stale := c.store.Stamped()
 	fresh := 0 // skipped in SQL, reported as checked
-	if c.store.Stamped() {
+	if stale {
 		fresh = c.index.CountFaceFresh(face.CandidateTypes)
-		c.index.ForEachFaceStale(face.CandidateTypes, collect)
-	} else {
-		c.index.ForEachEntry(collect)
 	}
+	total := c.index.CountFaceCandidates(face.CandidateTypes, stale)
 	proc := c.processes.Begin(ctx, ProcFaces, "Detecting faces", cancel, true)
 	defer proc.End()
-	proc.SetTotal(int64(len(cands)))
+	proc.SetTotal(int64(total))
 	checked, sent := 0, 0
 	defer func() {
-		sum := passSummary(time.Now(), fresh+checked, fresh+len(cands), sent, checked < len(cands))
+		sum := passSummary(time.Now(), fresh+checked, fresh+max(total, checked), sent, !completed)
 		c.faces.mu.Lock()
 		c.faces.lastPass = sum
 		c.faces.mu.Unlock()
 	}()
-	for n, e := range cands {
-		proc.Wait()
-		if ctx.Err() != nil {
-			return false
+	after := ""
+	for {
+		page := c.index.FaceCandidatesPage(face.CandidateTypes, stale, after, facePassPage)
+		if len(page) == 0 {
+			break
 		}
-		proc.SetStatus("Faces: " + strconv.Itoa(n) + " / " + strconv.Itoa(len(cands)) + " photos")
-		// Background priority: on-screen grid cells generate ahead of the
-		// pass (TC-08). PathInfo hands back the stat it already did (TC-12).
-		thumb, info, err := c.store.PathInfo(e, cache.PrioBackground)
-		if err == nil && thumb != "" {
-			// Blocking submit: this goroutine is the pass, so back-pressure
-			// paces it to the workers instead of dropping jobs.
-			// false also means "already fresh": only a disabled
-			// pipeline ends the pass.
-			if p.SubmitBlocking(ctx, face.Job{Entry: e, ThumbPath: thumb, ThumbMod: info.ModTime().Unix()}) {
-				sent++
-			} else if ctx.Err() == nil && !p.Enabled() {
-				return false
+		after = page[len(page)-1].Path
+		for _, e := range page {
+			proc.Wait()
+			if ctx.Err() != nil {
+				return false, false
 			}
+			if checked >= total { // rows indexed since the count
+				total = checked + 1
+				proc.SetTotal(int64(total))
+			}
+			proc.SetStatus("Faces: " + strconv.Itoa(checked) + " / " + strconv.Itoa(total) + " photos")
+			sentOne, stop := faceSubmitEntry(c, ctx, p, e)
+			if sentOne {
+				sent++
+			} else if stop {
+				return false, false
+			}
+			checked++
+			proc.SetDone(int64(checked))
 		}
-		checked = n + 1
-		proc.SetDone(int64(checked))
 	}
-	return ctx.Err() == nil
+	completed = ctx.Err() == nil
+	return completed, false
 }
 
 // afterRebuildFaces runs once a Rebuild's rescan committed. Clear kept the
@@ -484,13 +574,17 @@ func (c *Controller) RegroupFaces() {
 		return
 	}
 	c.faces.regroupRunning = true
+	done := make(chan struct{})
+	c.faces.regroupDone = done
 	c.faces.mu.Unlock()
 	go func() {
+		defer close(done)
 		for {
 			c.regroupOnce()
 			c.faces.mu.Lock()
 			if !c.faces.regroupPending {
 				c.faces.regroupRunning = false
+				c.faces.regroupDone = nil
 				c.faces.mu.Unlock()
 				return
 			}
@@ -498,6 +592,22 @@ func (c *Controller) RegroupFaces() {
 			c.faces.mu.Unlock()
 		}
 	}()
+}
+
+// stopRegroup cancels a running regroup, drops a pending one and waits for
+// the loop to exit, so a Rebuild's Clear cannot race its ReplaceClusters
+// (B-4).
+func (c *Controller) stopRegroup() {
+	c.faces.mu.Lock()
+	c.faces.regroupPending = false
+	if c.faces.regroupCancel != nil {
+		c.faces.regroupCancel()
+	}
+	done := c.faces.regroupDone
+	c.faces.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // regroupRun runs one regroup; a seam so tests can count and block runs.

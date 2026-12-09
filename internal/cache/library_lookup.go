@@ -103,10 +103,19 @@ func (i *Index) ListMediaDates() ([]DatedEntry, error) {
 	return out, nil
 }
 
+// CountMissingMediaDate counts the rows never probed for a media date.
+func (i *Index) CountMissingMediaDate() (int, error) {
+	var n int
+	err := i.db.QueryRow("SELECT COUNT(*) FROM entries WHERE media_date IS NULL").Scan(&n)
+	return n, err
+}
+
 // PathsMissingMediaDate returns up to limit paths never probed for a media
-// date, ordered by path.
-func (i *Index) PathsMissingMediaDate(limit int) ([]string, error) {
-	rows, err := i.db.Query("SELECT path FROM entries WHERE media_date IS NULL ORDER BY path LIMIT ?", limit)
+// date that sort after `after`, ordered by path: one keyset page, so the
+// backfill holds one page at a time (ML-47), and a path whose probe failed
+// (its media_date stays NULL) is not returned again by the next page.
+func (i *Index) PathsMissingMediaDate(after string, limit int) ([]string, error) {
+	rows, err := i.db.Query("SELECT path FROM entries WHERE media_date IS NULL AND path > ? ORDER BY path LIMIT ?", after, limit)
 	if err != nil {
 		return nil, err
 	}

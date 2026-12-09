@@ -35,8 +35,12 @@ func (c *Controller) Rebuild() error {
 	c.scanCancel = cancel
 	idx := c.index
 	c.mu.Unlock()
-	// A detection pass writing face rows would race the wipe below.
+	// A detection pass writing face rows would race the wipe below, and so
+	// would a Regroup's ReplaceClusters or an import's index scan: cancel
+	// those two and wait for them (B-4).
 	c.cancelFacePass()
+	c.stopRegroup()
+	c.stopImportIndexing()
 
 	// Reset the index in place instead of deleting and reopening the db.
 	// Keeping the same *cache.Index handle means the duplicates view, fuzzy
