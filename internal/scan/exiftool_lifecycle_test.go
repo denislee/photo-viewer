@@ -1,3 +1,7 @@
+//go:build linux
+
+// The lifecycle tests read /proc and exercise Pdeathsig, both Linux-only.
+
 package scan
 
 import (
@@ -293,18 +297,34 @@ func TestExiftoolDaemonSurvivesSpawningThreadExit(t *testing.T) {
 		}
 	})
 
+	// The hazard only shows when the runtime really terminates the doomed
+	// thread. It does not when the goroutine lands on the main thread (m0): the
+	// runtime wedges m0 instead of exiting it, so the child lives on. Under
+	// full-suite load that happened often enough to flake (B-15). Each attempt
+	// therefore records the forking thread; an attempt on m0 (or one whose thread
+	// outlived a generous wait) is retried on a fresh goroutine, and if no
+	// attempt can demonstrate the kill the subtest skips rather than fails, since
+	// the positive subtest above is the property under test.
 	t.Run("negative control: fork on the exiting thread", func(t *testing.T) {
-		cmd := exec.Command("sleep", "30")
-		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-		var err error
-		spawnOnDoomedThread(func() { err = cmd.Start() })
-		if err != nil {
-			t.Fatal(err)
+		const attempts = 5
+		for i := 1; i <= attempts; i++ {
+			cmd := exec.Command("sleep", "30")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+			var err error
+			var tid int
+			spawnOnDoomedThread(func() { tid = syscall.Gettid(); err = cmd.Start() })
+			if err != nil {
+				t.Fatal(err)
+			}
+			killed := tid != os.Getpid() && waitPidGone(cmd.Process.Pid, 5*time.Second)
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			if killed {
+				return
+			}
+			t.Logf("attempt %d: forking thread %d (pid %d) did not exit; retrying", i, tid, os.Getpid())
 		}
-		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-		if !waitPidGone(cmd.Process.Pid, 3*time.Second) {
-			t.Fatal("expected Pdeathsig to kill a child forked on a thread that exited")
-		}
+		t.Skipf("could not demonstrate Pdeathsig on an exiting thread in %d attempts (runtime kept the thread)", attempts)
 	})
 }
 

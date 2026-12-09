@@ -1,4 +1,4 @@
-.PHONY: all build install face-deps check-face uninstall test race test-video test-py lint vuln check clean run fmt fmt-check vet
+.PHONY: all build install face-deps check-face uninstall test race test-video test-py soak lint vuln check clean run fmt fmt-check vet
 
 # Binaries
 APP_BIN=photo-viewer
@@ -116,6 +116,12 @@ test-video:
 	ffmpeg -loglevel error -y -f lavfi -i testsrc=duration=3:size=640x360:rate=30 -pix_fmt yuv420p "$$clip" && \
 	PV_CROP_VIDEO="$$clip" go test -race -count=1 -run 'TestClose' -v ./internal/video/ && \
 	PV_CROP_VIDEO="$$clip" go test -race -count=1 -run 'TestPlayVideoPaintSizeMatchesFrame' -v ./internal/ui/
+
+# GUI memory soak (ML-34 #3): drives the real window on a synthetic library
+# and fails when RSS or the Go heap keep growing after the first cycle. Needs a
+# display and ffmpeg (~1.5 min); not part of `check`.
+soak: build
+	scripts/soak.sh ./$(APP_BIN)
 
 # The Python helper's tests drive pipx venv selection, which they can only
 # exercise when face_recognition is NOT importable in the runner, so they run

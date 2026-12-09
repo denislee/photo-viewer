@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/dns/photo-viewer/internal/tools"
@@ -376,18 +375,12 @@ func RunExiftool(args ...string) ([]byte, error) {
 	}
 }
 
-// exifPdeathsig is the signal a daemon receives when its parent dies without
-// closing it (a crash, SIGKILL, an os.Exit that skips CloseExiftoolPool). It is
-// a var only so the backstop test can show a daemon outliving its parent
-// without it; production never reassigns it.
-var exifPdeathsig = syscall.SIGKILL
-
 func spawnExiftoolDaemon() (*exiftoolDaemon, error) {
 	if !haveExiftool() {
 		return nil, exec.ErrNotFound
 	}
 	cmd := exec.Command("exiftool", "-stay_open", "True", "-@", "-")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: exifPdeathsig}
+	cmd.SysProcAttr = daemonSysProcAttr()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

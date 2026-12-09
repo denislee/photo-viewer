@@ -159,6 +159,7 @@ func Run(w *app.Window, ctrl *Controller) error {
 	// when it works and the setting is on, start detecting.
 	ctrl.StartFaces()
 	debugStartView(ctrl, views, w)
+	soak := startSoak(ctrl, views, w) // nil unless PV_DEBUG_SOAK is set
 
 	var ops op.Ops
 	for {
@@ -189,6 +190,7 @@ func Run(w *app.Window, ctrl *Controller) error {
 			}
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
+			soak.beginFrame()
 			for _, r := range ctrl.TakeFavoriteReverts() {
 				viewer.SetFavorite(r.Path, r.Favorite)
 			}
@@ -214,6 +216,7 @@ func Run(w *app.Window, ctrl *Controller) error {
 			toolbar.WebServerRunning = webView.Running()
 			drawRoot(gtx, th, ctrl, views, sidebarFocus, w)
 			texExpiry.frame(gtx) // let idle GPU textures expire (ML-15)
+			soak.endFrame()
 			e.Frame(gtx.Ops)
 		}
 	}
