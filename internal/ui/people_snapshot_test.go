@@ -21,7 +21,7 @@ func countSnapshotReads(t *testing.T) *snapshotCounters {
 	peopleListPeople = func(i *cache.Index) ([]cache.Person, error) { n.listPeople.Add(1); return lp(i) }
 	peopleListGroups = func(i *cache.Index, m int) ([]cache.Group, error) { n.listGroups.Add(1); return lg(i, m) }
 	peopleCountGroups = func(i *cache.Index, m int) int { n.countGroups.Add(1); return cg(i, m) }
-	peopleSuggestions = func(i *cache.Index) (map[int64][]cache.FaceInfo, error) {
+	peopleSuggestions = func(i *cache.Index) (map[int64]cache.SuggestionCount, error) {
 		n.suggestions.Add(1)
 		return sg(i)
 	}

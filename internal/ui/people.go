@@ -119,6 +119,10 @@ type PeoplePane struct {
 
 	cardClicks []*widget.Clickable
 	suggClicks []*widget.Clickable
+
+	// active is set by Layout and cleared by Release, so the window can call
+	// Release on every frame away from People at no cost.
+	active bool
 }
 
 // NewPeoplePane wires the overview to the controller and to the window's
@@ -127,6 +131,25 @@ func NewPeoplePane(ctrl *Controller, openReview func(ReviewTarget)) *PeoplePane 
 	p := &PeoplePane{ctrl: ctrl, openReview: openReview}
 	p.list.Axis = layout.Vertical
 	return p
+}
+
+// Release drops what the overview keeps between frames, the snapshot, the
+// card and row memo and the per-card clickables, plus the controller's
+// full-tier snapshot, once the window has left People (ML-48): they held
+// 6-10 MB on a library with 20k small groups for the rest of the session.
+// The next Layout reloads them. A no-op until Layout runs again.
+func (p *PeoplePane) Release() {
+	if p == nil || !p.active {
+		return
+	}
+	p.active = false
+	p.snap, p.loaded = PeopleSnapshot{}, false
+	p.memo = peopleMemo{}
+	p.cardBlock = nil
+	p.cardClicks, p.suggClicks = nil, nil
+	if p.ctrl != nil {
+		p.ctrl.releasePeopleFull()
+	}
 }
 
 // setSnapshotForTest seeds the snapshot and the grid geometry without a
@@ -264,19 +287,6 @@ func nextStrictness(cur string) string {
 	}
 }
 
-// distinctPhotoCount counts the files behind a suggestion, so "N photos" is
-// never inflated by two faces in the same picture.
-func distinctPhotoCount(faces []cache.FaceInfo) int {
-	if len(faces) == 0 {
-		return 0
-	}
-	seen := make(map[string]struct{}, len(faces))
-	for _, f := range faces {
-		seen[f.Path] = struct{}{}
-	}
-	return len(seen)
-}
-
 // photoCountLabel is "1 photo" / "N photos".
 func photoCountLabel(n int) string {
 	if n == 1 {
@@ -357,6 +367,7 @@ func (p *PeoplePane) Key(ke key.Event) bool {
 // wrapping card sections, all in one vertically scrolling list.
 func (p *PeoplePane) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	drawBackground(gtx, th.Background)
+	p.active = true
 
 	// Buttons are polled before they lay out, so a click is seen this frame.
 	if p.regroupBtn.Clicked(gtx) && p.ctrl != nil {

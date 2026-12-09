@@ -747,7 +747,11 @@ func (c *Controller) PeopleOp(fn func(idx *cache.Index) (*cache.Undo, string, er
 		if err == nil && undo != nil {
 			c.faces.mu.Lock()
 			c.faces.undo = pushUndo(c.faces.undo, undo)
+			tooLarge := c.faces.undo[len(c.faces.undo)-1].TooLarge
 			c.faces.mu.Unlock()
+			if tooLarge && msg != "" {
+				msg += " (too large to undo)"
+			}
 		}
 		if err == nil && msg != "" {
 			c.setToast(msg)
@@ -776,6 +780,10 @@ func (c *Controller) UndoPeople() {
 	c.faces.undo[n-1] = nil // don't pin the popped snapshot (ML-11)
 	c.faces.undo = c.faces.undo[:n-1]
 	c.faces.mu.Unlock()
+	if u.TooLarge {
+		c.setToast("Can't undo " + u.Label + ": it was too large to keep")
+		return
+	}
 	go func() {
 		c.faces.ops.Lock()
 		err := c.mutate(func(idx *cache.Index) error { return idx.ApplyUndo(u) })
@@ -790,11 +798,20 @@ func (c *Controller) UndoPeople() {
 }
 
 // pushUndo appends u and trims the oldest entries until the stack holds at
-// most maxUndo entries and maxUndoBytes (the newest is always kept). A trim
-// copies the survivors into a fresh slice and clears the old backing array:
-// re-slicing from the front left the dropped snapshots reachable from it,
-// so about 112 were pinned instead of 50 (ML-11).
+// most maxUndo entries and maxUndoBytes. A trim copies the survivors into a
+// fresh slice and clears the old backing array: re-slicing from the front
+// left the dropped snapshots reachable from it, so about 112 were pinned
+// instead of 50 (ML-11). A snapshot over maxUndoBytes on its own is not kept
+// at all: a row-less "too large to undo" marker takes its place, alone, since
+// the older snapshots can't be applied over the op it stands for (ML-53; it
+// used to pin e.g. ~45 MB after a 60k-tag merge until the next op).
 func pushUndo(stack []*cache.Undo, u *cache.Undo) []*cache.Undo {
+	if u.Bytes() > maxUndoBytes {
+		out := make([]*cache.Undo, 1, maxUndo)
+		out[0] = &cache.Undo{Label: u.Label, TooLarge: true}
+		clear(stack)
+		return out
+	}
 	stack = append(stack, u)
 	keep, total := 0, 0
 	for k := len(stack) - 1; k >= 0 && keep < maxUndo; k-- {
@@ -941,6 +958,9 @@ type peopleSnapCache struct {
 	loading bool
 	at      time.Time // when snap finished loading
 	wake    bool      // a throttled-reload invalidate is scheduled
+	// gen is bumped by releasePeopleFull; a load started under an older gen
+	// is dropped instead of refilling the released cache (ML-48).
+	gen uint64
 }
 
 // peopleReloadEvery is how often the snapshots reload while only the
@@ -953,7 +973,7 @@ var (
 	peopleListPeople  = (*cache.Index).ListPeople
 	peopleListGroups  = (*cache.Index).ListGroups
 	peopleCountGroups = (*cache.Index).CountGroups
-	peopleSuggestions = (*cache.Index).Suggestions
+	peopleSuggestions = (*cache.Index).SuggestionCounts
 )
 
 // People returns the latest cheap-tier snapshot (people and the group
@@ -995,11 +1015,21 @@ func (c *Controller) peopleTier(sc *peopleSnapCache, full bool) (PeopleSnapshot,
 		}
 	}
 	sc.loading = true
-	go c.loadPeople(sc, ver, user, full)
+	go c.loadPeople(sc, ver, user, full, sc.gen)
 	return snap, loaded
 }
 
-func (c *Controller) loadPeople(sc *peopleSnapCache, ver, user uint64, full bool) {
+// releasePeopleFull drops the overview's full-tier snapshot (groups, small
+// groups, suggestions) once the window has left People (ML-48); the next
+// PeopleFull reloads it. A load in flight is discarded when it lands.
+func (c *Controller) releasePeopleFull() {
+	c.faces.mu.Lock()
+	sc := &c.faces.full
+	*sc = peopleSnapCache{loading: sc.loading, wake: sc.wake, gen: sc.gen + 1}
+	c.faces.mu.Unlock()
+}
+
+func (c *Controller) loadPeople(sc *peopleSnapCache, ver, user uint64, full bool, gen uint64) {
 	s := PeopleSnapshot{Ver: ver, UserVer: user, Full: full}
 	people, err := peopleListPeople(c.index)
 	if err != nil {
@@ -1032,9 +1062,9 @@ func (c *Controller) loadPeople(sc *peopleSnapCache, ver, user uint64, full bool
 			}
 		}
 		if sug, err := peopleSuggestions(c.index); err == nil {
-			for pid, fs := range sug {
-				if p, ok := byID[pid]; ok && !p.Hidden && len(fs) > 0 {
-					s.Suggestions = append(s.Suggestions, PersonSuggestion{Person: p, FaceCount: len(fs), Photos: distinctPhotoCount(fs)})
+			for pid, n := range sug {
+				if p, ok := byID[pid]; ok && !p.Hidden && n.Faces > 0 {
+					s.Suggestions = append(s.Suggestions, PersonSuggestion{Person: p, FaceCount: n.Faces, Photos: n.Photos})
 				}
 			}
 			slices.SortFunc(s.Suggestions, func(a, b PersonSuggestion) int {
@@ -1046,7 +1076,15 @@ func (c *Controller) loadPeople(sc *peopleSnapCache, ver, user uint64, full bool
 		}
 	}
 	c.faces.mu.Lock()
-	*sc = peopleSnapCache{snap: s, loaded: true, at: time.Now(), wake: sc.wake}
+	if sc.gen != gen { // released meanwhile: don't refill it
+		sc.loading = false
+		c.faces.mu.Unlock()
+		if c.invalidate != nil {
+			c.invalidate() // a People view opened since then reloads
+		}
+		return
+	}
+	*sc = peopleSnapCache{snap: s, loaded: true, at: time.Now(), wake: sc.wake, gen: gen}
 	c.faces.mu.Unlock()
 	if c.invalidate != nil {
 		c.invalidate()

@@ -12,6 +12,9 @@ import (
 // state, so an undo stack does not need to survive a restart.
 type Undo struct {
 	Label string
+	// TooLarge marks a stand-in the UI keeps instead of a snapshot over its
+	// byte cap (ML-53): it holds no rows and must not be applied.
+	TooLarge bool
 
 	people  []personRow
 	created []int64 // people the op created; deleted on undo

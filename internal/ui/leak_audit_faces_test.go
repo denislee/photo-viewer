@@ -46,8 +46,9 @@ func TestPushUndoTrimDoesNotPinDropped(t *testing.T) {
 }
 
 // TestPushUndoCapsBytes is ML-11's size cap: a few huge snapshots trim the
-// stack below maxUndo, and the newest is kept even alone over the cap.
-// Negative control: the count cap alone kept all three.
+// stack below maxUndo (an oversized one alone is ML-53's marker, see
+// TestPushUndoOversizedBecomesMarker). Negative control: the count cap alone
+// kept all three.
 func TestPushUndoCapsBytes(t *testing.T) {
 	big := func() *cache.Undo { return cache.NewUndo(strings.Repeat("x", maxUndoBytes/3+1)) }
 	var stack []*cache.Undo
@@ -56,11 +57,6 @@ func TestPushUndoCapsBytes(t *testing.T) {
 	}
 	if len(stack) != 2 {
 		t.Fatalf("stack = %d entries, want 2 under %d bytes", len(stack), maxUndoBytes)
-	}
-	huge := cache.NewUndo(strings.Repeat("x", maxUndoBytes+1))
-	stack = pushUndo(stack, huge)
-	if len(stack) != 1 || stack[0] != huge {
-		t.Fatalf("stack = %d entries, want only the newest (oversized) one", len(stack))
 	}
 }
 
@@ -167,10 +163,8 @@ func TestPeopleSuggestionKeepsCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	orig := peopleSuggestions
-	peopleSuggestions = func(*cache.Index) (map[int64][]cache.FaceInfo, error) {
-		fs := []cache.FaceInfo{{}, {}, {}}
-		fs[0].Path, fs[1].Path, fs[2].Path = "/a.jpg", "/a.jpg", "/b.jpg"
-		return map[int64][]cache.FaceInfo{pid: fs}, nil
+	peopleSuggestions = func(*cache.Index) (map[int64]cache.SuggestionCount, error) {
+		return map[int64]cache.SuggestionCount{pid: {Faces: 3, Photos: 2}}, nil
 	}
 	t.Cleanup(func() { peopleSuggestions = orig })
 	c.bumpPeople()

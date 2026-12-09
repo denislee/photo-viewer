@@ -536,7 +536,11 @@ func layoutBody(gtx layout.Context, th *Theme, ctrl *Controller, views *appViews
 		stack.Pop()
 	}
 	// Grid — or, for People, the overview pane; a person/group grid gets
-	// its header strip on top.
+	// its header strip on top. Away from People the pane releases its data
+	// (a no-op after the first such frame, ML-48).
+	if currentDir != PeopleView {
+		views.people.Release()
+	}
 	switch hh := gtx.Dp(unit.Dp(views.header.HeightDp(currentDir))); {
 	case currentDir == PeopleView:
 		gtx2 := gtx

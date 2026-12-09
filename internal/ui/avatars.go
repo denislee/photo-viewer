@@ -114,11 +114,7 @@ func (a *avatarCache) worker() {
 		delete(a.pending, f.ID)
 		if ok {
 			a.items[f.ID] = a.lru.PushFront(&avatarItem{id: f.ID, op: op, size: sz})
-			for a.lru.Len() > a.capacity {
-				old := a.lru.Back()
-				a.lru.Remove(old)
-				delete(a.items, old.Value.(*avatarItem).id)
-			}
+			a.evictLocked()
 		} else {
 			now := time.Now()
 			if len(a.failed) >= avatarFailedSweep {
@@ -130,6 +126,18 @@ func (a *avatarCache) worker() {
 		if ok && a.invalidate != nil {
 			a.invalidate()
 		}
+	}
+}
+
+// evictLocked drops the least recently drawn avatars until the LRU fits its
+// capacity. It runs on insert and when noteDrawn lowers the capacity, so a
+// 4K Review's ~1100-avatar high-water mark is not kept for the session
+// (ML-46). The caller holds mu.
+func (a *avatarCache) evictLocked() {
+	for a.lru.Len() > a.capacity {
+		old := a.lru.Back()
+		a.lru.Remove(old)
+		delete(a.items, old.Value.(*avatarItem).id)
 	}
 }
 
@@ -156,6 +164,7 @@ func (a *avatarCache) noteDrawn(now time.Time) {
 	if !now.Equal(a.frameAt) {
 		if a.frameDrawn > 0 {
 			a.capacity = max(avatarCacheCap, a.frameDrawn+a.frameDrawn/2)
+			a.evictLocked()
 		}
 		a.frameAt, a.frameDrawn = now, 0
 	}

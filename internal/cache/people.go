@@ -3,6 +3,7 @@ package cache
 import (
 	"crypto/sha1"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1050,41 +1051,127 @@ func (i *Index) SuggestionsFor(personID int64) ([]FaceInfo, error) {
 // the best distance so far (starting at the threshold), which is exact: ties
 // still go to the earliest exemplar.
 func (i *Index) suggestions(only int64) (map[int64][]FaceInfo, error) {
-	ex, err := i.Exemplars()
-	if err != nil || len(ex) == 0 {
-		return map[int64][]FaceInfo{}, err
-	}
-	if only > 0 && !slices.ContainsFunc(ex, func(e Exemplar) bool { return e.PersonID == only }) {
-		return map[int64][]FaceInfo{}, nil
-	}
-	rej, err := i.RejectionsByFace()
-	if err != nil {
-		return nil, err
-	}
-	fs, err := i.queryFaceInfos(faceInfoSelect + "WHERE f.assign = 'cluster' AND f.person_id IS NULL")
-	if err != nil {
-		return nil, err
-	}
 	out := map[int64][]FaceInfo{}
-	for _, f := range fs {
-		var best int64
-		var bestD float64
-		if only > 0 {
-			best, bestD = nearestIsPerson(f.Embedding, ex, only)
-		} else {
-			best, bestD = nearestExemplar(f.Embedding, ex)
-		}
-		if best == 0 || containsID(rej[f.ID], best) {
-			continue
-		}
-		f.Dist = bestD
-		f.Embedding = nil
-		out[best] = append(out[best], f)
+	err := i.forEachSuggestion(only, func(person int64, f *FaceInfo) {
+		out[person] = append(out[person], *f)
+	})
+	if err != nil {
+		return map[int64][]FaceInfo{}, err
 	}
 	for p := range out {
 		sort.SliceStable(out[p], func(a, b int) bool { return out[p][a].Dist < out[p][b].Dist })
 	}
 	return out, nil
+}
+
+// SuggestionCount is one person's suggestion totals: the suggested faces and
+// the distinct files behind them.
+type SuggestionCount struct {
+	Faces  int
+	Photos int
+}
+
+// SuggestionCounts is Suggestions reduced to counts per person, for the
+// People overview, which only draws the numbers (ML-41): no FaceInfo is
+// kept, only the matched paths while they are being counted.
+func (i *Index) SuggestionCounts() (map[int64]SuggestionCount, error) {
+	paths := map[int64]map[string]struct{}{}
+	out := map[int64]SuggestionCount{}
+	err := i.forEachSuggestion(0, func(person int64, f *FaceInfo) {
+		c := out[person]
+		c.Faces++
+		ps := paths[person]
+		if ps == nil {
+			ps = map[string]struct{}{}
+			paths[person] = ps
+		}
+		if _, ok := ps[f.Path]; !ok {
+			ps[f.Path] = struct{}{}
+			c.Photos++
+		}
+		out[person] = c
+	})
+	if err != nil {
+		return map[int64]SuggestionCount{}, err
+	}
+	return out, nil
+}
+
+// forEachSuggestion streams the unattributed faces (following a cluster that
+// has no person) and calls fn with each one that has a suggested person, its
+// Dist set and a nil Embedding; fn must copy *f to keep it. Every row's
+// embedding is decoded into one reused buffer, so a pass no longer
+// materialises every unattributed face with its 512 B embedding, ~100 MB at
+// 100k faces every 3 s while the People overview reloads (ML-41).
+func (i *Index) forEachSuggestion(only int64, fn func(person int64, f *FaceInfo)) error {
+	ex, err := i.Exemplars()
+	if err != nil || len(ex) == 0 {
+		return err
+	}
+	if only > 0 && !slices.ContainsFunc(ex, func(e Exemplar) bool { return e.PersonID == only }) {
+		return nil
+	}
+	rej, err := i.RejectionsByFace()
+	if err != nil {
+		return err
+	}
+	rows, err := i.db.Query(faceInfoSelect + "WHERE f.assign = 'cluster' AND f.person_id IS NULL")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var (
+		emb                  []float32
+		blob                 sql.RawBytes // aliases the driver's buffer: no per-row copy
+		qual, nx, ny, nw, nh sql.NullFloat64
+		name                 sql.NullString
+	)
+	for rows.Next() {
+		var fi FaceInfo
+		f := &fi.Face
+		if err := rows.Scan(&f.ID, &f.Path, &f.ThumbMtime, &f.BBox[0], &f.BBox[1], &f.BBox[2], &f.BBox[3],
+			&blob, &f.ClusterID, &f.PersonID, &f.Assign, &qual, &nx, &ny, &nw, &nh, &name); err != nil {
+			return err
+		}
+		emb = decodeEmbeddingInto(emb, blob)
+		var best int64
+		var bestD float64
+		if only > 0 {
+			best, bestD = nearestIsPerson(emb, ex, only)
+		} else {
+			best, bestD = nearestExemplar(emb, ex)
+		}
+		if best == 0 || containsID(rej[f.ID], best) {
+			continue
+		}
+		f.Quality = qual.Float64
+		if nx.Valid && ny.Valid && nw.Valid && nh.Valid {
+			f.NBox = [4]float64{nx.Float64, ny.Float64, nw.Float64, nh.Float64}
+		} else {
+			f.NBox = NoNBox
+		}
+		fi.PersonName = name.String
+		fi.Dist = bestD
+		fn(best, &fi)
+	}
+	return rows.Err()
+}
+
+// decodeEmbeddingInto is DecodeEmbedding into buf's storage, grown only when
+// too small. A malformed blob decodes to an empty vector.
+func decodeEmbeddingInto(buf []float32, b []byte) []float32 {
+	if len(b)%4 != 0 {
+		return buf[:0]
+	}
+	n := len(b) / 4
+	if cap(buf) < n {
+		buf = make([]float32, n)
+	}
+	buf = buf[:n]
+	for k := range buf {
+		buf[k] = math.Float32frombits(binary.LittleEndian.Uint32(b[k*4:]))
+	}
+	return buf
 }
 
 // nearestExemplar returns the person of the first exemplar nearest to v and

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"container/list"
 	"path/filepath"
 	"testing"
 	"time"
@@ -61,7 +62,7 @@ func TestAvatarFailedMapIsSwept(t *testing.T) {
 // avatars than avatarCacheCap grows the LRU to hold them, and the floor stays
 // at avatarCacheCap.
 func TestAvatarCapacityFollowsFrame(t *testing.T) {
-	a := &avatarCache{capacity: avatarCacheCap}
+	a := &avatarCache{capacity: avatarCacheCap, items: map[int64]*list.Element{}, lru: list.New()}
 	t0 := time.Unix(1000, 0)
 	for range 800 {
 		a.noteDrawn(t0)
@@ -76,5 +77,38 @@ func TestAvatarCapacityFollowsFrame(t *testing.T) {
 	a.noteDrawn(t0.Add(3 * time.Second))
 	if a.capacity != avatarCacheCap {
 		t.Fatalf("capacity = %d after a 10-avatar frame, want the %d floor", a.capacity, avatarCacheCap)
+	}
+}
+
+// TestAvatarLRUShrinksWithCapacity covers ML-46: when a frame draws few
+// avatars after a big one (a 4K Review, then the grid), the LRU is trimmed
+// to the lowered capacity at once, not left at its high-water size until
+// enough inserts push the old avatars out. Negative control: eviction only
+// on insert kept all 1000.
+func TestAvatarLRUShrinksWithCapacity(t *testing.T) {
+	a := &avatarCache{capacity: avatarCacheCap, items: map[int64]*list.Element{}, lru: list.New()}
+	t0 := time.Unix(1000, 0)
+	for range 1000 {
+		a.noteDrawn(t0)
+	}
+	a.noteDrawn(t0.Add(time.Second)) // capacity grows to 1500
+	a.mu.Lock()
+	for id := int64(1); id <= 1000; id++ {
+		a.items[id] = a.lru.PushFront(&avatarItem{id: id})
+	}
+	a.mu.Unlock()
+	for range 10 {
+		a.noteDrawn(t0.Add(time.Second))
+	}
+	a.noteDrawn(t0.Add(2 * time.Second)) // a 10-avatar frame ended
+	a.mu.Lock()
+	n, m := a.lru.Len(), len(a.items)
+	_, newest := a.items[1000]
+	a.mu.Unlock()
+	if n > avatarCacheCap || m != n {
+		t.Fatalf("LRU holds %d avatars (%d indexed) after a 10-avatar frame, want <= %d", n, m, avatarCacheCap)
+	}
+	if !newest {
+		t.Error("the most recently drawn avatar was evicted")
 	}
 }
