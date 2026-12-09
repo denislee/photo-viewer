@@ -28,8 +28,10 @@ func (s *Server) entryParam(w http.ResponseWriter, r *http.Request) (cache.Entry
 }
 
 // handleThumb serves the cached thumbnail JPEG for /thumb/<id>.
-// Generates on demand via ThumbStore.Path so unseen thumbs are created
-// the same way the GUI would.
+// Generates on demand through the ThumbStore so unseen thumbs are created
+// the same way the GUI would, but at background priority and under the
+// request's context (B-14): a remote browser scrolling fast never queues
+// ahead of the GUI, and a request whose client left stops waiting for a slot.
 func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
 	// Resolve the entry before the conditional check so the ETag can fold in
 	// the source mtime — cheap now that GetEntryByThumbID is index-backed
@@ -46,8 +48,11 @@ func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
 	if notModified(w, r, etag, cc) {
 		return
 	}
-	thumbPath, err := s.store.Path(e)
+	thumbPath, err := s.store.PathCtx(r.Context(), e, cache.PrioBackground)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return // the client left; nobody reads a response
+		}
 		http.Error(w, "thumbnail unavailable", http.StatusInternalServerError)
 		return
 	}
@@ -208,8 +213,11 @@ func (s *Server) handleDisplay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	renditionPath, err := s.display.Path(e)
+	renditionPath, err := s.display.PathCtx(r.Context(), e, cache.PrioBackground)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		http.Error(w, "display rendition unavailable", http.StatusInternalServerError)
 		return
 	}

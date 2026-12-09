@@ -45,7 +45,7 @@ func TestHLSFollowerSharesLeaderResult(t *testing.T) {
 		t.Helper()
 		ch := make(chan struct{})
 		s.hlsFlightMu.Lock()
-		s.hlsInflight[dst] = ch
+		s.hlsInflight[dst] = &hlsFlight{done: ch}
 		s.hlsFlightMu.Unlock()
 		t.Cleanup(func() {
 			s.hlsFlightMu.Lock()

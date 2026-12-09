@@ -72,14 +72,20 @@ func main() {
 			app.Title("Photo Viewer"),
 			app.Size(unit.Dp(1200), unit.Dp(800)),
 		)
-		if err := ui.Run(w, ctrl); err != nil {
-			log.Fatal(err)
+		runErr := ui.Run(w, ctrl)
+		if runErr != nil {
+			log.Printf("ui: %v", runErr)
 		}
-		// Close runs PRAGMA optimize. Background goroutines (a scan, the
-		// warm-up, the web server) may still be mid-query; at worst one of
-		// them logs a "database is closed" error before the process exits.
+		// Close runs PRAGMA optimize and checkpoints the WAL, on the error
+		// path too: a log.Fatal here used to skip it (B-16). Background
+		// goroutines (a scan, the warm-up, the web server) may still be
+		// mid-query; at worst one of them logs a "database is closed" error
+		// before the process exits.
 		if err := idx.Close(); err != nil {
 			log.Printf("close index: %v", err)
+		}
+		if runErr != nil {
+			os.Exit(1)
 		}
 		os.Exit(0)
 	}()

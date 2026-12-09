@@ -102,7 +102,7 @@ type Server struct {
 	hlsOnce     sync.Once
 	hlsSem      chan struct{}
 	hlsFlightMu sync.Mutex
-	hlsInflight map[string]chan struct{}
+	hlsInflight map[string]*hlsFlight
 
 	// hlsSweepAt throttles the segment-cache sweep (see maybeSweepHLS): the
 	// cache is walked and evicted back under its size cap at most once per

@@ -1,7 +1,6 @@
 package webserver
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -224,18 +223,21 @@ func (s *Server) transcodeSegment(ctx context.Context, e cache.Entry, k int, dst
 	}
 	s.hlsInit()
 
-	// Singleflight on the destination path. A follower whose leader ends
-	// without a segment loops and takes the lead itself (U-4): the leader may
-	// only have given up because *its* client disconnected, which says nothing
-	// about this client. Each pass either finds the segment, waits out another
-	// leader, or becomes the leader, so the loop ends.
-	var ch, waited chan struct{}
+	// Singleflight on the destination path. The leader publishes how it
+	// ended (B-13). A follower whose leader gave up only because *its* client
+	// disconnected loops and takes the lead itself (U-4), since that says
+	// nothing about this client; after a real ffmpeg failure the follower
+	// returns the leader's error instead, so N waiting clients don't run N
+	// transcodes of a broken source in a row. Each pass either finds the
+	// segment, fails with the leader, waits out another leader, or becomes the
+	// leader, so the loop ends.
+	var fl, waited *hlsFlight
 	for {
 		s.hlsFlightMu.Lock()
 		leader, ok := s.hlsInflight[dst]
 		if !ok {
-			ch = make(chan struct{})
-			s.hlsInflight[dst] = ch
+			fl = &hlsFlight{done: make(chan struct{})}
+			s.hlsInflight[dst] = fl
 			s.hlsFlightMu.Unlock()
 			break
 		}
@@ -251,18 +253,34 @@ func (s *Server) transcodeSegment(ctx context.Context, e cache.Entry, k int, dst
 		// has disconnected (Safari seeked away), bail immediately rather than
 		// block on a leader that may itself be a minutes-long transcode.
 		select {
-		case <-leader:
+		case <-leader.done:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 		if info, err := os.Stat(dst); err == nil && !info.ModTime().Before(e.ModTime) {
 			return nil
 		}
+		if !leader.abandoned {
+			if leader.err != nil {
+				return fmt.Errorf("hls segment generation failed for %s: %w", e.Path, leader.err)
+			}
+			return fmt.Errorf("hls segment generation failed for %s", e.Path)
+		}
 	}
+	var err error
 	defer func() {
+		// Published before done closes, so followers read them race-free.
+		// abandoned: the leader stopped because its own request ended, not
+		// because the transcode failed. err is kept short (its first line):
+		// a *tools.Error can carry 64 KB of stderr.
+		fl.abandoned = ctx.Err() != nil
+		if err != nil && !fl.abandoned {
+			msg, _, _ := strings.Cut(err.Error(), "\n")
+			fl.err = fmt.Errorf("%s", truncate(msg, hlsFlightErrMax))
+		}
 		s.hlsFlightMu.Lock()
 		delete(s.hlsInflight, dst)
-		close(ch)
+		close(fl.done)
 		s.hlsFlightMu.Unlock()
 	}()
 
@@ -283,11 +301,12 @@ func (s *Server) transcodeSegment(ctx context.Context, e cache.Entry, k int, dst
 	select {
 	case s.hlsSem <- struct{}{}:
 	case <-ctx.Done():
-		return ctx.Err()
+		err = ctx.Err()
+		return err
 	}
 	defer func() { <-s.hlsSem }()
 
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err = os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
 
@@ -315,20 +334,23 @@ func (s *Server) transcodeSegment(ctx context.Context, e cache.Entry, k int, dst
 	// Deadline derived from the client's request ctx: a client disconnect
 	// cancels ffmpeg (no more dead transcodes for a browser that's gone), and
 	// hlsSegTimeout caps a single transcode so a stuck ffmpeg can't hold its
-	// hlsSem slot indefinitely. Capture stderr so a failure surfaces the real
-	// ffmpeg diagnostic in the logs instead of an opaque generic 500.
+	// hlsSem slot indefinitely. tools.Run keeps only the head and tail of
+	// stderr (32 KB each) and sets a WaitDelay (ML-59): a corrupt source can
+	// make ffmpeg print megabytes per segment. The log line carries that
+	// bounded text, so a failure still surfaces the real ffmpeg diagnostic
+	// instead of an opaque generic 500.
 	tctx, cancel := context.WithTimeout(ctx, hlsSegTimeout)
 	defer cancel()
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(tctx, "ffmpeg", args...)
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if _, err = tools.Run(tctx, nil, "ffmpeg", args...); err != nil {
 		os.Remove(tmp)
-		log.Printf("hls: transcode %s seg%d failed: %v: %s",
-			e.Path, k, err, strings.TrimSpace(stderr.String()))
+		if te, ok := err.(*tools.Error); ok && te.Stderr != "" {
+			log.Printf("hls: transcode %s seg%d failed: %v:\n%s", e.Path, k, te.Err, te.Stderr)
+		} else {
+			log.Printf("hls: transcode %s seg%d failed: %v", e.Path, k, err)
+		}
 		return err
 	}
-	if err := os.Rename(tmp, dst); err != nil {
+	if err = os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp) // sweepHLSDir would reap it only after an hour (ML-29)
 		return err
 	}
@@ -336,6 +358,25 @@ func (s *Server) transcodeSegment(ctx context.Context, e cache.Entry, k int, dst
 	// viewing session keeps the tree under hlsCacheMaxBytes.
 	s.maybeSweepHLS()
 	return nil
+}
+
+// hlsFlight is one in-progress segment transcode, shared by every concurrent
+// request for that segment. abandoned and err are set before done closes.
+type hlsFlight struct {
+	done      chan struct{}
+	abandoned bool  // the leader's own request ended (client gone)
+	err       error // the leader's failure, first line only; nil if abandoned
+}
+
+// hlsFlightErrMax bounds the leader error a flight publishes to followers.
+const hlsFlightErrMax = 256
+
+// truncate cuts s to at most n bytes without splitting a UTF-8 sequence.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
 }
 
 // hlsCacheVersion namespaces the segment tree so a change to the transcode
@@ -375,7 +416,7 @@ func (s *Server) hlsInit() {
 	s.hlsOnce.Do(func() {
 		n := max(runtime.NumCPU()/2, 1)
 		s.hlsSem = make(chan struct{}, n)
-		s.hlsInflight = make(map[string]chan struct{})
+		s.hlsInflight = make(map[string]*hlsFlight)
 		s.hlsSweepAt.Store(time.Now().UnixNano())
 		go func() {
 			removeLegacyHLS(filepath.Join(s.store.CacheDir(), cache.HLSDir))

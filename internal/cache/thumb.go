@@ -95,10 +95,52 @@ type failMemo struct {
 // wedged decoder to its timeout) on every request for a broken rendition.
 const failMemoTTL = 5 * time.Minute
 
-// failMemoCap bounds the failure memo map. It is reset wholesale when it
-// reaches this size, so a scan over a large library of corrupt files can't grow
-// it without limit.
+// failMemoCap bounds the failure memo map. Expired entries are dropped on
+// every insert, and the map is reset wholesale if it still reaches this size,
+// so a scan over a large library of corrupt files can't grow it without limit.
 const failMemoCap = 4096
+
+// failMemoErrMax bounds the error text a failure memo keeps (ML-52). A
+// generation error is often a *tools.Error carrying up to 64 KB of the tool's
+// stderr; the memo keeps only its first line, so 4096 entries cost about 1 MB
+// per store at most rather than 256 MB.
+const failMemoErrMax = 256
+
+// memoErr is err reduced to what a failure memo keeps: its first line, at
+// most failMemoErrMax bytes, as a plain error that retains nothing else.
+func memoErr(err error) error {
+	msg, _, _ := strings.Cut(err.Error(), "\n")
+	if len(msg) > failMemoErrMax {
+		msg = strings.ToValidUTF8(msg[:failMemoErrMax], "")
+	}
+	return errors.New(msg)
+}
+
+// errAbandoned marks a generation its caller gave up on (its ctx ended)
+// before the work held a slot (B-14). It is never memoized, and followers of
+// the flight retry instead of reporting a failure.
+var errAbandoned = errors.New("cache: rendition request abandoned")
+
+// flight is one in-progress generation of a thumb id, shared by every
+// concurrent caller for it (singleflight).
+type flight struct {
+	done chan struct{}
+	// abandoned is set before done closes when the leader gave up because its
+	// own caller left (errAbandoned): a follower then retries rather than fail.
+	abandoned bool
+	// promoted closes once an interactive caller waits on this flight (B-11):
+	// the leader's queued slot wait then moves to the interactive queue, so a
+	// background leader no longer holds an on-screen cell behind every other
+	// background request.
+	promoted    chan struct{}
+	promoteOnce sync.Once
+}
+
+func newFlight() *flight {
+	return &flight{done: make(chan struct{}), promoted: make(chan struct{})}
+}
+
+func (f *flight) promote() { f.promoteOnce.Do(func() { close(f.promoted) }) }
 
 // stampMarker is the file a store directory carries once every rendition in it
 // is stamped with its source's mtime (TC-02). A directory without it predates
@@ -136,7 +178,7 @@ type ThumbStore struct {
 	// generation. The first caller stores a channel here; followers wait on
 	// it and re-stat the result. Keyed by thumb id.
 	flightMu sync.Mutex
-	inflight map[string]chan struct{}
+	inflight map[string]*flight
 
 	// failed memoizes recent generation failures by thumb id (C5-06), guarded
 	// by flightMu. A request for a rendition that just failed returns the same
@@ -215,7 +257,7 @@ func newStore(cacheDir, subdir string, size int, cpuSem, extSem *prioSem, fam *f
 		size:     size,
 		cpuSem:   cpuSem,
 		extSem:   extSem,
-		inflight: make(map[string]chan struct{}),
+		inflight: make(map[string]*flight),
 		failed:   make(map[string]failMemo),
 	}
 	s.legacy.Store(!initStampMarker(d))
@@ -382,6 +424,23 @@ func (s *ThumbStore) PathBackground(e Entry) (string, error) {
 // FileInfo, so a caller that needs its mtime (the face pass) doesn't stat it
 // again (TC-12).
 func (s *ThumbStore) PathInfo(e Entry, prio Prio) (string, os.FileInfo, error) {
+	return s.PathInfoCtx(context.Background(), e, prio)
+}
+
+// PathCtx is Path at priority prio for a caller that may go away, such as a
+// web request (B-14): when ctx ends while the request is still waiting (on
+// another caller's generation of the same rendition, or for a generation
+// slot) it returns ctx's error at once. A generation that already holds its
+// slot runs on to completion under its own timeout, so its result is cached
+// for the next request. A request given up this way is not memoized as a
+// failure.
+func (s *ThumbStore) PathCtx(ctx context.Context, e Entry, prio Prio) (string, error) {
+	p, _, err := s.PathInfoCtx(ctx, e, prio)
+	return p, err
+}
+
+// PathInfoCtx is PathInfo with PathCtx's ctx.
+func (s *ThumbStore) PathInfoCtx(ctx context.Context, e Entry, prio Prio) (string, os.FileInfo, error) {
 	dst := s.thumbPath(e.ThumbID)
 	if info, ok := s.fresh(dst, e.ModTime); ok {
 		return dst, info, nil
@@ -390,24 +449,47 @@ func (s *ThumbStore) PathInfo(e Entry, prio Prio) (string, os.FileInfo, error) {
 	// Singleflight: dedupe concurrent calls for the same thumb id. The failure
 	// memo is checked under the same lock, before joining or starting a flight:
 	// a generation that failed recently for this exact source mtime is not
-	// retried until it expires (C5-06).
-	s.flightMu.Lock()
-	if m, ok := s.failed[e.ThumbID]; ok && m.srcMod.Equal(e.ModTime) && time.Now().Before(m.until) {
+	// retried until it expires (C5-06). An interactive follower promotes the
+	// flight (B-11). A follower whose leader was abandoned by its own caller
+	// loops and takes the lead itself (B-14).
+	var f *flight
+	for {
+		s.flightMu.Lock()
+		if m, ok := s.failed[e.ThumbID]; ok && m.srcMod.Equal(e.ModTime) && time.Now().Before(m.until) {
+			s.flightMu.Unlock()
+			return "", nil, fmt.Errorf("thumb generation failed recently for %s: %w", e.Path, m.err)
+		}
+		leader, ok := s.inflight[e.ThumbID]
+		if !ok {
+			f = newFlight()
+			s.inflight[e.ThumbID] = f
+			s.flightMu.Unlock()
+			break
+		}
 		s.flightMu.Unlock()
-		return "", nil, fmt.Errorf("thumb generation failed recently for %s: %w", e.Path, m.err)
-	}
-	if ch, ok := s.inflight[e.ThumbID]; ok {
-		s.flightMu.Unlock()
-		<-ch
+		if prio == PrioInteractive {
+			leader.promote()
+		}
+		select {
+		case <-leader.done:
+		case <-ctx.Done():
+			return "", nil, fmt.Errorf("%w: %w", errAbandoned, ctx.Err())
+		}
 		if info, ok := s.fresh(dst, e.ModTime); ok {
 			return dst, info, nil
 		}
-		return "", nil, fmt.Errorf("thumb generation failed for %s", e.Path)
+		if !leader.abandoned {
+			return "", nil, fmt.Errorf("thumb generation failed for %s", e.Path)
+		}
 	}
-	ch := make(chan struct{})
-	s.inflight[e.ThumbID] = ch
-	s.flightMu.Unlock()
-	defer s.endFlight(e.ThumbID, ch)
+	if prio == PrioInteractive {
+		f.promote()
+	}
+	var err error
+	defer func() {
+		f.abandoned = errors.Is(err, errAbandoned)
+		s.endFlight(e.ThumbID, f)
+	}()
 
 	// Re-check under the flight: a prior leader may have generated the thumb and
 	// closed its channel in the window between our fast-path stat above and our
@@ -419,18 +501,20 @@ func (s *ThumbStore) PathInfo(e Entry, prio Prio) (string, os.FileInfo, error) {
 	// A larger sibling being generated for the same file right now (a big grid
 	// cell asks for 512 and 256 together) is about to give us a file to derive
 	// from in ~1 ms; wait for it rather than decode the source a second time.
-	s.waitLargerInflight(e.ThumbID)
+	s.waitLargerInflight(ctx, e.ThumbID, f)
 
 	fromSource := false
-	err := s.writeRendition(e, dst, true, func(tmp string) error {
+	err = s.writeRendition(e, dst, true, func(tmp string) error {
 		// A larger rendition that fails to decode (truncated by a crash) is
 		// no reason to fail: go back to the source.
-		if src := s.largerFresh(e); src != "" && s.derive(src, tmp, prio) == nil {
+		if src := s.largerFresh(e); src != "" && s.derive(ctx, src, tmp, prio, f.promoted) == nil {
 			return nil
 		}
 		fromSource = true
 		sem := s.semFor(e.Type)
-		sem.acquire(prio)
+		if err := sem.acquireCtx(ctx, prio, f.promoted); err != nil {
+			return fmt.Errorf("%w: %w", errAbandoned, err)
+		}
 		defer sem.release()
 		ctx, cancel := genCtx()
 		defer cancel()
@@ -447,16 +531,17 @@ func (s *ThumbStore) PathInfo(e Entry, prio Prio) (string, os.FileInfo, error) {
 	}
 	info, ok := s.fresh(dst, e.ModTime)
 	if !ok {
-		return "", nil, fmt.Errorf("thumb for %s vanished after generation", e.Path)
+		err = fmt.Errorf("thumb for %s vanished after generation", e.Path)
+		return "", nil, err
 	}
 	return dst, info, nil
 }
 
-func (s *ThumbStore) endFlight(id string, ch chan struct{}) {
+func (s *ThumbStore) endFlight(id string, f *flight) {
 	s.flightMu.Lock()
 	delete(s.inflight, id)
 	s.flightMu.Unlock()
-	close(ch)
+	close(f.done)
 }
 
 // writeRendition runs gen into a unique temp file next to dst, stamps it with
@@ -491,7 +576,8 @@ func (s *ThumbStore) writeRendition(e Entry, dst string, memo bool, gen func(tmp
 	// falls back to a placeholder — never a hang.
 	if err = gen(tmp); err != nil {
 		os.Remove(tmp)
-		if memo {
+		// A request its caller gave up on says nothing about the source.
+		if memo && !errors.Is(err, errAbandoned) {
 			s.memoFail(e, err)
 		}
 		return err
@@ -529,17 +615,31 @@ func stamp(p string, srcMod time.Time) error {
 	return os.Chtimes(p, time.Now(), time.Unix(srcMod.Unix(), 0))
 }
 
-// waitLargerInflight blocks until no larger sibling is generating id.
-func (s *ThumbStore) waitLargerInflight(id string) {
+// waitLargerInflight blocks until no larger sibling is generating id, or ctx
+// ends. Once own is promoted (an interactive caller waits on it, B-11) the
+// sibling's flight is promoted too, since own is waiting on it.
+func (s *ThumbStore) waitLargerInflight(ctx context.Context, id string, own *flight) {
 	for _, t := range s.fam.list() {
 		if t.size <= s.size {
 			continue
 		}
 		t.flightMu.Lock()
-		ch := t.inflight[id]
+		f := t.inflight[id]
 		t.flightMu.Unlock()
-		if ch != nil {
-			<-ch
+		if f == nil {
+			continue
+		}
+		promoted := own.promoted
+		for done := false; !done; {
+			select {
+			case <-f.done:
+				done = true
+			case <-ctx.Done():
+				return
+			case <-promoted:
+				f.promote()
+				promoted = nil
+			}
 		}
 	}
 }
@@ -575,14 +675,18 @@ func (s *ThumbStore) largerFresh(e Entry) string {
 // src: a DCT-scaled decode plus FitEncode, under the CPU semaphore. src is
 // already upright, so no orientation step. The read and the decode each get
 // their own thumbGenTimeout, the decode's armed only once it holds its slot.
-func (s *ThumbStore) derive(src, dst string, prio Prio) error {
+// The slot wait gives up when reqCtx ends, and moves to the interactive queue
+// once promote closes (see prioSem.acquireCtx).
+func (s *ThumbStore) derive(reqCtx context.Context, src, dst string, prio Prio, promote <-chan struct{}) error {
 	ctx, cancel := genCtx()
 	data, err := thumb.ReadFile(ctx, src)
 	cancel()
 	if err != nil {
 		return err
 	}
-	s.cpuSem.acquire(prio)
+	if err := s.cpuSem.acquireCtx(reqCtx, prio, promote); err != nil {
+		return fmt.Errorf("%w: %w", errAbandoned, err)
+	}
 	defer s.cpuSem.release()
 	ctx, cancel = genCtx()
 	defer cancel()
@@ -615,17 +719,17 @@ func (s *ThumbStore) fanOut(e Entry, src string, prio Prio) {
 		base.flightMu.Unlock()
 		return
 	}
-	ch := make(chan struct{})
-	base.inflight[e.ThumbID] = ch
+	f := newFlight()
+	base.inflight[e.ThumbID] = f
 	base.flightMu.Unlock()
-	defer base.endFlight(e.ThumbID, ch)
+	defer base.endFlight(e.ThumbID, f)
 	if _, ok := base.fresh(dst, e.ModTime); ok {
 		return
 	}
 	// Not memoized: a failed derive says nothing about the source, and the
 	// base tier's own Path must still be free to generate from it.
 	_ = base.writeRendition(e, dst, false, func(tmp string) error {
-		return base.derive(src, tmp, prio)
+		return base.derive(context.Background(), src, tmp, prio, f.promoted)
 	})
 }
 
@@ -636,14 +740,19 @@ func (s *ThumbStore) fanOut(e Entry, src string, prio Prio) {
 // filesystem errors (os.CreateTemp / os.MkdirAll before generation, and the
 // os.Rename that moves the finished temp into place) are not, since those are
 // transient and cheap to retry.
+//
+// The memo keeps only a short form of err (memoErr, ML-52), and each insert
+// first drops the entries that have expired.
 func (s *ThumbStore) memoFail(e Entry, err error) {
+	short := memoErr(err)
 	now := time.Now()
 	s.flightMu.Lock()
 	defer s.flightMu.Unlock()
+	maps.DeleteFunc(s.failed, func(_ string, m failMemo) bool { return !now.Before(m.until) })
 	if len(s.failed) >= failMemoCap {
 		clear(s.failed)
 	}
-	s.failed[e.ThumbID] = failMemo{srcMod: e.ModTime, until: now.Add(failMemoTTL), err: err}
+	s.failed[e.ThumbID] = failMemo{srcMod: e.ModTime, until: now.Add(failMemoTTL), err: short}
 }
 
 // fresh stats dst and reports whether it is a usable rendition of a source
