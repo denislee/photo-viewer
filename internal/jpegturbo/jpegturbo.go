@@ -39,11 +39,31 @@ const MaxSourcePixels = 4 * MaxPixels
 // errors.Is.
 var ErrTooLarge = errors.New("image exceeds the decode pixel budget")
 
+// MaxCoefBytes bounds the coefficient buffer libjpeg-turbo keeps while
+// decoding a progressive JPEG (ML-37): 2 bytes per DCT coefficient of every
+// component at the *stored* size, whatever the DCT scale of the output, so a
+// 150 MP 4:4:4 progressive JPEG needs 900 MB to make a 256 px thumbnail. A
+// baseline JPEG decodes one MCU row at a time and is not bound by it.
+const MaxCoefBytes = 600 << 20
+
 // The budgets decodeFit enforces; vars so tests can lower them.
 var (
 	maxOutPixels = int64(MaxPixels)
 	maxSrcPixels = int64(MaxSourcePixels)
+	maxCoefBytes = int64(MaxCoefBytes)
 )
+
+// coefBytes is the size of libjpeg's whole-image coefficient buffer for a
+// w×h JPEG with ncomp components whose MCU is mcuW×mcuH pixels: the first
+// component is full size, the others subsampled by the MCU's 8×8 blocks
+// (a 4:4:4 MCU is 8×8, so no subsampling), and every plane is MCU-padded.
+func coefBytes(w, h, mcuW, mcuH, ncomp int) int64 {
+	pw := int64((w + mcuW - 1) / mcuW * mcuW)
+	ph := int64((h + mcuH - 1) / mcuH * mcuH)
+	luma := pw * ph
+	chroma := luma / int64((mcuW/8)*(mcuH/8))
+	return 2 * (luma + int64(ncomp-1)*chroma)
+}
 
 // budgetScale returns num/denom unchanged when the scaled w×h fits maxPix
 // pixels, else the largest factor from factors whose output does; ok is false
@@ -116,7 +136,8 @@ func pickScale(factors [][2]int, w, h, minW, minH int) (num, denom int) {
 //
 // The output never exceeds MaxPixels: when the requested scale would, the
 // largest DCT scale within the budget is used instead, and a JPEG that cannot
-// fit (or whose stored size exceeds MaxSourcePixels) returns ErrTooLarge with
+// fit (or whose stored size exceeds MaxSourcePixels, or a progressive one
+// whose coefficients exceed MaxCoefBytes) returns ErrTooLarge with
 // its Config set, before any pixel buffer is allocated (ML-04).
 //
 // DecodeFit returns ErrUnavailable when built without libjpeg-turbo, and an

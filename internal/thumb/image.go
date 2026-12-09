@@ -1,7 +1,6 @@
 package thumb
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -18,7 +17,6 @@ import (
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
 
-	"github.com/dns/photo-viewer/internal/fsutil"
 	"github.com/dns/photo-viewer/internal/imgfit"
 	"github.com/dns/photo-viewer/internal/imgorient"
 	"github.com/dns/photo-viewer/internal/jpegturbo"
@@ -50,6 +48,7 @@ func Image(ctx context.Context, src, dst string, size int) error {
 	// In-process libjpeg-turbo with DCT scaling is the fastest path for JPEGs
 	// (a 12 MP photo decodes at 1/8 scale in ~15 ms) and needs no fork. It
 	// also reads the EXIF orientation from the same bytes.
+	var tooLarge error
 	if jpegturbo.Available() {
 		if data, err := readJPEG(ctx, src); err == nil && data != nil {
 			orientation := imgorient.ReadOrientationFrom(bytes.NewReader(data))
@@ -59,13 +58,17 @@ func Image(ctx context.Context, src, dst string, size int) error {
 			if orientation == 1 && fitsAsIs(data, size) {
 				return os.WriteFile(dst, data, 0o644)
 			}
-			if img, err := DecodeFit(ctx, data, size); err == nil {
+			img, err := DecodeFit(ctx, data, size)
+			if err == nil {
 				return writeThumb(img, dst, size, orientation)
+			}
+			if errors.Is(err, ErrTooLarge) {
+				tooLarge = err
 			}
 		}
 	}
 	ffmpegTried := false
-	if info, err := os.Stat(src); err == nil && info.Size() >= imageFfmpegThreshold {
+	if info, err := os.Stat(src); err == nil && (info.Size() >= imageFfmpegThreshold || tooLarge != nil) {
 		if haveFfmpeg() {
 			ffmpegTried = true
 			if err := imageViaFfmpeg(ctx, src, dst, size); err == nil {
@@ -75,6 +78,12 @@ func Image(ctx context.Context, src, dst string, size int) error {
 			// it can't read); the in-process path is more permissive.
 		}
 	}
+	// A JPEG beyond the decode budget (a progressive panorama, ML-37) goes
+	// to ffmpeg whatever its file size, never to image/jpeg, which would keep
+	// twice libjpeg-turbo's coefficient memory.
+	if tooLarge != nil {
+		return tooLarge
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -83,11 +92,17 @@ func Image(ctx context.Context, src, dst string, size int) error {
 		return err
 	}
 	defer in.Close()
-	// Read the header first and refuse a decode beyond the pixel budget
-	// (ML-04): a small PNG declaring 50000×50000 would otherwise ask for 10 GB.
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	// Read the header first and refuse a decode beyond the budget (ML-04,
+	// ML-36): a small PNG declaring 50000×50000 would otherwise ask for 10 GB.
 	// ffmpeg scales while decoding, in its own process, so it gets the file if
-	// it has not refused it already.
-	if err := checkDecodeBudget(bufio.NewReader(in)); err != nil {
+	// it has not refused it already. Both the check and the decode read the
+	// open file through its ReadAt, so a TIFF is not buffered whole (ML-35).
+	fit := func(w, h int) (int, int) { return imgfit.Within(w, h, size) }
+	if err := checkDecodeBudget(in, info.Size(), fit); err != nil {
 		if !ffmpegTried && haveFfmpeg() {
 			if ferr := imageViaFfmpeg(ctx, src, dst, size); ferr == nil {
 				return nil
@@ -95,14 +110,8 @@ func Image(ctx context.Context, src, dst string, size int) error {
 		}
 		return err
 	}
-	if _, err := in.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	img, _, err := image.Decode(fsutil.NewContextReader(ctx, bufio.NewReader(in)))
+	img, err := decodeAt(ctx, in, info.Size())
 	if err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
 		return err
 	}
 	// Go's image decoders ignore the EXIF Orientation tag (and jpeg.Encode
@@ -266,8 +275,9 @@ func FitEncode(w io.Writer, src image.Image, maxEdge, orientation, quality int) 
 	// ApproxBiLinear because bilinear aliases badly at the large downscale
 	// factors thumbnails hit (a multi-MP source → 256 px); it costs more CPU,
 	// but this runs once per thumbnail under the store's cpuSem/extSem bound.
-	// ScaleCatmullRom reuses a cached scaler, so the large float64 scratch
-	// buffer is pooled across thumbnails instead of allocated per call (T5-04).
+	// ScaleCatmullRom resamples an RGBA source in fixed point with one row of
+	// scratch, and copies any other source to RGBA unless the downscale is
+	// large enough for x/image/draw's dw×sh plane to be the smaller peak.
 	ScaleCatmullRom(thumb, thumb.Rect, src, b)
 
 	// Bake EXIF orientation in *after* the downscale (S-04): rotation commutes

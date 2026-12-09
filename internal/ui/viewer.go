@@ -1631,6 +1631,13 @@ func decodeOriginal(ctx context.Context, e cache.Entry, target image.Point, disp
 			return fitMinimum(w, h, o, target)
 		})
 	case scan.TypePhoto:
+		// Refuse an over-budget image from its header before reading it
+		// whole (ML-35): it falls back to the display rendition below.
+		if err = thumb.CheckFileBudget(e.Path, func(w, h int) (int, int) {
+			return fitMinimum(w, h, 1, target)
+		}); err != nil {
+			break
+		}
 		data, err2 := thumb.ReadFile(ctx, e.Path)
 		if err2 != nil {
 			return decodedImage{}, false

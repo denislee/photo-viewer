@@ -110,6 +110,28 @@ func header(h C.tjhandle, data []byte) (int, int, error) {
 	return w, ht, nil
 }
 
+// mcuSize returns the MCU size in pixels and the component count of a JPEG
+// with TurboJPEG subsampling ss. An unknown or newer subsampling is costed as
+// 4:4:4 (8×8, three full planes), the most coefficients three components can
+// carry.
+func mcuSize(ss C.int) (w, h, ncomp int) {
+	switch ss {
+	case C.TJSAMP_GRAY:
+		return 8, 8, 1
+	case C.TJSAMP_422:
+		return 16, 8, 3
+	case C.TJSAMP_420:
+		return 16, 16, 3
+	case C.TJSAMP_440:
+		return 8, 16, 3
+	case C.TJSAMP_411:
+		return 32, 8, 3
+	case C.TJSAMP_441:
+		return 8, 32, 3
+	}
+	return 8, 8, 3
+}
+
 func decodeFit(data []byte, fit func(w, h int) (minW, minH int)) (*image.RGBA, Config, error) {
 	var cfg Config
 	if !IsJPEG(data) {
@@ -137,6 +159,15 @@ func decodeFit(data []byte, fit func(w, h int) (minW, minH int)) (*image.RGBA, C
 	// libjpeg-turbo can't convert CMYK/YCCK to RGB; let image/jpeg handle it.
 	if cs := C.tj3Get(h, C.TJPARAM_COLORSPACE); cs == C.TJCS_CMYK || cs == C.TJCS_YCCK {
 		return nil, cfg, errors.New("jpegturbo: CMYK JPEG")
+	}
+	// A progressive JPEG keeps every coefficient of the stored image, at any
+	// DCT scale (ML-37): refuse one beyond the coefficient budget so the
+	// caller hands it to ffmpeg.
+	if C.tj3Get(h, C.TJPARAM_PROGRESSIVE) == 1 {
+		mw, mh, nc := mcuSize(C.tj3Get(h, C.TJPARAM_SUBSAMP))
+		if b := coefBytes(w, ht, mw, mh, nc); b > maxCoefBytes {
+			return nil, cfg, fmt.Errorf("%w: %dx%d progressive JPEG needs ~%d MB of coefficients", ErrTooLarge, w, ht, b>>20)
+		}
 	}
 	minW, minH := 0, 0
 	if fit != nil {

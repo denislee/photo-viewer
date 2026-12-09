@@ -10,10 +10,66 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/dns/photo-viewer/internal/tools"
 )
+
+// tiffTrailingIFD returns an uncompressed 8-bit gray TIFF declaring w×h whose
+// body is bodyLen zero bytes and whose IFD comes last, where libtiff writers
+// put it.
+func tiffTrailingIFD(w, h, bodyLen int) []byte {
+	le := binary.LittleEndian
+	out := make([]byte, 8+bodyLen, 8+bodyLen+2+9*12+4)
+	copy(out, "II*\x00")
+	le.PutUint32(out[4:], uint32(8+bodyLen))
+	entries := [][3]uint32{ // tag, type (3 SHORT, 4 LONG), value
+		{256, 4, uint32(w)}, {257, 4, uint32(h)}, {258, 3, 8}, {259, 3, 1}, {262, 3, 1},
+		{273, 4, 8}, {277, 3, 1}, {278, 4, uint32(h)}, {279, 4, uint32(bodyLen)},
+	}
+	out = le.AppendUint16(out, uint16(len(entries)))
+	for _, e := range entries {
+		out = le.AppendUint16(out, uint16(e[0]))
+		out = le.AppendUint16(out, uint16(e[1]))
+		out = le.AppendUint32(out, 1)
+		out = le.AppendUint32(out, e[2])
+	}
+	return le.AppendUint32(out, 0)
+}
+
+// TestRecompressImageTIFFBudgetBeforeRead pins ML-35's export path: an
+// over-budget TIFF (IFD at the end of a 24 MB file) is handed to ffmpeg from
+// its header, without reading the file into memory first.
+func TestRecompressImageTIFFBudgetBeforeRead(t *testing.T) {
+	oldFF := haveFfmpeg
+	t.Cleanup(func() { haveFfmpeg = oldFF })
+	haveFfmpeg = func() bool { return true }
+
+	dir := t.TempDir()
+	fixture := filepath.Join(dir, "fixture.jpg")
+	fixtureJPEG(t, fixture, 64, 48)
+	fakeTool(t, "ffmpeg", `for a; do out=$a; done; exec /bin/cp "`+fixture+`" "$out"`+"\n")
+	src := filepath.Join(dir, "scan.tif")
+	if err := os.WriteFile(src, tiffTrailingIFD(20000, 20000, 24<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dir, "out.jpg")
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := recompressImage(context.Background(), src, dst, 2048, 85)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("recompressImage(over-budget TIFF) = %v, want the ffmpeg fallback", err)
+	}
+	if got, want := mustRead(t, dst), mustRead(t, fixture); got != want {
+		t.Error("output is not what the ffmpeg fallback wrote")
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 2<<20 {
+		t.Errorf("handing a 24 MB TIFF to ffmpeg allocated %d MB, want < 2 MB", alloc>>20)
+	}
+}
 
 // fixtureJPEG writes a w×h JPEG to p.
 func fixtureJPEG(t *testing.T, p string, w, h int) {

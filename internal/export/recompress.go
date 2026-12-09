@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dns/photo-viewer/internal/imgfit"
 	"github.com/dns/photo-viewer/internal/imgorient"
 	"github.com/dns/photo-viewer/internal/scan"
 	"github.com/dns/photo-viewer/internal/thumb"
@@ -93,6 +94,17 @@ func recompressImage(ctx context.Context, src, dst string, maxEdge, quality int)
 	// 24 MP photo is never expanded to full resolution only to be scaled down;
 	// other formats decode through image.Decode as before. Both stop early
 	// when ctx is cancelled.
+	//
+	// The budget is checked from the open file's header first (ML-35): an
+	// image ffmpeg will take is never read into memory, and a TIFF's header
+	// is read in place instead of buffering the file up to its trailing IFD.
+	fit := func(w, h int) (int, int) { return imgfit.Within(w, h, maxEdge) }
+	if err := thumb.CheckFileBudget(src, fit); err != nil {
+		if haveFfmpeg() {
+			return recompressImageViaFfmpeg(ctx, src, dst, maxEdge, quality, info.ModTime())
+		}
+		return err
+	}
 	data, err := thumb.ReadFile(ctx, src)
 	if err != nil {
 		return err
