@@ -154,3 +154,18 @@ When the graft MCP server is connected, these are exposed as tools too:
 `graft_find_code`, `graft_find_all`, `graft_file_api`, `graft_trace_calls` (with
 `direction` / `depth`), `graft_repo_map`, `graft_check_freshness`. Use whichever surface is
 available; the guidance is identical.
+
+<!-- graft-once:graphify-routing -->
+## graft vs graphify (re-added by ~/.claude/helpers/graft-once.cjs after each graft init)
+
+graft answers *show me the code*. graphify answers *how parts connect*: module/package
+relationships, the path from A to B, who depends on what, blast radius, communities, god
+nodes, onboarding overviews. For a structure question ask graphify first, then confirm
+the `file:line` spans with graft before editing — graphs are AST tier, a map, not proof.
+
+- `graphify query "<question>"`, `graphify path "<A>" "<B>"`, `graphify explain "<Symbol>"`
+  — the `~/.local/bin-wrap/graphify` wrapper adds `--graph`; the `[graphify]` prompt hint
+  prints the path and often pre-fetched hits.
+- Across repositories: `ggq explain "<Symbol>"`, `ggq path "<A>" "<B>"`, `ggq query "<question>"`.
+- Never run `graphify update .` or create `graphify-out/` inside `~/git`: ggraphify owns
+  the builds in `~/knowledge/`.
