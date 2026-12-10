@@ -401,10 +401,12 @@ func importLog(v *ImportView) string {
 	return strings.Join(v.log.pending, "\n")
 }
 
-// TestPreflightSpaceWarns is the IMP-23 up-front guard: before anything is
-// written, a run whose source cannot fit on the Outbox's filesystem warns once.
-// Negative control: with room the same run files its file and warns nothing.
-func TestPreflightSpaceWarns(t *testing.T) {
+// TestPreflightSpaceRefuses is the IMP-23 up-front guard: before anything is
+// written, a run whose source cannot fit on the Outbox's filesystem is refused
+// whole — one error, nothing filed, the source kept and still listed so Start
+// retries once there is room. Negative control: with room the same run files
+// its file and refuses nothing.
+func TestPreflightSpaceRefuses(t *testing.T) {
 	mtimeProber(t)
 	d5 := time.Date(2024, 3, 5, 12, 0, 0, 0, time.Local)
 
@@ -416,14 +418,26 @@ func TestPreflightSpaceWarns(t *testing.T) {
 		outbox := t.TempDir()
 
 		v := &ImportView{}
-		v.runImport(context.Background(), Config{InboxDir: t.TempDir(), OutboxDir: outbox}, []string{card}, nil, false)
+		retry := v.runImport(context.Background(), Config{InboxDir: t.TempDir(), OutboxDir: outbox}, []string{card}, nil, false)
 
-		if log := importLog(v); !strings.Contains(log, "may not fit") {
-			t.Errorf("log = %q, want a may-not-fit warning", log)
+		if log := importLog(v); !strings.Contains(log, "Not enough space") {
+			t.Errorf("log = %q, want a Not-enough-space refusal", log)
+		}
+		if e := v.statErrors.Load(); e != 1 {
+			t.Errorf("errors = %d, want 1", e)
+		}
+		if files := outboxFiles(t, outbox); len(files) != 0 {
+			t.Errorf("outbox = %v, want nothing filed", files)
+		}
+		if _, err := os.Stat(src); err != nil {
+			t.Errorf("source removed on a refused import: %v", err)
+		}
+		if want := []string{card}; !slices.Equal(retry, want) {
+			t.Errorf("retry = %v, want %v (kept for the next Start)", retry, want)
 		}
 	})
 
-	// Negative control: enough room files the file and warns nothing.
+	// Negative control: enough room files the file and refuses nothing.
 	t.Run("room", func(t *testing.T) {
 		stubFreeSpace(t, 1<<50, 1<<50)
 		card := t.TempDir()
@@ -434,8 +448,8 @@ func TestPreflightSpaceWarns(t *testing.T) {
 		v := &ImportView{}
 		v.runImport(context.Background(), Config{InboxDir: t.TempDir(), OutboxDir: outbox}, []string{card}, nil, false)
 
-		if log := importLog(v); strings.Contains(log, "may not fit") {
-			t.Errorf("log = %q, want no may-not-fit warning with room", log)
+		if log := importLog(v); strings.Contains(log, "Not enough space") {
+			t.Errorf("log = %q, want no refusal with room", log)
 		}
 		if got := outboxFiles(t, outbox); len(got) != 1 {
 			t.Errorf("outbox = %v, want 1 file", got)

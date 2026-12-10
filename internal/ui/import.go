@@ -1433,7 +1433,7 @@ func (v *ImportView) startImport(cfg Config) {
 			if open && cancelled {
 				v.appendLog("Cancelled — the sources stay listed: press Start to resume.")
 			} else if open && len(retry) > 0 {
-				v.appendLog(fmt.Sprintf("Kept %d source(s) with read errors in the list: press Start to retry.", len(retry)))
+				v.appendLog(fmt.Sprintf("Kept %d source(s) in the list: press Start to retry.", len(retry)))
 			}
 			endProc()
 			if len(mounts) > 0 {
@@ -1625,10 +1625,13 @@ func (v *ImportView) runImport(ctx context.Context, cfg Config, importDirs, zipF
 	}
 
 	v.setStatus("Checking free space…")
-	v.preflightSpace(ctx, cfg, importDirs, zipFiles, deleteSrc, func(z string) bool {
+	if !v.preflightSpace(ctx, cfg, importDirs, zipFiles, deleteSrc, func(z string) bool {
 		rec, ok := seen.lookup(z, cfg.OutboxDir)
 		return ok && (!deleteSrc || rec.NonMedia)
-	})
+	}) {
+		// Keep every source listed so Start retries once there is room.
+		return append(append([]string(nil), importDirs...), zipFiles...)
+	}
 
 	// Phase 1: the ZIPs the user added, one at a time.
 	for _, z := range zipFiles {
@@ -2847,11 +2850,24 @@ func (v *ImportView) roomToFile(outboxDir string, order []string, groups map[str
 }
 
 // preflightSpace estimates, before anything is written, how many bytes this
-// run may add to the Outbox's filesystem and warns up front when they do not
-// fit (IMP-23). It is an upper bound — files already in the library are
-// skipped later — so it warns rather than refuses; every ZIP and batch is
-// still checked exactly before it is written (extractZip, roomToFile).
-func (v *ImportView) preflightSpace(ctx context.Context, cfg Config, importDirs, zipFiles []string, deleteSrc bool, skipZip func(string) bool) (need uint64) {
+// run will add to the Outbox's filesystem, leaving out files that probably are
+// already in the library (same size and name family, IMP-21), and refuses the
+// whole run before anything is written when they do not fit (IMP-23). Each ZIP
+// and batch is still checked again before it is written (extractZip,
+// roomToFile), since the estimate cannot see twins found later.
+func (v *ImportView) preflightSpace(ctx context.Context, cfg Config, importDirs, zipFiles []string, deleteSrc bool, skipZip func(string) bool) bool {
+	library := v.libraryLookup(cfg.OutboxDir)
+	inLibrary := func(size int64, base string) bool {
+		if library == nil {
+			return false
+		}
+		for _, c := range library(size) {
+			if sameNameFamily(filepath.Base(c.Path), base) {
+				return true
+			}
+		}
+		return false
+	}
 	sameDev := map[string]bool{}
 	onOutboxFS := func(dir string) bool {
 		same, ok := sameDev[dir]
@@ -2861,12 +2877,7 @@ func (v *ImportView) preflightSpace(ctx context.Context, cfg Config, importDirs,
 		}
 		return same
 	}
-	sizeOf := func(p string) uint64 {
-		if fi, err := os.Stat(p); err == nil {
-			return uint64(fi.Size())
-		}
-		return 0
-	}
+	var need uint64
 	addZip := func(z string) {
 		if skipZip(z) {
 			return
@@ -2877,7 +2888,7 @@ func (v *ImportView) preflightSpace(ctx context.Context, cfg Config, importDirs,
 		}
 		defer r.Close() //nolint:errcheck // read-only archive
 		for _, f := range r.File {
-			if _, media := zipMedia(f); media {
+			if name, media := zipMedia(f); media && !inLibrary(int64(f.UncompressedSize64), path.Base(name)) {
 				need += f.UncompressedSize64
 			}
 		}
@@ -2889,7 +2900,9 @@ func (v *ImportView) preflightSpace(ctx context.Context, cfg Config, importDirs,
 	// already on another filesystem has to be copied there.
 	_ = scan.WalkMediaPathsErr(ctx, cfg.InboxDir, func(string, error) {}, func(p string, _ scan.MediaType) error {
 		if !onOutboxFS(filepath.Dir(p)) {
-			need += sizeOf(p)
+			if fi, err := os.Stat(p); err == nil && !inLibrary(fi.Size(), filepath.Base(p)) {
+				need += uint64(fi.Size())
+			}
 		}
 		return nil
 	})
@@ -2905,18 +2918,24 @@ func (v *ImportView) preflightSpace(ctx context.Context, cfg Config, importDirs,
 			// Delete source renames a file already on the Outbox's
 			// filesystem; anything else is a copy.
 			if !deleteSrc || !onOutboxFS(filepath.Dir(p)) {
-				need += sizeOf(p)
+				if fi, err := os.Stat(p); err == nil && !inLibrary(fi.Size(), filepath.Base(p)) {
+					need += uint64(fi.Size())
+				}
 			}
 			return nil
 		})
 	}
 	if ctx.Err() != nil {
-		return need
+		return false
 	}
 	if p := spaceProblem(cfg.OutboxDir, need); p != "" {
-		v.appendLog(fmt.Sprintf("[WARN] This import may not fit in %s: it %s. Files already in the library are skipped, and each batch is checked again before it is written.", cfg.OutboxDir, p))
+		v.statErrors.Add(1)
+		msg := fmt.Sprintf("Not enough space in %s for this import: it %s. Nothing was imported; free some space and press Start again.", cfg.OutboxDir, p)
+		v.appendLog("[ERROR] " + msg)
+		v.setStatus(msg)
+		return false
 	}
-	return need
+	return true
 }
 
 // stagedFile is a file staged for filing, with the base name it had at its
