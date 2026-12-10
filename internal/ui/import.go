@@ -106,6 +106,10 @@ type ImportView struct {
 	// Shared task plumbing (taskui.go): mu, statusMsg, log, progress, scope, invalidate, logList.
 	taskView
 
+	// spaceMsg is the Outbox's free space line shown in the dialog, "" when
+	// unknown (IMP-23). Guarded by mu.
+	spaceMsg string
+
 	importDirs   []string
 	zipFiles     []string
 	statMoved    atomic.Int64
@@ -253,6 +257,7 @@ func (v *ImportView) Show() {
 	gen := v.showGen
 	if cfg.InboxDir == "" || cfg.OutboxDir == "" {
 		v.statusMsg = "Set InboxDir and OutboxDir in " + configPath() + " before importing."
+		v.spaceMsg = ""
 		v.mu.Unlock()
 		return
 	}
@@ -274,6 +279,11 @@ func (v *ImportView) Show() {
 			}
 		}
 		v.mu.Unlock()
+		if p == "" {
+			v.refreshSpace(outbox)
+		} else {
+			v.refreshSpace("") // a bad Outbox has no line, not a stale one
+		}
 		if v.invalidate != nil {
 			v.invalidate()
 		}
@@ -864,6 +874,7 @@ func (v *ImportView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	progressDone, progressMax := v.progress.load()
 	v.mu.Lock()
 	statusMsg := v.statusMsg
+	spaceMsg := v.spaceMsg
 	importDirs := append([]string(nil), v.importDirs...)
 	zipFiles := append([]string(nil), v.zipFiles...)
 	moved := v.statMoved.Load()
@@ -890,6 +901,14 @@ func (v *ImportView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 			layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return v.layoutStatus(gtx, th, statusMsg, running, finished, errs)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if spaceMsg == "" {
+					return layout.Dimensions{}
+				}
+				lbl := material.Label(th.Theme, unit.Sp(11), spaceMsg)
+				lbl.Color = th.Muted
+				return layout.Inset{Top: unit.Dp(2)}.Layout(gtx, lbl.Layout)
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1436,6 +1455,7 @@ func (v *ImportView) startImport(cfg Config) {
 				v.appendLog(fmt.Sprintf("Kept %d source(s) in the list: press Start to retry.", len(retry)))
 			}
 			endProc()
+			v.refreshSpace(cfg.OutboxDir)
 			if len(mounts) > 0 {
 				v.unmountAll(mounts)
 			}
@@ -2810,6 +2830,38 @@ func spaceProblem(dir string, need uint64) string {
 		format.Bytes(int64(need)), format.Bytes(int64(avail)), format.Bytes(int64(reserve)))
 }
 
+// spaceLine describes dir's filesystem for the import dialog: free bytes,
+// total, and what is usable once the reserve spaceProblem keeps is set
+// aside. "" when the free space cannot be read.
+func spaceLine(dir string) string {
+	avail, total, err := freeSpaceFn(dir)
+	if err != nil || total == 0 {
+		return ""
+	}
+	reserve := max(uint64(1)<<30, total/50)
+	var usable uint64
+	if avail > reserve {
+		usable = avail - reserve
+	}
+	return fmt.Sprintf("Outbox free space: %s of %s (%s usable, %s kept in reserve)",
+		format.Bytes(int64(avail)), format.Bytes(int64(total)), format.Bytes(int64(usable)), format.Bytes(int64(reserve)))
+}
+
+// refreshSpace re-reads the Outbox's free space for the dialog. It stats the
+// filesystem, so call it off the frame goroutine.
+func (v *ImportView) refreshSpace(outbox string) {
+	line := ""
+	if outbox != "" {
+		line = spaceLine(outbox)
+	}
+	v.mu.Lock()
+	v.spaceMsg = line
+	v.mu.Unlock()
+	if v.invalidate != nil {
+		v.invalidate()
+	}
+}
+
 // roomToFile checks, once per batch, that the files pass 2 will copy fit on
 // the Outbox's filesystem (IMP-23). Renames need no room: only kept sources
 // and sources on another filesystem count. When they don't fit, nothing is
@@ -2928,6 +2980,7 @@ func (v *ImportView) preflightSpace(ctx context.Context, cfg Config, importDirs,
 	if ctx.Err() != nil {
 		return false
 	}
+	v.refreshSpace(cfg.OutboxDir)
 	if p := spaceProblem(cfg.OutboxDir, need); p != "" {
 		v.statErrors.Add(1)
 		msg := fmt.Sprintf("Not enough space in %s for this import: it %s. Nothing was imported; free some space and press Start again.", cfg.OutboxDir, p)

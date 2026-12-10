@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/dns/photo-viewer/internal/cache"
+	"github.com/dns/photo-viewer/internal/format"
 	"github.com/dns/photo-viewer/internal/fsutil"
 )
 
@@ -453,6 +455,41 @@ func TestPreflightSpaceRefuses(t *testing.T) {
 		}
 		if got := outboxFiles(t, outbox); len(got) != 1 {
 			t.Errorf("outbox = %v, want 1 file", got)
+		}
+	})
+}
+
+// TestSpaceLine is the dialog's Outbox free-space line (IMP-23): free, total,
+// usable and the reserve the guard keeps, with the negative controls of an
+// unreadable filesystem (no line) and free space below the reserve (nothing
+// usable, never an underflow).
+func TestSpaceLine(t *testing.T) {
+	stubFreeSpace(t, 10<<30, 100<<30)
+	line := spaceLine("x")
+	for _, want := range []string{
+		format.Bytes(10 << 30),
+		format.Bytes(100 << 30),
+		format.Bytes(8 << 30), // 10 GiB minus the 2 GiB reserve (total/50)
+		format.Bytes(2 << 30),
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("spaceLine = %q, want it to contain %q", line, want)
+		}
+	}
+
+	t.Run("unreadable", func(t *testing.T) {
+		orig := freeSpaceFn
+		freeSpaceFn = func(string) (uint64, uint64, error) { return 0, 0, errors.New("x") }
+		t.Cleanup(func() { freeSpaceFn = orig })
+		if got := spaceLine("x"); got != "" {
+			t.Errorf("spaceLine = %q, want \"\" when the free space cannot be read", got)
+		}
+	})
+
+	t.Run("below reserve", func(t *testing.T) {
+		stubFreeSpace(t, 1<<20, 1<<40)
+		if got, want := spaceLine("x"), format.Bytes(0)+" usable"; !strings.Contains(got, want) {
+			t.Errorf("spaceLine = %q, want it to contain %q", got, want)
 		}
 	})
 }
