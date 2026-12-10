@@ -1624,6 +1624,12 @@ func (v *ImportView) runImport(ctx context.Context, cfg Config, importDirs, zipF
 		v.flushFiled(cfg.OutboxDir)
 	}
 
+	v.setStatus("Checking free space…")
+	v.preflightSpace(ctx, cfg, importDirs, zipFiles, deleteSrc, func(z string) bool {
+		rec, ok := seen.lookup(z, cfg.OutboxDir)
+		return ok && (!deleteSrc || rec.NonMedia)
+	})
+
 	// Phase 1: the ZIPs the user added, one at a time.
 	for _, z := range zipFiles {
 		if ctx.Err() != nil {
@@ -2838,6 +2844,79 @@ func (v *ImportView) roomToFile(outboxDir string, order []string, groups map[str
 		v.bumpProgress()
 	}
 	return false
+}
+
+// preflightSpace estimates, before anything is written, how many bytes this
+// run may add to the Outbox's filesystem and warns up front when they do not
+// fit (IMP-23). It is an upper bound — files already in the library are
+// skipped later — so it warns rather than refuses; every ZIP and batch is
+// still checked exactly before it is written (extractZip, roomToFile).
+func (v *ImportView) preflightSpace(ctx context.Context, cfg Config, importDirs, zipFiles []string, deleteSrc bool, skipZip func(string) bool) (need uint64) {
+	sameDev := map[string]bool{}
+	onOutboxFS := func(dir string) bool {
+		same, ok := sameDev[dir]
+		if !ok {
+			same = fsutil.SameDevice(dir, cfg.OutboxDir)
+			sameDev[dir] = same
+		}
+		return same
+	}
+	sizeOf := func(p string) uint64 {
+		if fi, err := os.Stat(p); err == nil {
+			return uint64(fi.Size())
+		}
+		return 0
+	}
+	addZip := func(z string) {
+		if skipZip(z) {
+			return
+		}
+		r, err := zip.OpenReader(z)
+		if err != nil && (r == nil || !errors.Is(err, zip.ErrInsecurePath)) {
+			return
+		}
+		defer r.Close() //nolint:errcheck // read-only archive
+		for _, f := range r.File {
+			if _, media := zipMedia(f); media {
+				need += f.UncompressedSize64
+			}
+		}
+	}
+	for _, z := range zipFiles {
+		addZip(z)
+	}
+	// The Inbox is filed onto the Outbox's filesystem, so every media file
+	// already on another filesystem has to be copied there.
+	_ = scan.WalkMediaPathsErr(ctx, cfg.InboxDir, func(string, error) {}, func(p string, _ scan.MediaType) error {
+		if !onOutboxFS(filepath.Dir(p)) {
+			need += sizeOf(p)
+		}
+		return nil
+	})
+	for _, src := range importDirs {
+		_ = scan.WalkVisibleFilesErr(ctx, src, func(string, error) {}, func(p string) error {
+			if strings.EqualFold(filepath.Ext(p), ".zip") {
+				addZip(p)
+				return nil
+			}
+			if scan.DetectType(p) == scan.TypeUnknown {
+				return nil
+			}
+			// Delete source renames a file already on the Outbox's
+			// filesystem; anything else is a copy.
+			if !deleteSrc || !onOutboxFS(filepath.Dir(p)) {
+				need += sizeOf(p)
+			}
+			return nil
+		})
+	}
+	if ctx.Err() != nil {
+		return need
+	}
+	if p := spaceProblem(cfg.OutboxDir, need); p != "" {
+		v.appendLog(fmt.Sprintf("[WARN] This import may not fit in %s: it %s. Files already in the library are skipped, and each batch is checked again before it is written.", cfg.OutboxDir, p))
+	}
+	return need
 }
 
 // stagedFile is a file staged for filing, with the base name it had at its

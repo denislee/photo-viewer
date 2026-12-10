@@ -394,6 +394,55 @@ func TestFolderCopyRefusedWhenDiskFull(t *testing.T) {
 	}
 }
 
+// importLog returns the lines the import has appended but not yet drained.
+func importLog(v *ImportView) string {
+	v.log.mu.Lock()
+	defer v.log.mu.Unlock()
+	return strings.Join(v.log.pending, "\n")
+}
+
+// TestPreflightSpaceWarns is the IMP-23 up-front guard: before anything is
+// written, a run whose source cannot fit on the Outbox's filesystem warns once.
+// Negative control: with room the same run files its file and warns nothing.
+func TestPreflightSpaceWarns(t *testing.T) {
+	mtimeProber(t)
+	d5 := time.Date(2024, 3, 5, 12, 0, 0, 0, time.Local)
+
+	t.Run("no room", func(t *testing.T) {
+		stubFreeSpace(t, 1<<20, 1<<40)
+		card := t.TempDir()
+		src := filepath.Join(card, "a.jpg")
+		writeAt(t, src, "a", d5)
+		outbox := t.TempDir()
+
+		v := &ImportView{}
+		v.runImport(context.Background(), Config{InboxDir: t.TempDir(), OutboxDir: outbox}, []string{card}, nil, false)
+
+		if log := importLog(v); !strings.Contains(log, "may not fit") {
+			t.Errorf("log = %q, want a may-not-fit warning", log)
+		}
+	})
+
+	// Negative control: enough room files the file and warns nothing.
+	t.Run("room", func(t *testing.T) {
+		stubFreeSpace(t, 1<<50, 1<<50)
+		card := t.TempDir()
+		src := filepath.Join(card, "a.jpg")
+		writeAt(t, src, "a", d5)
+		outbox := t.TempDir()
+
+		v := &ImportView{}
+		v.runImport(context.Background(), Config{InboxDir: t.TempDir(), OutboxDir: outbox}, []string{card}, nil, false)
+
+		if log := importLog(v); strings.Contains(log, "may not fit") {
+			t.Errorf("log = %q, want no may-not-fit warning with room", log)
+		}
+		if got := outboxFiles(t, outbox); len(got) != 1 {
+			t.Errorf("outbox = %v, want 1 file", got)
+		}
+	})
+}
+
 // TestInboxFiledPerFolder is the OPT-12 guard: the Inbox is filed one folder
 // at a time, so a cancel stops between folders and never leaves half a folder
 // filed. Negative control: a RAW+JPEG pair in one folder moves together.
