@@ -531,6 +531,7 @@ func layoutBody(gtx layout.Context, th *Theme, ctrl *Controller, views *appViews
 		gtx2.Constraints = layout.Exact(image.Pt(leftW, bodyH))
 		stack := op.Offset(image.Pt(0, bodyY)).Push(gtx.Ops)
 		counts, countsVer := ctrl.DirCountsWithVersion()
+		sb.CameraProgress = cameraProgressLabel(ctrl.CameraProbeProgress())
 		sb.Layout(gtx2, th, ctrl.LibraryRoot(), treeDir, currentDir, subdirs, counts, countsVer, GetConfig().GroupByYear)
 		stack.Pop()
 	}

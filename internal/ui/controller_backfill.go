@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/dns/photo-viewer/internal/scan"
@@ -14,29 +15,44 @@ import (
 // startup; tests never do, so a Controller built for a test stays idle.
 func (c *Controller) EnableBackfill() { c.backfillOn.Store(true) }
 
-// maybeBackfill starts the backfill pass unless it is disabled (tests) or one
-// is already running.
+// maybeBackfill starts the backfill pass unless it is disabled (tests). A
+// request while a pass runs queues one re-run instead of being dropped: rows a
+// scan added behind the running pass's keyset cursor would otherwise wait for
+// the next whole-library scan.
 func (c *Controller) maybeBackfill() {
 	if !c.backfillOn.Load() {
 		return
 	}
+	// Flag the request before trying to start, so a pass finishing right now
+	// either sees it (and re-runs) or has already released backfillRunning
+	// (and this call starts a new pass).
+	c.backfillAgain.Store(true)
 	if !c.backfillRunning.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
-		defer c.backfillRunning.Store(false)
-		c.backfill()
+		for {
+			c.backfillAgain.Store(false)
+			completed := c.backfill()
+			c.backfillRunning.Store(false)
+			// A pass the user cancelled is not restarted by requests queued
+			// while it ran; the next scan asks again.
+			if !completed || !c.backfillAgain.Load() || !c.backfillRunning.CompareAndSwap(false, true) {
+				return
+			}
+		}
 	}()
 }
 
-// backfill is the LIB-06 idle-time pass that fills quick_hash for size-collision
-// rows, and media_date and camera for every row, so the import duplicate check,
-// Re-file by date and Duplicates' survivor choice need fewer reads and the
-// sidebar can group by camera. It is cancellable from
-// the process bar, and uses two workers so the exiftool pool stays free for
-// interactive work; files that vanished are skipped (a later scan drops their
-// rows).
-func (c *Controller) backfill() {
+// backfill is the LIB-06 idle-time pass that fills camera for every row (first:
+// it is the only one the UI shows, the sidebar's Cameras group), quick_hash
+// for size-collision rows and media_date for every row, so the import
+// duplicate check, Re-file by date and Duplicates' survivor choice need fewer
+// reads. It is cancellable from the process bar, and uses two workers so the
+// exiftool pool stays free for interactive work; files that vanished are
+// skipped (a later scan drops their rows). It reports whether it ran to the
+// end (false when cancelled or a step failed).
+func (c *Controller) backfill() bool {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	proc := c.processes.Begin(ctx, ProcBackfill, "Reading library metadata", cancel, true)
@@ -47,29 +63,44 @@ func (c *Controller) backfill() {
 		}
 	}()
 
-	// Step 1: quick-hash the rows that share a size with another row, so the
+	// Step 1: probe the camera model of every row that lacks one, for the
+	// sidebar's Cameras group; each stored page refreshes its counts, so the
+	// group fills in while the pass runs. It goes first because nothing else
+	// reads the model, while the other two steps only save work that their
+	// users otherwise do on demand.
+	if !backfillColumn(ctx, proc, &c.cameraProbe, "camera models", "Reading camera models",
+		c.index.CountMissingCamera, c.index.PathsMissingCamera, cameraProber,
+		c.index.SetCameras, func() { c.scheduleRefreshRecount(c.activeDir()) }) {
+		return false
+	}
+
+	// Step 2: quick-hash the rows that share a size with another row, so the
 	// import duplicate check can compare the library copy without reading it.
 	proc.SetStatus("Hashing size-matched files")
 	if err := c.index.EnsureQuickHashes(ctx, nil, proc.Wait); err != nil && ctx.Err() == nil {
 		log.Printf("backfill: quick hashes: %v", err)
 	}
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 
-	// Step 2: probe the capture date of every row that lacks one.
-	if !backfillColumn(ctx, proc, "capture dates", "Reading capture dates",
+	// Step 3: probe the capture date of every row that lacks one.
+	return backfillColumn(ctx, proc, nil, "capture dates", "Reading capture dates",
 		c.index.CountMissingMediaDate, c.index.PathsMissingMediaDate,
 		func(p string) (time.Time, bool) { return mediaDateProber(p), true },
-		c.index.SetProbedMediaDates, nil) {
-		return
-	}
+		c.index.SetProbedMediaDates, nil)
+}
 
-	// Step 3: probe the camera model of every row that lacks one, for the
-	// sidebar's Cameras group; each stored page refreshes its counts.
-	backfillColumn(ctx, proc, "camera models", "Reading camera models",
-		c.index.CountMissingCamera, c.index.PathsMissingCamera, cameraProber,
-		c.index.SetCameras, func() { c.scheduleRefreshRecount(c.activeDir()) })
+// probeProgress mirrors one backfill step's progress for UI outside the
+// process bar: total is non-zero only while the step runs.
+type probeProgress struct{ done, total atomic.Int64 }
+
+// CameraProbeProgress reports the camera-model step of the backfill: running
+// is true while it reads models, with done of total files probed so far. The
+// sidebar's Cameras header shows it.
+func (c *Controller) CameraProbeProgress() (done, total int64, running bool) {
+	total = c.cameraProbe.total.Load()
+	return c.cameraProbe.done.Load(), total, total > 0
 }
 
 // cameraProber is the camera-model lookup used by the backfill; a seam so
@@ -82,8 +113,9 @@ var cameraProber = scan.GetCameraModel
 // stays free for interactive work. Files that vanished, and files probe
 // reports !ok for, are left unset; the keyset cursor keeps them from being
 // listed again in this pass. stored (may be nil) runs after each page is
-// written. It reports whether the pass ran to the end.
-func backfillColumn[T any](ctx context.Context, proc *Process, what, status string,
+// written. prog (may be nil) mirrors the progress while the step runs. It
+// reports whether the pass ran to the end.
+func backfillColumn[T any](ctx context.Context, proc *Process, prog *probeProgress, what, status string,
 	count func() (int, error), page func(after string, limit int) ([]string, error),
 	probe func(string) (T, bool), store func(map[string]T) error, stored func()) bool {
 	total, err := count()
@@ -93,6 +125,11 @@ func backfillColumn[T any](ctx context.Context, proc *Process, what, status stri
 	}
 	if total == 0 {
 		return true
+	}
+	if prog != nil {
+		prog.done.Store(0)
+		prog.total.Store(int64(total))
+		defer prog.total.Store(0)
 	}
 	proc.SetStatus(status)
 	proc.SetDone(0)
@@ -113,7 +150,12 @@ func backfillColumn[T any](ctx context.Context, proc *Process, what, status stri
 		vals := make([]T, len(chunk))
 		ok := make([]bool, len(chunk))
 		workpool.RunIndexed(ctx, len(chunk), 2, func(k int) {
-			defer proc.AddDone(1)
+			defer func() {
+				proc.AddDone(1)
+				if prog != nil {
+					prog.done.Add(1)
+				}
+			}()
 			proc.Wait()
 			if ctx.Err() != nil {
 				return

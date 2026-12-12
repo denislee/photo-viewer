@@ -93,9 +93,13 @@ type Controller struct {
 	// backfillOn gates the idle-time backfill pass (LIB-06): the GUI calls
 	// EnableBackfill to turn it on, while tests leave it off so a Controller
 	// built for a test performs no background I/O. backfillRunning dedupes
-	// concurrent maybeBackfill calls.
+	// concurrent maybeBackfill calls; backfillAgain queues one re-run for a
+	// request that arrives while a pass runs.
 	backfillOn      atomic.Bool // set by EnableBackfill (the GUI); off in tests
 	backfillRunning atomic.Bool
+	backfillAgain   atomic.Bool
+	// cameraProbe is the backfill's camera step progress (CameraProbeProgress).
+	cameraProbe probeProgress
 
 	thumbs *thumbCache
 

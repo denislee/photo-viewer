@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -91,5 +92,92 @@ func TestBackfillFillsCameraModels(t *testing.T) {
 	}
 	if got := dirCounts(c)[CameraDir("Canon EOS R5")]; got != 1 {
 		t.Errorf("dirCounts[camera] = %d, want 1", got)
+	}
+}
+
+// TestCameraProbeProgressDuringBackfill checks the seam the sidebar's Cameras
+// header reads: while the camera step is blocked inside the prober,
+// CameraProbeProgress reports running with the step's total; once the pass
+// finishes the progress is cleared again.
+func TestCameraProbeProgressDuringBackfill(t *testing.T) {
+	root := t.TempDir()
+	dateDir := filepath.Join(root, "2024-03-05")
+	if err := os.MkdirAll(dateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dateDir, "a.jpg")
+	if err := os.WriteFile(p, []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newTestController(t, root, filepath.Join(t.TempDir(), "cache"))
+	c.index.ReconcileBatch([]scan.Result{
+		{Path: p, Type: scan.TypePhoto, Size: 1, ModTime: time.Unix(1_700_000_000, 0)},
+	})
+
+	origDate := mediaDateProber
+	mediaDateProber = func(string) time.Time { return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local) }
+	t.Cleanup(func() { mediaDateProber = origDate })
+
+	// Block the camera step inside the prober until the test releases it, and
+	// signal when it was entered so the progress assertion is race-free.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce, releaseOnce sync.Once
+	origCam := cameraProber
+	cameraProber = func(string) (string, bool) {
+		enterOnce.Do(func() { close(entered) })
+		<-release
+		return "Canon EOS R5", true
+	}
+	t.Cleanup(func() { cameraProber = origCam })
+
+	result := make(chan bool, 1)
+	finished := make(chan struct{})
+	go func() {
+		result <- c.backfill()
+		close(finished)
+	}()
+	// Runs before the global restores above (cleanups are LIFO): unblock the
+	// prober and wait for the pass so nothing outlives the test's index.
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("backfill never reached the camera prober")
+	}
+
+	done, total, running := c.CameraProbeProgress()
+	if !running {
+		t.Errorf("CameraProbeProgress running = false while the camera step is blocked, want true")
+	}
+	if total != 1 {
+		t.Errorf("CameraProbeProgress total = %d, want 1", total)
+	}
+	if done != 0 {
+		t.Errorf("CameraProbeProgress done = %d before the prober returned, want 0", done)
+	}
+
+	releaseOnce.Do(func() { close(release) })
+
+	select {
+	case completed := <-result:
+		if !completed {
+			t.Errorf("backfill returned false, want a completed pass")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("backfill did not finish after the prober was released")
+	}
+	waitRefreshSettled(t, c)
+
+	if _, _, running := c.CameraProbeProgress(); running {
+		t.Errorf("CameraProbeProgress running = true after the camera step finished, want false")
 	}
 }

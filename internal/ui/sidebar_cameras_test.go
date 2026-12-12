@@ -73,6 +73,86 @@ func TestBuildRowsCamerasGroup(t *testing.T) {
 	}
 }
 
+// TestCameraProgressLabel pins the formatting of the backfill's camera-step
+// progress: only a running step with a known total yields a label, done is
+// clamped to total so the percentage never exceeds 100.
+func TestCameraProgressLabel(t *testing.T) {
+	tests := []struct {
+		done, total int64
+		running     bool
+		want        string
+	}{
+		{0, 0, false, ""},
+		{5, 10, false, ""},
+		{0, 200, true, "reading 0%"},
+		{50, 200, true, "reading 25%"},
+		{250, 200, true, "reading 100%"},
+		{3, 0, true, ""},
+	}
+	for _, tc := range tests {
+		if got := cameraProgressLabel(tc.done, tc.total, tc.running); got != tc.want {
+			t.Errorf("cameraProgressLabel(%d, %d, %v) = %q, want %q",
+				tc.done, tc.total, tc.running, got, tc.want)
+		}
+	}
+}
+
+// TestCamerasHeaderShowsProgress covers CameraProgress on the Cameras header:
+// it makes the header appear before any model is known, it overrides the
+// summed count once models are known, and clearing it invalidates the
+// buildRows memo even when every other input (countsVer included) is
+// unchanged — with no models left, the header then disappears.
+func TestCamerasHeaderShowsProgress(t *testing.T) {
+	root, treeDir := "/lib", "/lib"
+	s := NewSidebar()
+	s.CameraProgress = "reading 25%"
+
+	// No camera counts: progress alone creates the header, right after Trash.
+	counts := map[string]int{root: 3}
+	rows := s.buildRows(root, treeDir, nil, counts, 7, false)
+	at := cameraRowIndex(rows)
+	if at < 1 {
+		t.Fatalf("no rowCameras header with CameraProgress set: %+v", rows)
+	}
+	if tr := rows[at-1]; tr.path != TrashView {
+		t.Errorf("row before the Cameras header = %q, want the Trash row", tr.path)
+	}
+	if got := rows[at].countLabel; got != "reading 25%" {
+		t.Errorf("Cameras header countLabel = %q, want %q", got, "reading 25%")
+	}
+
+	// Clearing the progress with the same countsVer and counts must rebuild
+	// (the memo keys on CameraProgress) and drop the header again.
+	s.CameraProgress = ""
+	rows = s.buildRows(root, treeDir, nil, counts, 7, false)
+	if at := cameraRowIndex(rows); at >= 0 {
+		t.Errorf("stale memo kept the Cameras header after CameraProgress cleared: %+v", rows[at])
+	}
+
+	// Known models plus progress: the progress string still wins the count.
+	s.CameraProgress = "reading 25%"
+	withModels := map[string]int{CameraDir("Canon EOS R5"): 4}
+	rows = s.buildRows(root, treeDir, nil, withModels, 8, false)
+	at = cameraRowIndex(rows)
+	if at < 0 {
+		t.Fatalf("no rowCameras header with camera counts: %+v", rows)
+	}
+	if got := rows[at].countLabel; got != "reading 25%" {
+		t.Errorf("Cameras header countLabel = %q, want the progress string %q", got, "reading 25%")
+	}
+
+	// With the progress done, the header falls back to the summed counts.
+	s.CameraProgress = ""
+	rows = s.buildRows(root, treeDir, nil, withModels, 8, false)
+	at = cameraRowIndex(rows)
+	if at < 0 {
+		t.Fatalf("no rowCameras header after the progress ended: %+v", rows)
+	}
+	if got := rows[at].countLabel; got != "4" {
+		t.Errorf("Cameras header countLabel = %q, want the summed count %q", got, "4")
+	}
+}
+
 // TestSidebarActivateCamerasHeader checks that activating the header toggles
 // the group and keeps keyboard focus in the sidebar (no OnPick).
 func TestSidebarActivateCamerasHeader(t *testing.T) {

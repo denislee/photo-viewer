@@ -54,6 +54,10 @@ type Sidebar struct {
 	expandedYears map[string]bool
 	// camerasExpanded is whether the Cameras group header is open.
 	camerasExpanded bool
+	// CameraProgress, when non-empty, is drawn as the Cameras header's count
+	// while the backfill reads camera models ("reading 42%"); the header then
+	// shows even before any model is known. Set by the window each frame.
+	CameraProgress string
 
 	// ensureVisible is set by Move so the next Layout pass scrolls the list
 	// to keep Selected on screen. Scrolling has to happen during Layout
@@ -76,6 +80,7 @@ type Sidebar struct {
 	memoSubdirs     []string // exact copy of the subdirs that produced memoRows
 	memoCountsVer   uint64   // DirCountsWithVersion() tag; bumped on every map swap
 	memoGroupByYear bool
+	memoCameraProg  string
 	memoExpandedRev int
 	memoRows        []sidebarRow
 }
@@ -244,7 +249,7 @@ func (s *Sidebar) buildRows(root, treeDir string, subdirs []string, counts map[s
 	if root == s.memoRoot && treeDir == s.memoTreeDir &&
 		slices.Equal(subdirs, s.memoSubdirs) &&
 		countsVer == s.memoCountsVer && groupByYear == s.memoGroupByYear &&
-		s.expandedRev == s.memoExpandedRev {
+		s.expandedRev == s.memoExpandedRev && s.CameraProgress == s.memoCameraProg {
 		return s.memoRows
 	}
 
@@ -257,6 +262,7 @@ func (s *Sidebar) buildRows(root, treeDir string, subdirs []string, counts map[s
 		s.memoCountsVer = countsVer
 		s.memoGroupByYear = groupByYear
 		s.memoExpandedRev = s.expandedRev
+		s.memoCameraProg = s.CameraProgress
 		s.memoRows = rows
 	}()
 
@@ -355,7 +361,8 @@ func (s *Sidebar) buildRows(root, treeDir string, subdirs []string, counts map[s
 
 // appendCameraRows appends the Cameras header and, when it is expanded, one
 // row per camera model (sorted by name) to rows. The models are the
-// CameraViewPrefix keys of counts; with none there is no header.
+// CameraViewPrefix keys of counts; with none, and no CameraProgress, there is
+// no header. While models are being read the header's count is the progress.
 func (s *Sidebar) appendCameraRows(rows []sidebarRow, counts map[string]int, rowWithCount func(label, path string, indent int) sidebarRow) []sidebarRow {
 	var models []string
 	total := 0
@@ -365,14 +372,18 @@ func (s *Sidebar) appendCameraRows(rows []sidebarRow, counts map[string]int, row
 			total += n
 		}
 	}
-	if len(models) == 0 {
+	if len(models) == 0 && s.CameraProgress == "" {
 		return rows
 	}
 	marker := "▸"
 	if s.camerasExpanded {
 		marker = "▾"
 	}
-	rows = append(rows, sidebarRow{label: marker + "  Cameras", kind: rowCameras, countLabel: strconv.Itoa(total)})
+	count := strconv.Itoa(total)
+	if s.CameraProgress != "" {
+		count = s.CameraProgress
+	}
+	rows = append(rows, sidebarRow{label: marker + "  Cameras", kind: rowCameras, countLabel: count})
 	if !s.camerasExpanded {
 		return rows
 	}
@@ -381,6 +392,15 @@ func (s *Sidebar) appendCameraRows(rows []sidebarRow, counts map[string]int, row
 		rows = append(rows, rowWithCount(m, CameraDir(m), 1))
 	}
 	return rows
+}
+
+// cameraProgressLabel formats the backfill's camera-step progress for the
+// Cameras header: "" when the step is not running.
+func cameraProgressLabel(done, total int64, running bool) string {
+	if !running || total <= 0 {
+		return ""
+	}
+	return "reading " + strconv.FormatInt(min(done, total)*100/total, 10) + "%"
 }
 
 // toggleCameras flips the expansion state of the Cameras header.

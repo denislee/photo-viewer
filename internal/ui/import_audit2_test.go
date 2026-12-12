@@ -311,6 +311,18 @@ func TestCancelKeepsSourcesAndMounts(t *testing.T) {
 
 			v.startImport(Config{InboxDir: t.TempDir(), OutboxDir: t.TempDir()})
 			waitNotRunning(t, v)
+			if !cancelRun {
+				// The run clears running before it releases its mounts, so
+				// wait for the unmount itself: checking (and the stub's
+				// cleanup) used to race the release still in flight.
+				deadline := time.Now().Add(5 * time.Second)
+				for len(unmounted()) == 0 && time.Now().Before(deadline) {
+					time.Sleep(2 * time.Millisecond)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				v.waitMountOps(ctx)
+			}
 
 			v.mu.Lock()
 			dirs, mounts := slices.Clone(v.importDirs), slices.Clone(v.sdMounts)

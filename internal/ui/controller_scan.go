@@ -143,8 +143,19 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 	proc := c.processes.Begin(ctx, ProcScan, "Indexing", cancelThis, true)
 	proc.SetStatus("Indexing " + filepath.Base(dir))
 
+	// The idle-time backfill (camera models, quick hashes, capture dates:
+	// LIB-06) starts when a scan of the whole library ends, finished or not,
+	// and after any scan that wrote rows. It used to wait for a whole-library
+	// scan to complete uncancelled, but SelectDir and PreviewDir cancel the
+	// running scan, so browsing during the startup scan of a large library
+	// meant no backfill — and no Cameras group — for the whole session.
+	whole := len(dirs) == 1 && filepath.Clean(dirs[0]) == filepath.Clean(c.libraryRoot)
+	wrote := false
 	defer func() {
 		proc.End()
+		if whole || wrote {
+			c.maybeBackfill()
+		}
 		if c.invalidate != nil {
 			c.invalidate()
 		}
@@ -208,6 +219,7 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 			// counts for nothing, back to back for the whole scan (C4-01).
 			if changed > 0 {
 				refreshPending = true
+				wrote = true
 			}
 		}
 		if refreshPending && (final || time.Since(lastSched) >= max(500*time.Millisecond, 2*time.Duration(c.lastRefreshNanos.Load()))) {
@@ -254,7 +266,6 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 	// so a cancelled Rebuild cannot keep faces (and their /face crops) of
 	// deleted photos alive. A no-op unless a Rebuild left parked rows.
 	if c.index.FaceScanParked() {
-		whole := len(dirs) == 1 && filepath.Clean(dirs[0]) == filepath.Clean(c.libraryRoot)
 		if _, err := c.index.RestoreFaceScan(whole); err != nil {
 			log.Printf("restore face scan: %v", err)
 		} else if p := c.facePipe(); whole && p != nil {
@@ -263,11 +274,6 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 		}
 	}
 	c.tidyRenditions(ctx, proc)
-	// A completed scan of the whole library starts the idle-time backfill of
-	// quick hashes and capture dates (LIB-06; GUI only, once at a time).
-	if ctx.Err() == nil && len(dirs) == 1 && filepath.Clean(dirs[0]) == filepath.Clean(c.libraryRoot) {
-		c.maybeBackfill()
-	}
 }
 
 // tidyRenditions runs after a completed scan: renditions of files moved
