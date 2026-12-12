@@ -115,7 +115,13 @@ func (i *Index) CountMissingMediaDate() (int, error) {
 // backfill holds one page at a time (ML-47), and a path whose probe failed
 // (its media_date stays NULL) is not returned again by the next page.
 func (i *Index) PathsMissingMediaDate(after string, limit int) ([]string, error) {
-	rows, err := i.db.Query("SELECT path FROM entries WHERE media_date IS NULL AND path > ? ORDER BY path LIMIT ?", after, limit)
+	return i.pathsWhereNull("media_date", after, limit)
+}
+
+// pathsWhereNull returns up to limit paths after `after` whose col is NULL,
+// ordered by path. col is a fixed column name, never user input.
+func (i *Index) pathsWhereNull(col, after string, limit int) ([]string, error) {
+	rows, err := i.db.Query("SELECT path FROM entries WHERE "+col+" IS NULL AND path > ? ORDER BY path LIMIT ?", after, limit)
 	if err != nil {
 		return nil, err
 	}

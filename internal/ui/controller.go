@@ -304,10 +304,10 @@ func (c *Controller) cancelScanLocked() {
 
 // SelectDir switches the active directory: it cancels any in-flight scan,
 // refreshes from the index, then starts an incremental scan of path. The grid
-// and the sidebar tree both re-anchor on path; the Favorites and Trash views
-// skip the scan. Safe to call from any goroutine.
+// and the sidebar tree both re-anchor on path; the Favorites, Trash, people and
+// camera views skip the scan. Safe to call from any goroutine.
 func (c *Controller) SelectDir(path string) {
-	if path == FavoritesView || path == TrashView || isPeopleDir(path) {
+	if path == FavoritesView || path == TrashView || isPeopleDir(path) || isCameraDir(path) {
 		c.mu.Lock()
 		c.cancelScanLocked()
 		c.currentDir = path
@@ -780,6 +780,9 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 	case strings.HasPrefix(dir, GroupViewPrefix):
 		id, _ := parseSentinelID(dir, GroupViewPrefix)
 		entries = c.index.ListPage(cache.View{Kind: "group", ClusterID: id, Filter: filter, ShowRAW: showRAW}, 0, 0)
+	case isCameraDir(dir):
+		model, _ := cameraModel(dir)
+		entries = c.index.ListPage(cache.View{Kind: "camera", Camera: model, Filter: filter, ShowRAW: showRAW}, 0, 0)
 	case strings.HasPrefix(dir, YearViewPrefix):
 		// U-08: resolve the year-preview union in a single covering-index query
 		// scoped to treeDir instead of one prefix-LIKE ListDir per date dir. The
@@ -901,6 +904,14 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 		counts[FavoritesView] = len(c.favExists.dropMissing(c.index.ListPage(cache.View{Kind: "favorites", Filter: filter, ShowRAW: showRAW}, 0, 0), false))
 	}
 	counts[PeopleView] = c.index.CountPeople()
+	// One row per camera model under the sidebar's Cameras group.
+	if cams, err := c.index.CameraCounts(filter, showRAW); err != nil {
+		log.Printf("refresh: camera counts: %v", err)
+	} else {
+		for _, cc := range cams {
+			counts[CameraDir(cc.Model)] = cc.Count
+		}
+	}
 	if c.trashDir != "" {
 		// Cached mirror — no per-refresh os.ReadDir + stat over the trash
 		// directory. The delete / restore / empty paths keep this in sync.

@@ -15,9 +15,11 @@ import (
 // ordered by path, which lets pagination and neighbor lookup share one code
 // path instead of duplicating four queries.
 type View struct {
-	Kind string // "all" | "favorites" | "year" | "dir" | "person" | "group"
+	Kind string // "all" | "favorites" | "year" | "dir" | "person" | "group" | "camera"
 	Dir  string // absolute path; only for Kind == "dir"
 	Year int    // only for Kind == "year"
+	// Camera is the camera model of Kind "camera" (see Index.CameraCounts).
+	Camera string
 	// PersonID selects the photos containing that person (Kind "person");
 	// ClusterID the photos of an unnamed group's faces (Kind "group").
 	PersonID  int64
@@ -42,6 +44,9 @@ func (v View) whereClause() (string, []any) {
 	case "group":
 		return "path IN (SELECT path FROM faces WHERE cluster_id = ? AND assign = 'cluster' AND person_id IS NULL)" + typeWhere,
 			append([]any{v.ClusterID}, typeArgs...)
+	case "camera":
+		// Served by idx_entries_camera (camera, type).
+		return "camera = ?" + typeWhere, append([]any{v.Camera}, typeArgs...)
 	case "year":
 		args := []any{v.Year}
 		args = append(args, typeArgs...)

@@ -353,6 +353,33 @@ func readMetadataDate(path string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// GetCameraModel returns the camera model the file's metadata names (EXIF or
+// QuickTime Model, trimmed), "" when it names none. ok is false only when the
+// metadata could not be read at all (exiftool failed and goexif could not
+// decode the file), so the caller can leave the row unprobed instead of
+// recording "no camera". Like readMetadataDate it reads the values-only short
+// format: -Model is one tag, so the first line is the value.
+func GetCameraModel(path string) (model string, ok bool) {
+	out, err := metaExiftool("-s", "-S", "-Model", path)
+	if err == nil {
+		first, _, _ := strings.Cut(string(out), "\n")
+		return strings.TrimSpace(first), true
+	}
+	f, err := openExifFile(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	x, err := decodeExifLimited(f)
+	if err != nil {
+		return "", false
+	}
+	if cam, err := x.Get(exif.Model); err == nil {
+		return strings.TrimSpace(strings.Trim(cam.String(), "\"")), true
+	}
+	return "", true
+}
+
 // GetMediaDate returns the best creation date found in the file's metadata.
 // It delegates to readMetadataDate — exiftool first (for videos, RAW, and
 // photos), then goexif decoding when exiftool is unavailable — and, when no

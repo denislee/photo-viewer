@@ -158,8 +158,7 @@ func BenchmarkListPageAll(b *testing.B) {
 
 	v := View{Kind: "all", Filter: "All", ShowRAW: true}
 	b.ReportAllocs()
-	b.ResetTimer()
-	for n := 0; n < b.N; n++ {
+	for b.Loop() {
 		if got := idx.ListPage(v, 0, 0); len(got) != rows {
 			b.Fatalf("ListPage returned %d entries, want %d", len(got), rows)
 		}

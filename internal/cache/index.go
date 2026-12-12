@@ -151,7 +151,7 @@ func addColumn(db *sql.DB, alterSQL string) error {
 // Load opens the SQLite database index.
 // schemaVersion is the PRAGMA user_version Load brings a database to; see the
 // per-version notes in Load.
-const schemaVersion = 12
+const schemaVersion = 13
 
 // sqlOpen is sql.Open; a package var so a test can capture the *sql.DB Load
 // opens and check that an early error closes it (ML-20).
@@ -273,6 +273,18 @@ func Load(dbPath string) (idx *Index, err error) {
 	if err := addColumn(db, "ALTER TABLE entries ADD COLUMN face_thumb_mtime INTEGER"); err != nil {
 		return nil, err
 	}
+	// camera (v13) caches the probed camera model (EXIF/QuickTime Model) for
+	// the sidebar's Cameras group. Like media_date it is NULL until the idle
+	// backfill probes the row ("" = the file names no model) and ReconcileBatch
+	// NULLs it when the file's size or mtime changes. idx_entries_camera
+	// (camera, type) makes CameraCounts' GROUP BY covering, media filter
+	// included; a camera's grid sorts its own rows.
+	if err := addColumn(db, "ALTER TABLE entries ADD COLUMN camera TEXT"); err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS idx_entries_camera ON entries(camera, type)"); err != nil {
+		return nil, err
+	}
 
 	// idx_entries_thumb backs GetEntryByThumbID, which fronts every /thumb/,
 	// /media/, /view/, /hls/ and /api/* request. Without it that lookup was a
@@ -337,6 +349,10 @@ func Load(dbPath string) (idx *Index, err error) {
 	// left behind before ML-19 reaped them as they emptied; AllClusters loaded
 	// every one on each cluster-cache fill until a Regroup. A named empty
 	// cluster is kept: its centroid sends a re-detected face back to the name.
+	//
+	// v13 adds the camera column and idx_entries_camera, created
+	// unconditionally above; the backfill probes the rows.
+	//
 	// A failed read must not be taken as version 0: that would re-run the
 	// destructive migrations (v1 NULLs quick_hash, v4 deletes the faces).
 	userVersion, err := readUserVersion(db)
@@ -507,7 +523,7 @@ const reconcileChunkSize = 5000
 // an incoming duration_ms of 0 preserves the stored value unless the file
 // changed (size or mtime differing then resets it to unknown, 0), and -1 is the
 // persisted probe-failure sentinel (scan.DurationProbeFailed), carried like any
-// other non-zero value. The hash/media_date CASEs only fire on a size or mtime
+// other non-zero value. The hash/media_date/camera CASEs only fire on a size or mtime
 // change, which the guard also admits, so semantics are unchanged — a skipped
 // row reports 0 changes, which ReconcileBatchChanged sums.
 const reconcileInsertSQL = `INSERT INTO entries (path, type, size, mtime, thumb_id, year, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -529,7 +545,10 @@ const reconcileInsertSQL = `INSERT INTO entries (path, type, size, mtime, thumb_
 			THEN NULL ELSE entries.content_hash END,
 		media_date = CASE
 			WHEN entries.size != excluded.size OR entries.mtime != excluded.mtime
-			THEN NULL ELSE entries.media_date END
+			THEN NULL ELSE entries.media_date END,
+		camera = CASE
+			WHEN entries.size != excluded.size OR entries.mtime != excluded.mtime
+			THEN NULL ELSE entries.camera END
 	WHERE entries.size IS NOT excluded.size OR entries.mtime IS NOT excluded.mtime
 		OR entries.type IS NOT excluded.type OR entries.year IS NOT excluded.year
 		OR entries.thumb_id IS NOT excluded.thumb_id
@@ -1139,7 +1158,7 @@ func (i *Index) IsFavorite(path string) bool {
 // on disk (the organize move flow), in one transaction: the entries row gets
 // the new path, thumb_id and year (re-derived from the new parent dir), and the
 // file's face rows follow it. Everything else on the row — favorite,
-// duration_ms, the cached quick/content hashes and media_date — is carried over
+// duration_ms, the cached quick/content hashes, media_date and camera — is carried over
 // untouched, because a rename changes neither size nor mtime, so those values
 // are still valid for the bytes now at newPath (U4-03). Re-inserting the row
 // via ReconcileBatch would NULL them and force Organize to re-fork exiftool for

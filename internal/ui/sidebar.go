@@ -52,6 +52,8 @@ type Sidebar struct {
 	// directory navigations — the user expanding 2024 once usually means
 	// they want it to stay open.
 	expandedYears map[string]bool
+	// camerasExpanded is whether the Cameras group header is open.
+	camerasExpanded bool
 
 	// ensureVisible is set by Move so the next Layout pass scrolls the list
 	// to keep Selected on screen. Scrolling has to happen during Layout
@@ -87,6 +89,9 @@ const (
 	// rowYear is a synthetic YYYY header. Clicking toggles expansion;
 	// it does not change the active directory.
 	rowYear
+	// rowCameras is the Cameras group header; like rowYear it only toggles
+	// the per-model rows beneath it.
+	rowCameras
 )
 
 // sidebarTag is the pointer target for one row. It carries no row state: the
@@ -190,6 +195,8 @@ func (s *Sidebar) Layout(gtx layout.Context, th *Theme, root, treeDir, highlight
 				switch r.kind {
 				case rowYear:
 					s.toggleYear(r.year)
+				case rowCameras:
+					s.toggleCameras()
 				default:
 					if s.OnPick != nil {
 						s.OnPick(r.path)
@@ -215,7 +222,10 @@ func (s *Sidebar) Layout(gtx layout.Context, th *Theme, root, treeDir, highlight
 // buildRows materializes the visible row list, applying year-grouping when
 // requested. The order is:
 //   - Favorites
+//   - People
 //   - Trash
+//   - a Cameras header, when any model is known (counts has CameraViewPrefix
+//     keys), followed by one row per model, by name, when expanded
 //   - library root
 //   - ".. (parent)" if treeDir != root
 //   - non-date subdirs (alphabetical)
@@ -250,37 +260,24 @@ func (s *Sidebar) buildRows(root, treeDir string, subdirs []string, counts map[s
 		s.memoRows = rows
 	}()
 
-	rows = []sidebarRow{
-		{label: "Favorites", path: FavoritesView, kind: rowPath},
-		{label: "People", path: PeopleView, kind: rowPath},
-		{label: "Trash", path: TrashView, kind: rowPath},
-		{label: filepath.Base(root), path: root, kind: rowPath},
-	}
-	// Count for synthetic rows comes from the same counts map the controller
-	// fills in. Favorites already participates via rowWithCount-equivalent
-	// inlining further down for subdirs; do the same for our two sentinels.
-	if counts != nil {
-		if n, ok := counts[FavoritesView]; ok {
-			rows[0].countLabel = strconv.Itoa(n)
-		}
-		if n, ok := counts[PeopleView]; ok {
-			rows[1].countLabel = strconv.Itoa(n)
-		}
-		if n, ok := counts[TrashView]; ok {
-			rows[2].countLabel = strconv.Itoa(n)
-		}
-	}
-	if treeDir != root {
-		rows = append(rows, sidebarRow{label: ".. (parent)", path: filepath.Dir(treeDir), kind: rowPath})
-	}
+	// Every count comes from the counts map the controller fills in; a path
+	// missing from it renders without a count.
 	rowWithCount := func(label, path string, indent int) sidebarRow {
 		r := sidebarRow{label: label, path: path, kind: rowPath, indent: indent}
-		if counts != nil {
-			if n, ok := counts[path]; ok {
-				r.countLabel = strconv.Itoa(n)
-			}
+		if n, ok := counts[path]; ok {
+			r.countLabel = strconv.Itoa(n)
 		}
 		return r
+	}
+	rows = []sidebarRow{
+		rowWithCount("Favorites", FavoritesView, 0),
+		rowWithCount("People", PeopleView, 0),
+		rowWithCount("Trash", TrashView, 0),
+	}
+	rows = s.appendCameraRows(rows, counts, rowWithCount)
+	rows = append(rows, sidebarRow{label: filepath.Base(root), path: root, kind: rowPath})
+	if treeDir != root {
+		rows = append(rows, sidebarRow{label: ".. (parent)", path: filepath.Dir(treeDir), kind: rowPath})
 	}
 	if !groupByYear {
 		for _, d := range subdirs {
@@ -356,6 +353,42 @@ func (s *Sidebar) buildRows(root, treeDir string, subdirs []string, counts map[s
 	return rows
 }
 
+// appendCameraRows appends the Cameras header and, when it is expanded, one
+// row per camera model (sorted by name) to rows. The models are the
+// CameraViewPrefix keys of counts; with none there is no header.
+func (s *Sidebar) appendCameraRows(rows []sidebarRow, counts map[string]int, rowWithCount func(label, path string, indent int) sidebarRow) []sidebarRow {
+	var models []string
+	total := 0
+	for k, n := range counts {
+		if m, ok := cameraModel(k); ok {
+			models = append(models, m)
+			total += n
+		}
+	}
+	if len(models) == 0 {
+		return rows
+	}
+	marker := "▸"
+	if s.camerasExpanded {
+		marker = "▾"
+	}
+	rows = append(rows, sidebarRow{label: marker + "  Cameras", kind: rowCameras, countLabel: strconv.Itoa(total)})
+	if !s.camerasExpanded {
+		return rows
+	}
+	sort.Strings(models)
+	for _, m := range models {
+		rows = append(rows, rowWithCount(m, CameraDir(m), 1))
+	}
+	return rows
+}
+
+// toggleCameras flips the expansion state of the Cameras header.
+func (s *Sidebar) toggleCameras() {
+	s.camerasExpanded = !s.camerasExpanded
+	s.expandedRev++
+}
+
 // toggleYear flips the expansion state for the given year header.
 func (s *Sidebar) toggleYear(year string) {
 	s.expandedYears[year] = !s.expandedYears[year]
@@ -375,6 +408,8 @@ func (s *Sidebar) Preview() {
 		if s.OnPreviewYear != nil {
 			s.OnPreviewYear(r.year, r.yearDirs)
 		}
+	case rowCameras:
+		// A group header has no grid of its own.
 	default:
 		if s.OnPreview != nil {
 			s.OnPreview(r.path)
@@ -468,6 +503,9 @@ func (s *Sidebar) Activate() bool {
 	switch r.kind {
 	case rowYear:
 		s.toggleYear(r.year)
+		return false
+	case rowCameras:
+		s.toggleCameras()
 		return false
 	default:
 		if s.OnPick != nil {

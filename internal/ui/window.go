@@ -495,6 +495,9 @@ func layoutBody(gtx layout.Context, th *Theme, ctrl *Controller, views *appViews
 			dispDir = "Trash"
 		case strings.HasPrefix(dispDir, YearViewPrefix):
 			dispDir = "Year " + strings.TrimPrefix(dispDir, YearViewPrefix)
+		case isCameraDir(dispDir):
+			model, _ := cameraModel(dispDir)
+			dispDir = "Camera " + model
 		case isPeopleDir(dispDir):
 			dispDir = ctrl.PersonSentinelName(dispDir)
 		}
