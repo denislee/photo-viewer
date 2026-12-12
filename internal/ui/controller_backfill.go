@@ -30,15 +30,16 @@ func (c *Controller) maybeBackfill() {
 }
 
 // backfill is the LIB-06 idle-time pass that fills quick_hash for size-collision
-// rows, and media_date and camera for every row, so the import duplicate check, Re-file by
-// date and Duplicates' survivor choice need fewer reads. It is cancellable from
+// rows, and media_date and camera for every row, so the import duplicate check,
+// Re-file by date and Duplicates' survivor choice need fewer reads and the
+// sidebar can group by camera. It is cancellable from
 // the process bar, and uses two workers so the exiftool pool stays free for
 // interactive work; files that vanished are skipped (a later scan drops their
 // rows).
 func (c *Controller) backfill() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	proc := c.processes.Begin(ctx, ProcBackfill, "Dating library", cancel, true)
+	proc := c.processes.Begin(ctx, ProcBackfill, "Reading library metadata", cancel, true)
 	defer func() {
 		proc.End()
 		if c.invalidate != nil {

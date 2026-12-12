@@ -612,3 +612,30 @@ func TestCountChildDirsFiltered(t *testing.T) {
 		}
 	}
 }
+
+// TestPlanCameraQueries proves the Cameras sidebar counts and a camera's grid
+// are served by idx_entries_camera rather than a full table scan, with and
+// without the media filter.
+func TestPlanCameraQueries(t *testing.T) {
+	idx, cleanup := loadEmpty(t)
+	defer cleanup()
+	seed(t, idx, "/lib", 200)
+
+	for _, tc := range []struct {
+		filter  string
+		showRAW bool
+	}{{"All", true}, {"Photos", false}, {"Videos", true}} {
+		label := fmt.Sprintf("CameraCounts(%s, raw=%v)", tc.filter, tc.showRAW)
+		q, args := cameraCountsQuery(tc.filter, tc.showRAW)
+		plan := explainPlan(t, idx, q, args...)
+		mustContain(t, label, plan, "idx_entries_camera")
+		mustNotContain(t, label, plan, "SCAN entries\n")
+		mustNotContain(t, label, plan, "TEMP B-TREE")
+
+		v := View{Kind: "camera", Camera: "Canon EOS R5", Filter: tc.filter, ShowRAW: tc.showRAW}
+		where, wargs := v.whereClause()
+		label = fmt.Sprintf("camera view(%s, raw=%v)", tc.filter, tc.showRAW)
+		plan = explainPlan(t, idx, entrySelect+" WHERE "+where+" ORDER BY path", wargs...)
+		mustContain(t, label, plan, "SEARCH entries USING INDEX idx_entries_camera")
+	}
+}

@@ -43,7 +43,7 @@ func (k ProcKind) String() string {
 	case ProcFaces:
 		return "Faces"
 	case ProcBackfill:
-		return "Dating library"
+		return "Reading library metadata"
 	}
 	return "Process"
 }

@@ -11,9 +11,8 @@ type CameraCount struct {
 // file names no model ("") are left out. The GROUP BY streams off
 // idx_entries_camera (camera, type), filter included.
 func (i *Index) CameraCounts(filter string, showRAW bool) ([]CameraCount, error) {
-	typeWhere, args := typeFilterClause(filter, showRAW)
-	rows, err := i.db.Query("SELECT camera, COUNT(*) FROM entries WHERE camera > ''"+
-		typeWhere+" GROUP BY camera ORDER BY camera", args...)
+	q, args := cameraCountsQuery(filter, showRAW)
+	rows, err := i.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -27,6 +26,13 @@ func (i *Index) CameraCounts(filter string, showRAW bool) ([]CameraCount, error)
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// cameraCountsQuery is CameraCounts' statement, shared with its plan test.
+func cameraCountsQuery(filter string, showRAW bool) (string, []any) {
+	typeWhere, args := typeFilterClause(filter, showRAW)
+	return "SELECT camera, COUNT(*) FROM entries WHERE camera > ''" +
+		typeWhere + " GROUP BY camera ORDER BY camera", args
 }
 
 // CountMissingCamera counts the rows never probed for a camera model.
