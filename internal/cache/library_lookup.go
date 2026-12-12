@@ -37,7 +37,14 @@ func QuickHash(path string, size int64) (string, error) { return quickHash(path,
 
 // SetProbedMediaDates persists probed metadata dates in one transaction.
 func (i *Index) SetProbedMediaDates(dates map[string]time.Time) error {
-	if len(dates) == 0 {
+	return setColumn(i, "media_date", dates, func(t time.Time) any { return t.Unix() })
+}
+
+// setColumn writes conv(vals[path]) into col of each path's row in one
+// transaction; a path with no row updates nothing. col is a fixed column name,
+// never user input.
+func setColumn[T any](i *Index, col string, vals map[string]T, conv func(T) any) error {
+	if len(vals) == 0 {
 		return nil
 	}
 	tx, err := i.db.Begin()
@@ -45,13 +52,13 @@ func (i *Index) SetProbedMediaDates(dates map[string]time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.Prepare("UPDATE entries SET media_date = ? WHERE path = ?")
+	stmt, err := tx.Prepare("UPDATE entries SET " + col + " = ? WHERE path = ?")
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
-	for path, t := range dates {
-		if _, err := stmt.Exec(t.Unix(), path); err != nil {
+	for path, v := range vals {
+		if _, err := stmt.Exec(conv(v), path); err != nil {
 			return err
 		}
 	}

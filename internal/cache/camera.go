@@ -51,23 +51,5 @@ func (i *Index) PathsMissingCamera(after string, limit int) ([]string, error) {
 // SetCameras persists probed camera models ("" = the file names none) in one
 // transaction.
 func (i *Index) SetCameras(models map[string]string) error {
-	if len(models) == 0 {
-		return nil
-	}
-	tx, err := i.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.Prepare("UPDATE entries SET camera = ? WHERE path = ?")
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for path, m := range models {
-		if _, err := stmt.Exec(m, path); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	return setColumn(i, "camera", models, func(m string) any { return m })
 }

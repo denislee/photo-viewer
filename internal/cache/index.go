@@ -523,9 +523,9 @@ const reconcileChunkSize = 5000
 // an incoming duration_ms of 0 preserves the stored value unless the file
 // changed (size or mtime differing then resets it to unknown, 0), and -1 is the
 // persisted probe-failure sentinel (scan.DurationProbeFailed), carried like any
-// other non-zero value. The hash/media_date/camera CASEs only fire on a size or mtime
-// change, which the guard also admits, so semantics are unchanged — a skipped
-// row reports 0 changes, which ReconcileBatchChanged sums.
+// other non-zero value. The hash/media_date/camera CASEs only fire on a size or
+// mtime change, which the guard also admits, so semantics are unchanged — a
+// skipped row reports 0 changes, which ReconcileBatchChanged sums.
 const reconcileInsertSQL = `INSERT INTO entries (path, type, size, mtime, thumb_id, year, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(path) DO UPDATE SET
 		type = excluded.type,
@@ -1158,9 +1158,9 @@ func (i *Index) IsFavorite(path string) bool {
 // on disk (the organize move flow), in one transaction: the entries row gets
 // the new path, thumb_id and year (re-derived from the new parent dir), and the
 // file's face rows follow it. Everything else on the row — favorite,
-// duration_ms, the cached quick/content hashes, media_date and camera — is carried over
-// untouched, because a rename changes neither size nor mtime, so those values
-// are still valid for the bytes now at newPath (U4-03). Re-inserting the row
+// duration_ms, the cached quick/content hashes, media_date and camera — is
+// carried over untouched, because a rename changes neither size nor mtime, so
+// those values are still valid for the bytes now at newPath (U4-03). Re-inserting the row
 // via ReconcileBatch would NULL them and force Organize to re-fork exiftool for
 // exactly the files it just moved.
 //
