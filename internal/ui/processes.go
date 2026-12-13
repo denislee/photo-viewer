@@ -18,7 +18,7 @@ const (
 	ProcOrganize
 	ProcScan
 	ProcWarmUp
-	ProcExportFavorites
+	ProcExport
 	ProcExportSelection
 	ProcFaces
 	ProcBackfill
@@ -36,8 +36,8 @@ func (k ProcKind) String() string {
 		return "Indexing"
 	case ProcWarmUp:
 		return "Thumbnails"
-	case ProcExportFavorites:
-		return "Export favorites"
+	case ProcExport:
+		return "Export"
 	case ProcExportSelection:
 		return "Export selection"
 	case ProcFaces:

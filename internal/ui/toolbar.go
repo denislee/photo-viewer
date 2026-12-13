@@ -39,23 +39,23 @@ type Toolbar struct {
 	duplicatesBtn widget.Clickable
 	settingsBtn   widget.Clickable
 	organizeBtn   widget.Clickable
-	exportFavBtn  widget.Clickable
+	exportBtn     widget.Clickable
 	rebuildBtn    widget.Clickable
 	warmUpBtn     widget.Clickable
 	webBtn        widget.Clickable
 
-	OnFilter          func(string)
-	OnShowRAW         func(bool)
-	OnGroupByYear     func(bool)
-	OnSortByLength    func(bool)
-	OnImport          func()
-	OnDuplicates      func()
-	OnOrganize        func()
-	OnExportFavorites func()
-	OnSettings        func()
-	OnRebuild         func()
-	OnWarmUp          func()
-	OnWebServer       func()
+	OnFilter       func(string)
+	OnShowRAW      func(bool)
+	OnGroupByYear  func(bool)
+	OnSortByLength func(bool)
+	OnImport       func()
+	OnDuplicates   func()
+	OnOrganize     func()
+	OnExport       func()
+	OnSettings     func()
+	OnRebuild      func()
+	OnWarmUp       func()
+	OnWebServer    func()
 
 	// WebServerRunning, when true, renders the webserver button in the
 	// "active" accent so users can see at a glance that the server is up.
@@ -148,8 +148,8 @@ func (t *Toolbar) Layout(gtx layout.Context, th *Theme, path string, count int) 
 	if t.organizeBtn.Clicked(gtx) && t.OnOrganize != nil {
 		t.OnOrganize()
 	}
-	if t.exportFavBtn.Clicked(gtx) && t.OnExportFavorites != nil {
-		t.OnExportFavorites()
+	if t.exportBtn.Clicked(gtx) && t.OnExport != nil {
+		t.OnExport()
 	}
 	if t.settingsBtn.Clicked(gtx) && t.OnSettings != nil {
 		t.OnSettings()
@@ -244,7 +244,7 @@ func (t *Toolbar) Layout(gtx layout.Context, th *Theme, path string, count int) 
 			layout.Rigid(iconGap.Layout),
 			icon(&t.organizeBtn, th.Icons.Organize, "Re-file by date", false, false),
 			layout.Rigid(iconGap.Layout),
-			icon(&t.exportFavBtn, th.Icons.ExportFav, "Export favorites to folder…", false, false),
+			icon(&t.exportBtn, th.Icons.Export, "Export this view to folder…", false, false),
 
 			groupSep(th),
 

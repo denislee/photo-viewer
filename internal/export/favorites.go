@@ -1,5 +1,6 @@
 // Package export provides reusable file-export helpers shared by the CLI
-// tools (cmd/pv-export-favorites) and the GUI (Settings → Export favorites).
+// tools (cmd/pv-export-favorites) and the GUI (toolbar "Export this view",
+// Settings → Export).
 package export
 
 import (
@@ -15,7 +16,7 @@ import (
 	"github.com/dns/photo-viewer/internal/scan"
 )
 
-// Options controls how Favorites lays out and writes the exported files.
+// Options controls how Entries lays out and writes the exported files.
 type Options struct {
 	// Root is the library root; relative paths under it are preserved in
 	// the destination unless Flatten is true.
@@ -47,23 +48,28 @@ type Options struct {
 	VideoCRF int
 }
 
-// Progress is called once per favorite. step counts attempted items
-// (1-indexed) and total is the favorite count taken at the start of the
+// Progress is called once per entry. step counts attempted items
+// (1-indexed) and total is the entry count taken at the start of the
 // run. action is a short verb ("COPY", "MOVE", "SKIP", "FAIL") and msg is
 // the human-readable detail (typically "src -> dst" or an error string).
 type Progress func(step, total int, action, msg string)
 
-// Result summarises a Favorites run.
+// Result summarises an export run.
 type Result struct {
 	Done    int
 	Skipped int
 	Failed  int
 }
 
-// Favorites copies (or moves) every entry flagged as a favorite in idx
-// into opts.Dst. ctx cancellation stops the loop between files. progress
-// may be nil.
+// Favorites exports every entry flagged as a favorite in idx; see Entries.
 func Favorites(ctx context.Context, idx *cache.Index, opts Options, progress Progress) (Result, error) {
+	return Entries(ctx, idx.ListFavorites(), opts, progress)
+}
+
+// Entries copies (or moves) each of entries into opts.Dst (paths under
+// opts.Root keep their relative layout unless Flatten). ctx cancellation stops
+// the loop between files. progress may be nil.
+func Entries(ctx context.Context, entries []cache.Entry, opts Options, progress Progress) (Result, error) {
 	if opts.Root == "" || opts.Dst == "" {
 		return Result{}, fmt.Errorf("export: Root and Dst are required")
 	}
@@ -99,11 +105,10 @@ func Favorites(ctx context.Context, idx *cache.Index, opts Options, progress Pro
 	// queued in a FIFO and reported from the head (see pendingItem).
 	n := min(runtime.NumCPU(), 4)
 
-	favs := idx.ListFavorites()
-	total := len(favs)
+	total := len(entries)
 	var res Result
 
-	// claimed tracks destinations already planned this run so two favorites that
+	// claimed tracks destinations already planned this run so two entries that
 	// map to the same name resolve to distinct destinations (base, then _1),
 	// exactly as a real run's on-disk collision check would. Both dry and real
 	// runs consult it: a dry run never creates the files, and in a real run a
@@ -184,7 +189,7 @@ func Favorites(ctx context.Context, idx *cache.Index, opts Options, progress Pro
 		}
 	}
 
-	for i, e := range favs {
+	for i, e := range entries {
 		if ctx.Err() != nil {
 			drain()
 			return res, ctx.Err()
@@ -202,8 +207,8 @@ func Favorites(ctx context.Context, idx *cache.Index, opts Options, progress Pro
 
 		dest := destinationPath(absRoot, absDst, src, opts.Flatten)
 		// Recompression may rewrite the extension (e.g. .png → .jpg,
-		// .mov → .mp4). Resolve that BEFORE collision-checking so two
-		// favorites that both become foo.jpg get distinct names.
+		// .mov → .mp4). Resolve that BEFORE collision-checking so two entries
+		// that both become foo.jpg get distinct names.
 		// (recompress and Move are mutually exclusive — the CLI rejects the
 		// combination up front — but guard here too so any other caller can't
 		// silently produce a recompressed name for a plain move.)
@@ -221,7 +226,7 @@ func Favorites(ctx context.Context, idx *cache.Index, opts Options, progress Pro
 			continue
 		}
 		// Reserve the planned destination before any worker can write it, so a
-		// later same-named favorite advances to _1 instead of racing onto it.
+		// later same-named entry advances to _1 instead of racing onto it.
 		claimed[dest] = true
 
 		action := "COPY"
@@ -288,7 +293,7 @@ func Favorites(ctx context.Context, idx *cache.Index, opts Options, progress Pro
 	return res, nil
 }
 
-// pendingItem is one favorite's place in the ordered progress FIFO. A parallel
+// pendingItem is one entry's place in the ordered progress FIFO. A parallel
 // recompress carries its outcome on ch; every other item (copy, move,
 // transcode, skip, planning failure) is already complete and stores it in out.
 type pendingItem struct {

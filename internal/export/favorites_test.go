@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dns/photo-viewer/internal/cache"
 	"github.com/dns/photo-viewer/internal/fsutil"
 	"github.com/dns/photo-viewer/internal/scan"
 )
@@ -565,5 +566,38 @@ func TestRecompressVideo(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(probe)); got != "160,120" {
 		t.Errorf("output dims = %s, want 160,120", got)
+	}
+}
+
+// TestEntriesExportsOnlyGivenEntries: Entries exports exactly the entries it is
+// handed, keeping each path's layout under the root — not the whole favorites
+// listing.
+func TestEntriesExportsOnlyGivenEntries(t *testing.T) {
+	root, dst := t.TempDir(), t.TempDir()
+	for _, rel := range []string{"a/x.jpg", "b/y.jpg", "c/z.jpg"} {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, p, rel)
+	}
+
+	res, err := Entries(context.Background(), []cache.Entry{
+		{Path: filepath.Join(root, "a/x.jpg"), Type: scan.TypePhoto},
+		{Path: filepath.Join(root, "c/z.jpg"), Type: scan.TypePhoto},
+	}, Options{Root: root, Dst: dst}, nil)
+	if err != nil {
+		t.Fatalf("Entries: %v", err)
+	}
+	if res.Done != 2 {
+		t.Fatalf("Done = %d, want 2", res.Done)
+	}
+	for _, rel := range []string{"a/x.jpg", "c/z.jpg"} {
+		if _, err := os.Stat(filepath.Join(dst, rel)); err != nil {
+			t.Errorf("%s not exported: %v", rel, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dst, "b/y.jpg")); !os.IsNotExist(err) {
+		t.Errorf("b/y.jpg must not be exported: %v", err)
 	}
 }

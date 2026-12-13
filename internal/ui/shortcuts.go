@@ -58,7 +58,7 @@ var (
 		"ctrl f/b: page",
 		"ctrl i: import",
 		"ctrl d: duplicates",
-		"ctrl e: export favorites",
+		"ctrl e: export this view",
 		",: settings",
 		"q: quit",
 	}, "   ·   ")

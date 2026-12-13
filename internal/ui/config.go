@@ -73,7 +73,7 @@ type Config struct {
 	// (0.60, default) or "loose" (0.65) Euclidean. Changing it regroups.
 	FaceStrictness string `json:"face_strictness"`
 
-	// --- Export favorites (settings_export.go). "Move" is deliberately
+	// --- Export (settings_export.go). "Move" is deliberately
 	// never persisted: a sticky destructive option is a surprise (D-3). ---
 
 	ExportFlatten    bool `json:"export_flatten"`

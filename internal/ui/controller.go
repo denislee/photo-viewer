@@ -269,6 +269,25 @@ func (c *Controller) Snapshot() (treeDir, currentDir string, entries []cache.Ent
 	return c.treeDir, c.currentDir, c.entries, c.subdirs
 }
 
+// ViewTitle is the human name of a view: the toolbar label and the export's
+// name for it.
+func (c *Controller) ViewTitle(dir string) string {
+	switch {
+	case dir == FavoritesView:
+		return "Favorites"
+	case dir == TrashView:
+		return "Trash"
+	case strings.HasPrefix(dir, YearViewPrefix):
+		return "Year " + strings.TrimPrefix(dir, YearViewPrefix)
+	case isCameraDir(dir):
+		model, _ := cameraModel(dir)
+		return "Camera " + model
+	case isPeopleDir(dir):
+		return c.PersonSentinelName(dir)
+	}
+	return dir
+}
+
 func (c *Controller) LibraryRoot() string      { return c.libraryRoot }
 func (c *Controller) Thumbs() *thumbCache      { return c.thumbs }
 func (c *Controller) Index() *cache.Index      { return c.index }

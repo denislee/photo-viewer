@@ -132,11 +132,11 @@ func TestControllerExportSelection(t *testing.T) {
 	}
 }
 
-// TestExportFavoritesDoneWarns covers U6-B2: the toolbar / Ctrl+E export used
+// TestExportDoneWarns covers U6-B2: the toolbar / Ctrl+E export used
 // to pass a nil done, so failures vanished with the process row.
-func TestExportFavoritesDoneWarns(t *testing.T) {
+func TestExportDoneWarns(t *testing.T) {
 	warnings := captureWarnings(t)
-	done := exportFavoritesDone("/out")
+	done := exportDone("Favorites", "/out")
 	for _, c := range []struct {
 		res  export.Result
 		err  error
@@ -158,5 +158,41 @@ func TestExportFavoritesDoneWarns(t *testing.T) {
 				t.Errorf("res=%+v err=%v: no warning", c.res, c.err)
 			}
 		}
+	}
+}
+
+// TestExportOptionsFromConfig checks the toolbar export's options mirror the
+// remembered Settings › Export choices.
+func TestExportOptionsFromConfig(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		cfg  Config
+		want ExportOptions
+	}{
+		{
+			name: "recompress off",
+			cfg:  Config{ExportFlatten: true},
+			want: ExportOptions{Dst: "/out", Flatten: true},
+		},
+		{
+			name: "recompress on, no edge",
+			cfg:  Config{ExportRecompress: true},
+			want: ExportOptions{Dst: "/out", MaxLongEdge: defaultMaxEdge},
+		},
+		{
+			name: "recompress on with edge",
+			cfg:  Config{ExportRecompress: true, ExportMaxLongEdge: 1024},
+			want: ExportOptions{Dst: "/out", MaxLongEdge: 1024},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := exportOptionsFromConfig(c.cfg, "/out")
+			if got != c.want {
+				t.Errorf("exportOptionsFromConfig(%+v) = %+v, want %+v", c.cfg, got, c.want)
+			}
+			if got.Move {
+				t.Error("toolbar export must never Move")
+			}
+		})
 	}
 }

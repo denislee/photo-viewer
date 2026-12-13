@@ -20,7 +20,10 @@ with a SQLite index, inline video playback through libmpv, and an optional web g
     to the right one, after a preview where each move can be unticked.
   - **Duplicates**: finds duplicate files by content hash. It keeps the copy in the correct
     date folder and moves its favorite and face names to it.
-  - **Export favorites**: can re-compress the exported copies.
+  - **Export**: copies every photo and video of the selected sidebar category (a folder,
+    Favorites, a year, a camera, a person, …) to a folder you pick (toolbar button or
+    `ctrl e`); the media filter applies. Settings › Export also copies or moves the
+    favorites. Both can re-compress the exported copies.
 - **People**: faces are detected in the background (with the optional `pv-face-detect`
   helper, all on this computer) and grouped by likeness. Name a group to name every face in
   it, open a person to see all their photos in the normal grid, and fix mistakes in
@@ -104,8 +107,8 @@ these sections:
   remembered from the toolbar.
 - **Face recognition**: `faces_disabled` and `face_strictness` (`strict`/`normal`/`loose`;
   changing it regroups every face), plus scan/regroup and "Forget all face data".
-- **Export favorites**: `export_flatten`, `export_recompress`, `export_max_long_edge`. "Move
-  instead of copy" is never remembered.
+- **Export**: `export_flatten`, `export_recompress`, `export_max_long_edge` (also used by the
+  toolbar's "Export this view"). "Move instead of copy" is never remembered.
 - **Storage & maintenance**: Empty Trash, and where the config, index, cache and trash live.
 - **Web server**: a link to the Web server panel, which holds `web_server_port` and
   `web_server_bind_all`.
@@ -125,7 +128,7 @@ ones:
 
 | Where | Keys |
 | --- | --- |
-| Grid | `h/j/k/l` navigate · `enter` open · `f` favorite · `d` delete · `v` selection mode · `o` open externally · `ctrl k` search · `ctrl +/-` zoom · `ctrl f/b` page · `ctrl i` import · `ctrl d` duplicates · `ctrl e` export favorites · `,` settings · `q` quit |
+| Grid | `h/j/k/l` navigate · `enter` open · `f` favorite · `d` delete · `v` selection mode · `o` open externally · `ctrl k` search · `ctrl +/-` zoom · `ctrl f/b` page · `ctrl i` import · `ctrl d` duplicates · `ctrl e` export this view · `,` settings · `q` quit |
 | Selection | `h/j/k/l` select · `enter` open · `e` export selected · `o` open externally · `v` leave |
 | Viewer | `h/l` or `←/→` prev/next · `f` favorite · `d` delete · `space` play/pause · `[`/`]` seek 5 s · `m` mute · `o` open externally · `p` face boxes · `t` next face, then `enter` name it · `y` confirm · `n` not this person · `x` not a face · `esc`/`q` close |
 | People | `h/j/k/l` move · `enter` open · `r` regroup · `ctrl z` undo; in a person's grid `r` renames and `ctrl z` undoes |

@@ -1,10 +1,10 @@
 package ui
 
 import (
+	"fmt"
 	"image"
 	"log"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"gioui.org/app"
@@ -302,8 +302,8 @@ func wireToolbar(toolbar *Toolbar, ctrl *Controller, imports *ImportView, dups *
 		organize.Show(ctrl.Index())
 		w.Invalidate()
 	}
-	toolbar.OnExportFavorites = func() {
-		go exportFavoritesViaPicker(ctrl, w.Invalidate)
+	toolbar.OnExport = func() {
+		go exportViewViaPicker(ctrl, w.Invalidate)
 	}
 	toolbar.OnSettings = func() {
 		settings.Show()
@@ -487,21 +487,7 @@ func layoutBody(gtx layout.Context, th *Theme, ctrl *Controller, views *appViews
 	{
 		gtx2 := gtx
 		gtx2.Constraints = layout.Exact(image.Pt(totalW, tbH))
-		dispDir := currentDir
-		switch {
-		case dispDir == FavoritesView:
-			dispDir = "Favorites"
-		case dispDir == TrashView:
-			dispDir = "Trash"
-		case strings.HasPrefix(dispDir, YearViewPrefix):
-			dispDir = "Year " + strings.TrimPrefix(dispDir, YearViewPrefix)
-		case isCameraDir(dispDir):
-			model, _ := cameraModel(dispDir)
-			dispDir = "Camera " + model
-		case isPeopleDir(dispDir):
-			dispDir = ctrl.PersonSentinelName(dispDir)
-		}
-		tb.Layout(gtx2, th, dispDir, len(entries))
+		tb.Layout(gtx2, th, ctrl.ViewTitle(currentDir), len(entries))
 	}
 
 	// Body region below the toolbar and above the (optional) process
@@ -678,18 +664,36 @@ func pxToDp(gtx layout.Context, px int) int {
 	return int(float32(px) / gtx.Metric.PxPerDp)
 }
 
-// exportFavoritesViaPicker pops a zenity directory picker and, on confirm,
-// asks the controller to copy every favorite into the chosen target while
-// preserving subfolders. Always call from a goroutine — zenity blocks.
-// Progress surfaces in the bottom process bar; a failure or any per-file
-// failure is reported in a warning dialog (U6-B2).
-func exportFavoritesViaPicker(ctrl *Controller, invalidate func()) {
-	dst, err := runZenity("--file-selection", "--directory", "--title=Export favorites to…")
+// exportViewViaPicker exports every entry of the active sidebar view (what
+// the grid lists, so the media filter applies) into a folder the user picks
+// with zenity, using Settings › Export's remembered Flatten / Recompress
+// options (never Move). Always call from a goroutine — zenity blocks.
+func exportViewViaPicker(ctrl *Controller, invalidate func()) {
+	_, dir, entries, _ := ctrl.Snapshot()
+	what := ctrl.ViewTitle(dir)
+	if len(entries) == 0 {
+		warnUser("Export "+what, "There is nothing to export in "+what+".")
+		return
+	}
+	dst, err := runZenity("--file-selection", "--directory", fmt.Sprintf("--title=Export %s (%d) to…", what, len(entries)))
 	if err != nil || dst == "" {
 		return
 	}
-	ctrl.ExportFavorites(ExportFavoritesOptions{Dst: dst}, exportFavoritesDone(dst))
+	ctrl.ExportEntries(what, entries, exportOptionsFromConfig(GetConfig(), dst), exportDone(what, dst))
 	if invalidate != nil {
 		invalidate()
 	}
+}
+
+// exportOptionsFromConfig builds the toolbar export's options from the
+// remembered Settings › Export choices.
+func exportOptionsFromConfig(cfg Config, dst string) ExportOptions {
+	opts := ExportOptions{Dst: dst, Flatten: cfg.ExportFlatten}
+	if cfg.ExportRecompress {
+		opts.MaxLongEdge = cfg.ExportMaxLongEdge
+		if opts.MaxLongEdge <= 0 {
+			opts.MaxLongEdge = defaultMaxEdge
+		}
+	}
+	return opts
 }

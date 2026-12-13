@@ -137,13 +137,13 @@ func gridOpenKey(grid *Grid, viewer *Viewer, entries []cache.Entry, ctrl *Contro
 	return false
 }
 
-// gridExportKey handles 'E': Ctrl+E exports the favorites, plain 'E' copies the
-// selection into a user-picked directory when in selection mode. It reports
+// gridExportKey handles 'E': Ctrl+E exports the active view, plain 'E' copies
+// the selection into a user-picked directory when in selection mode. It reports
 // whether the key was fully handled (the Ctrl variant) rather than falling
 // through.
 func gridExportKey(ke key.Event, ctrl *Controller, entries []cache.Entry, w *app.Window) bool {
 	if ke.Modifiers.Contain(key.ModCtrl) {
-		go exportFavoritesViaPicker(ctrl, w.Invalidate)
+		go exportViewViaPicker(ctrl, w.Invalidate)
 		return true
 	}
 	if ctrl.SelectionMode() {

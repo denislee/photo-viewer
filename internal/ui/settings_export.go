@@ -18,8 +18,9 @@ import (
 // invalid.
 const defaultMaxEdge = 1920
 
-// exportSection: copy/move favorited media out of the library. Flatten,
-// recompress and the max edge persist on change; Move never does (D-3).
+// exportSection: copy/move media out of the library (the favorites the
+// section exports, and the toolbar's Export this view). Flatten, recompress
+// and the max edge persist on change; Move never does (D-3).
 type exportSection struct {
 	host *SettingsView
 
@@ -98,7 +99,7 @@ func (s *exportSection) layout(gtx layout.Context, th *Theme) layout.Dimensions 
 		}
 	}
 	if s.runBtn.Clicked(gtx) {
-		opts := ExportFavoritesOptions{Flatten: s.flatten.Value, Move: s.move.Value}
+		opts := ExportOptions{Flatten: s.flatten.Value, Move: s.move.Value}
 		if s.recompress.Value {
 			opts.MaxLongEdge = parseMaxEdge(s.maxEdge.Text())
 		}
@@ -109,8 +110,8 @@ func (s *exportSection) layout(gtx layout.Context, th *Theme) layout.Dimensions 
 	s.mu.Unlock()
 
 	return column(gtx,
-		layout.Rigid(sectionHeader(th, "Export favorites",
-			"Copy or move every favorite to a folder you choose. Options are remembered, except Move.")),
+		layout.Rigid(sectionHeader(th, "Export",
+			"Copy or move every favorite to a folder you choose. Flatten and Recompress also apply to the toolbar's Export this view (Ctrl+E). Options are remembered, except Move.")),
 		vspace(8),
 		layout.Rigid(checkbox(th, &s.flatten, "Flatten into target directory (default: preserve subfolders)")),
 		vspace(4),
@@ -139,7 +140,7 @@ func (s *exportSection) layout(gtx layout.Context, th *Theme) layout.Dimensions 
 // pickDestAndRun pops a zenity directory picker and, if the user confirms,
 // asks the controller to run the export. Status updates are surfaced both
 // inline and in the main process bar.
-func (s *exportSection) pickDestAndRun(opts ExportFavoritesOptions) {
+func (s *exportSection) pickDestAndRun(opts ExportOptions) {
 	dst, err := runZenity("--file-selection", "--directory", "--title=Choose export destination")
 	if err != nil {
 		s.setMsg("Picker failed: " + err.Error())
