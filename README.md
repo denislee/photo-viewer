@@ -5,6 +5,8 @@ with a SQLite index, inline video playback through libmpv, and an optional web g
 
 - Two panes: a directory tree on the left and a recursive thumbnail grid on the right. Choosing
   a folder shows every photo and video in it **and in all of its subfolders**.
+  Collapsible **Cameras** and **Years** groups in the tree list the whole library by camera
+  model and by year (date folder, else file time).
 - Vim-style keyboard navigation (`h/j/k/l`), a full-screen viewer, favorites, soft delete to a
   trash you can restore from, multi-select with export, search, and sorting by name or video
   length.

@@ -279,6 +279,8 @@ func (c *Controller) ViewTitle(dir string) string {
 		return "Trash"
 	case strings.HasPrefix(dir, YearViewPrefix):
 		return "Year " + strings.TrimPrefix(dir, YearViewPrefix)
+	case isLibraryYearDir(dir):
+		return "Year " + strings.TrimPrefix(dir, LibraryYearViewPrefix)
 	case isCameraDir(dir):
 		model, _ := cameraModel(dir)
 		return "Camera " + model
@@ -327,10 +329,10 @@ func (c *Controller) cancelScanLocked() {
 
 // SelectDir switches the active directory: it cancels any in-flight scan,
 // refreshes from the index, then starts an incremental scan of path. The grid
-// and the sidebar tree both re-anchor on path; the Favorites, Trash, people and
-// camera views skip the scan. Safe to call from any goroutine.
+// and the sidebar tree both re-anchor on path; the Favorites, Trash, people,
+// camera and year views skip the scan. Safe to call from any goroutine.
 func (c *Controller) SelectDir(path string) {
-	if path == FavoritesView || path == TrashView || isPeopleDir(path) || isCameraDir(path) {
+	if path == FavoritesView || path == TrashView || isPeopleDir(path) || isCameraDir(path) || isLibraryYearDir(path) {
 		c.mu.Lock()
 		c.cancelScanLocked()
 		c.currentDir = path
@@ -806,6 +808,9 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 	case isCameraDir(dir):
 		model, _ := cameraModel(dir)
 		entries = c.index.ListPage(cache.View{Kind: "camera", Camera: model, Filter: filter, ShowRAW: showRAW}, 0, 0)
+	case isLibraryYearDir(dir):
+		y, _ := libraryYear(dir)
+		entries = c.index.ListPage(cache.View{Kind: "year", Year: y, Filter: filter, ShowRAW: showRAW}, 0, 0)
 	case strings.HasPrefix(dir, YearViewPrefix):
 		// U-08: resolve the year-preview union in a single covering-index query
 		// scoped to treeDir instead of one prefix-LIKE ListDir per date dir. The
@@ -934,6 +939,10 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 		for _, cc := range cams {
 			counts[CameraDir(cc.Model)] = cc.Count
 		}
+	}
+	// One row per year under the sidebar's Years group.
+	for _, ys := range c.index.Years(filter, showRAW) {
+		counts[LibraryYearDir(ys.Year)] = ys.Count
 	}
 	if c.trashDir != "" {
 		// Cached mirror — no per-refresh os.ReadDir + stat over the trash

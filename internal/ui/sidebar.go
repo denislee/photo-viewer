@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 
 	"gioui.org/io/event"
 	"gioui.org/io/pointer"
@@ -52,8 +53,9 @@ type Sidebar struct {
 	// directory navigations — the user expanding 2024 once usually means
 	// they want it to stay open.
 	expandedYears map[string]bool
-	// camerasExpanded is whether the Cameras group header is open.
-	camerasExpanded bool
+	// groupExpanded is whether each library-wide group header (Cameras,
+	// Years) is open.
+	groupExpanded [numSidebarGroups]bool
 	// CameraProgress, when non-empty, is drawn as the Cameras header's count
 	// while the backfill reads camera models ("reading 42%"); the header then
 	// shows even before any model is known. Set by the window each frame.
@@ -74,7 +76,7 @@ type Sidebar struct {
 	// inputs rarely change between frames. We cache the last result and return
 	// it immediately when all inputs match, avoiding the O(N log N) sort and
 	// per-subdir regex scan on idle frames.
-	expandedRev     int // bumped by toggleYear; invalidates the memo
+	expandedRev     int // bumped by toggleYear/toggleGroup; invalidates the memo
 	memoRoot        string
 	memoTreeDir     string
 	memoSubdirs     []string // exact copy of the subdirs that produced memoRows
@@ -94,10 +96,32 @@ const (
 	// rowYear is a synthetic YYYY header. Clicking toggles expansion;
 	// it does not change the active directory.
 	rowYear
-	// rowCameras is the Cameras group header; like rowYear it only toggles
-	// the per-model rows beneath it.
-	rowCameras
+	// rowGroup is a library-wide group header (Cameras, Years); like rowYear
+	// it only toggles the rows beneath it.
+	rowGroup
 )
+
+// sidebarGroup names one collapsible library-wide group: a header followed,
+// when expanded, by one sentinel row per counts key carrying its prefix.
+type sidebarGroup int
+
+const (
+	groupCameras sidebarGroup = iota
+	groupYears
+	numSidebarGroups
+)
+
+// sidebarGroupSpec describes how a group's rows are found and ordered.
+type sidebarGroupSpec struct {
+	title  string
+	prefix string // the counts keys (sentinel views) listed under the header
+	desc   bool   // order the rows by label descending (newest year first)
+}
+
+var sidebarGroups = [numSidebarGroups]sidebarGroupSpec{
+	groupCameras: {title: "Cameras", prefix: CameraViewPrefix},
+	groupYears:   {title: "Years", prefix: LibraryYearViewPrefix, desc: true},
+}
 
 // sidebarTag is the pointer target for one row. It carries no row state: the
 // row it belongs to is identified by its index in tags, and the click loop
@@ -129,7 +153,8 @@ type sidebarRow struct {
 	label string
 	path  string
 	kind  sidebarRowKind
-	year  string // populated for rowYear
+	year  string       // populated for rowYear
+	group sidebarGroup // populated for rowGroup
 	// indent is the visual indent in 12dp units; used so date subdirs nested
 	// under a year header are clearly children.
 	indent int
@@ -200,8 +225,8 @@ func (s *Sidebar) Layout(gtx layout.Context, th *Theme, root, treeDir, highlight
 				switch r.kind {
 				case rowYear:
 					s.toggleYear(r.year)
-				case rowCameras:
-					s.toggleCameras()
+				case rowGroup:
+					s.toggleGroup(r.group)
 				default:
 					if s.OnPick != nil {
 						s.OnPick(r.path)
@@ -231,6 +256,8 @@ func (s *Sidebar) Layout(gtx layout.Context, th *Theme, root, treeDir, highlight
 //   - Trash
 //   - a Cameras header, when any model is known (counts has CameraViewPrefix
 //     keys), followed by one row per model, by name, when expanded
+//   - a Years header, when any year is known (LibraryYearViewPrefix keys),
+//     followed by one row per year, newest first, when expanded
 //   - library root
 //   - ".. (parent)" if treeDir != root
 //   - non-date subdirs (alphabetical)
@@ -280,7 +307,8 @@ func (s *Sidebar) buildRows(root, treeDir string, subdirs []string, counts map[s
 		rowWithCount("People", PeopleView, 0),
 		rowWithCount("Trash", TrashView, 0),
 	}
-	rows = s.appendCameraRows(rows, counts, rowWithCount)
+	rows = s.appendGroupRows(rows, groupCameras, s.CameraProgress, counts, rowWithCount)
+	rows = s.appendGroupRows(rows, groupYears, "", counts, rowWithCount)
 	rows = append(rows, sidebarRow{label: filepath.Base(root), path: root, kind: rowPath})
 	if treeDir != root {
 		rows = append(rows, sidebarRow{label: ".. (parent)", path: filepath.Dir(treeDir), kind: rowPath})
@@ -359,37 +387,44 @@ func (s *Sidebar) buildRows(root, treeDir string, subdirs []string, counts map[s
 	return rows
 }
 
-// appendCameraRows appends the Cameras header and, when it is expanded, one
-// row per camera model (sorted by name) to rows. The models are the
-// CameraViewPrefix keys of counts; with none, and no CameraProgress, there is
-// no header. While models are being read the header's count is the progress.
-func (s *Sidebar) appendCameraRows(rows []sidebarRow, counts map[string]int, rowWithCount func(label, path string, indent int) sidebarRow) []sidebarRow {
-	var models []string
+// appendGroupRows appends group g's header and, when it is expanded, one row
+// per counts key carrying the group's prefix (labelled by the key's suffix and
+// ordered by it) to rows. With no such key and no progress there is no header.
+// The header's count is the rows' total, or progress while it is non-empty
+// (the Cameras group shows the backfill's "reading N%" there).
+func (s *Sidebar) appendGroupRows(rows []sidebarRow, g sidebarGroup, progress string, counts map[string]int, rowWithCount func(label, path string, indent int) sidebarRow) []sidebarRow {
+	spec := sidebarGroups[g]
+	var keys []string
 	total := 0
 	for k, n := range counts {
-		if m, ok := cameraModel(k); ok {
-			models = append(models, m)
+		if strings.HasPrefix(k, spec.prefix) {
+			keys = append(keys, k)
 			total += n
 		}
 	}
-	if len(models) == 0 && s.CameraProgress == "" {
+	if len(keys) == 0 && progress == "" {
 		return rows
 	}
+	expanded := s.groupExpanded[g]
 	marker := "▸"
-	if s.camerasExpanded {
+	if expanded {
 		marker = "▾"
 	}
 	count := strconv.Itoa(total)
-	if s.CameraProgress != "" {
-		count = s.CameraProgress
+	if progress != "" {
+		count = progress
 	}
-	rows = append(rows, sidebarRow{label: marker + "  Cameras", kind: rowCameras, countLabel: count})
-	if !s.camerasExpanded {
+	rows = append(rows, sidebarRow{label: marker + "  " + spec.title, kind: rowGroup, group: g, countLabel: count})
+	if !expanded {
 		return rows
 	}
-	sort.Strings(models)
-	for _, m := range models {
-		rows = append(rows, rowWithCount(m, CameraDir(m), 1))
+	// Every key shares the prefix, so ordering the keys orders the labels.
+	slices.Sort(keys)
+	if spec.desc {
+		slices.Reverse(keys)
+	}
+	for _, k := range keys {
+		rows = append(rows, rowWithCount(strings.TrimPrefix(k, spec.prefix), k, 1))
 	}
 	return rows
 }
@@ -403,9 +438,9 @@ func cameraProgressLabel(done, total int64, running bool) string {
 	return "reading " + strconv.FormatInt(min(done, total)*100/total, 10) + "%"
 }
 
-// toggleCameras flips the expansion state of the Cameras header.
-func (s *Sidebar) toggleCameras() {
-	s.camerasExpanded = !s.camerasExpanded
+// toggleGroup flips the expansion state of group g's header.
+func (s *Sidebar) toggleGroup(g sidebarGroup) {
+	s.groupExpanded[g] = !s.groupExpanded[g]
 	s.expandedRev++
 }
 
@@ -428,7 +463,7 @@ func (s *Sidebar) Preview() {
 		if s.OnPreviewYear != nil {
 			s.OnPreviewYear(r.year, r.yearDirs)
 		}
-	case rowCameras:
+	case rowGroup:
 		// A group header has no grid of its own.
 	default:
 		if s.OnPreview != nil {
@@ -524,8 +559,8 @@ func (s *Sidebar) Activate() bool {
 	case rowYear:
 		s.toggleYear(r.year)
 		return false
-	case rowCameras:
-		s.toggleCameras()
+	case rowGroup:
+		s.toggleGroup(r.group)
 		return false
 	default:
 		if s.OnPick != nil {
