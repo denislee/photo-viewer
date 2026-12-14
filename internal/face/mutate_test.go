@@ -106,6 +106,16 @@ func TestMutateConcurrentWithWorkers(t *testing.T) {
 		axes      = 3
 	)
 
+	// Index every path up front: the pipeline only writes faces of indexed
+	// paths (FP-5), and scan writes racing the mutator are not under test.
+	var rs []scan.Result
+	for w := range workers {
+		for i := range perWorker {
+			rs = append(rs, scan.Result{Path: fmt.Sprintf("/w%d-%d.jpg", w, i), Type: scan.TypePhoto, Size: 1, ModTime: time.Unix(1, 0)})
+		}
+	}
+	idx.ReconcileBatch(rs)
+
 	var wg sync.WaitGroup
 	for w := range workers {
 		wg.Add(1)

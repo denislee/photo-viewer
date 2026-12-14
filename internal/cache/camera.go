@@ -53,3 +53,9 @@ func (i *Index) PathsMissingCamera(after string, limit int) ([]string, error) {
 func (i *Index) SetCameras(models map[string]string) error {
 	return setColumn(i, "camera", models, func(m string) any { return m })
 }
+
+// SetCamerasStamped is SetCameras guarded by each file's probed size and mtime
+// (CI-2): a row the rescan saw change keeps its NULL.
+func (i *Index) SetCamerasStamped(models map[string]Stamped[string]) error {
+	return setColumnStamped(i, "camera", models, func(m string) any { return m })
+}

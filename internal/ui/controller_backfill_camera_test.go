@@ -37,13 +37,13 @@ func TestBackfillFillsCameraModels(t *testing.T) {
 	// Distinct sizes: the quick-hash step drops rows whose file is gone when
 	// they share a size with another row, and gone.jpg must stay NULL here.
 	c.index.ReconcileBatch([]scan.Result{
-		{Path: a, Type: scan.TypePhoto, Size: 1, ModTime: mtime},
-		{Path: b, Type: scan.TypePhoto, Size: 2, ModTime: mtime},
+		diskResult(t, a),
+		diskResult(t, b),
 		{Path: gone, Type: scan.TypePhoto, Size: 3, ModTime: mtime},
 	})
 
 	origDate := mediaDateProber
-	mediaDateProber = func(string) time.Time { return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local) }
+	mediaDateProber = func(string) (time.Time, bool) { return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local), true }
 	t.Cleanup(func() { mediaDateProber = origDate })
 
 	origCam := cameraProber
@@ -112,11 +112,11 @@ func TestCameraProbeProgressDuringBackfill(t *testing.T) {
 
 	c := newTestController(t, root, filepath.Join(t.TempDir(), "cache"))
 	c.index.ReconcileBatch([]scan.Result{
-		{Path: p, Type: scan.TypePhoto, Size: 1, ModTime: time.Unix(1_700_000_000, 0)},
+		diskResult(t, p),
 	})
 
 	origDate := mediaDateProber
-	mediaDateProber = func(string) time.Time { return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local) }
+	mediaDateProber = func(string) (time.Time, bool) { return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local), true }
 	t.Cleanup(func() { mediaDateProber = origDate })
 
 	// Block the camera step inside the prober until the test releases it, and

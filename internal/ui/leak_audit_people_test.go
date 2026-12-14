@@ -80,7 +80,7 @@ func TestPeopleReleaseOnLeave(t *testing.T) {
 	p.setSnapshotForTest(snap, 4)
 	p.active = true // as after a Layout
 	cards := p.cards()
-	p.ensureClicks(len(cards), 1)
+	p.ensureClicks(cards, []PersonSuggestion{{}})
 	p.memo.blocks, p.memo.cardBlock = p.buildBlocks(cards)
 	p.cardBlock = p.memo.cardBlock
 

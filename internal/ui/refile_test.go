@@ -33,7 +33,7 @@ func loadRefileIndex(t *testing.T, results []scan.Result) *cache.Index {
 func stubMediaDates(t *testing.T, dates map[string]time.Time) {
 	t.Helper()
 	orig := mediaDateProber
-	mediaDateProber = func(p string) time.Time { return dates[p] }
+	mediaDateProber = func(p string) (time.Time, bool) { return dates[p], true }
 	t.Cleanup(func() { mediaDateProber = orig })
 }
 

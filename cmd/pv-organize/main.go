@@ -82,7 +82,12 @@ func organize(ctx context.Context, srcDir, absDst string, dryRun bool, workers i
 	claimed := map[string]bool{}
 
 	var files []string
-	err := scan.WalkMediaPaths(ctx, absSrcDir, func(path string, _ scan.MediaType) error {
+	// Walk errors count as failures (SM-9): a missing or unreadable -src (an
+	// unmounted card in a cron job) used to walk nothing and report success.
+	err := scan.WalkMediaPathsErr(ctx, absSrcDir, func(path string, err error) {
+		log.Printf("Error reading %s: %v", path, err)
+		failures++
+	}, func(path string, _ scan.MediaType) error {
 		files = append(files, path)
 		return nil
 	})

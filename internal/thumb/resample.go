@@ -95,11 +95,28 @@ func newTaps(dw, sw int) *taps {
 type tapsKey struct{ dw, sw int }
 
 // tapsCache holds tables by size; thumbnails come in a handful of sizes. It is
-// dropped wholesale past a bound, like the x/image scaler cache.
+// dropped wholesale past a bound, like the x/image scaler cache. A table costs
+// about 32 bytes per source sample (scale·4 taps of index + weight per output
+// sample), so the bound is in bytes as well as entries (TH-8): large PNG/TIFF
+// scans (12000 px → ~0.4 MB per axis) would otherwise pin tens of MB.
 var (
-	tapsMu    sync.Mutex
-	tapsCache = map[tapsKey]*taps{}
+	tapsMu         sync.Mutex
+	tapsCache      = map[tapsKey]*taps{}
+	tapsCacheBytes int
 )
+
+const (
+	// tapsCacheMaxEntries bounds the number of cached tables.
+	tapsCacheMaxEntries = 128
+	// tapsCacheBudget bounds the cached tables' total size.
+	tapsCacheBudget = 4 << 20
+	// tapsCacheMaxTable is the largest table worth caching; a bigger one (a
+	// huge source, seen once) is built per call and left to the GC.
+	tapsCacheMaxTable = tapsCacheBudget / 8
+)
+
+// bytes is the size of t's three slices.
+func (t *taps) bytes() int { return 4 * (cap(t.off) + cap(t.idx) + cap(t.w)) }
 
 func cachedTaps(dw, sw int) *taps {
 	k := tapsKey{dw, sw}
@@ -108,11 +125,17 @@ func cachedTaps(dw, sw int) *taps {
 	if t, ok := tapsCache[k]; ok {
 		return t
 	}
-	if len(tapsCache) > 128 {
-		tapsCache = map[tapsKey]*taps{}
-	}
 	t := newTaps(dw, sw)
+	n := t.bytes()
+	if n > tapsCacheMaxTable {
+		return t
+	}
+	if len(tapsCache) >= tapsCacheMaxEntries || tapsCacheBytes+n > tapsCacheBudget {
+		tapsCache = map[tapsKey]*taps{}
+		tapsCacheBytes = 0
+	}
 	tapsCache[k] = t
+	tapsCacheBytes += n
 	return t
 }
 

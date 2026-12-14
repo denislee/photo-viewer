@@ -32,6 +32,14 @@ func handleGridKey(ke key.Event, grid *Grid, sidebarFocus *bool, viewer *Viewer,
 	if gridCtrlKey(ke, grid, w) {
 		return
 	}
+	// Ctrl+Z undoes the last people edit from a folder grid too: an
+	// undoable toast stays up after the viewer that made the edit closes
+	// (UR-3).
+	if ke.Name == "Z" && ke.Modifiers.Contain(key.ModCtrl) {
+		ctrl.UndoPeople()
+		w.Invalidate()
+		return
+	}
 	switch ke.Name {
 	case "V":
 		gridSelectKey(grid, entries, ctrl, total, w)

@@ -69,11 +69,12 @@ fi
 printf 'ONESHOT-OK\n'
 `
 
-// TestRunExiftoolTimeoutRetiresAndFallsBack drives the daemon against a fake
+// TestRunExiftoolTimeoutRetiresWithoutOneShot drives the daemon against a fake
 // binary that hangs, and asserts a wedged request (1) times out instead of
-// pinning exifMu forever, (2) retires the daemon, and (3) still returns a
-// result via the one-shot fallback.
-func TestRunExiftoolTimeoutRetiresAndFallsBack(t *testing.T) {
+// pinning its pool slot forever, (2) retires the daemon, and (3) returns the
+// timeout instead of re-running the same stalling request one-shot for up to
+// exiftoolOneShotTimeout more (SM-7).
+func TestRunExiftoolTimeoutRetiresWithoutOneShot(t *testing.T) {
 	dir := t.TempDir()
 	fake := filepath.Join(dir, "exiftool")
 	if err := os.WriteFile(fake, []byte(fakeExiftoolScript), 0o755); err != nil {
@@ -96,11 +97,11 @@ func TestRunExiftoolTimeoutRetiresAndFallsBack(t *testing.T) {
 	out, err := RunExiftool("-s", "-S", "-CreateDate", "/some/file.jpg")
 	elapsed := time.Since(start)
 
-	if err != nil {
-		t.Fatalf("RunExiftool returned error: %v", err)
+	if !errors.Is(err, errExiftoolTimeout) {
+		t.Fatalf("RunExiftool error = %v (out %q), want errExiftoolTimeout", err, out)
 	}
-	if !strings.Contains(string(out), "ONESHOT-OK") {
-		t.Errorf("expected one-shot fallback output, got %q", out)
+	if strings.Contains(string(out), "ONESHOT-OK") {
+		t.Errorf("a timed-out request was re-run one-shot: %q", out)
 	}
 	// Must have given up near the deadline, not blocked on the wedged child.
 	if elapsed > 5*time.Second {
@@ -112,6 +113,29 @@ func TestRunExiftoolTimeoutRetiresAndFallsBack(t *testing.T) {
 	}
 	if exifSpawnBackedOff() {
 		t.Error("a timeout should be recoverable, but the spawn backoff was armed")
+	}
+}
+
+// TestRunExiftoolProtocolErrorFallsBack pins the other half of SM-7: a daemon
+// that dies mid-request (EOF on its stdout) is a protocol failure, and the
+// request still gets its answer from the one-shot exec.
+func TestRunExiftoolProtocolErrorFallsBack(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "exiftool")
+	script := "#!/bin/sh\nif [ \"$1\" = \"-stay_open\" ]; then exit 0; fi\nprintf 'ONESHOT-OK\\n'\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	resetExifPool()
+	t.Cleanup(resetExifPool)
+
+	out, err := RunExiftool("-s", "-S", "-CreateDate", "/some/file.jpg")
+	if err != nil {
+		t.Fatalf("RunExiftool returned error: %v", err)
+	}
+	if !strings.Contains(string(out), "ONESHOT-OK") {
+		t.Errorf("expected one-shot fallback output, got %q", out)
 	}
 }
 

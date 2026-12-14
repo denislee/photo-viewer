@@ -151,7 +151,7 @@ func addColumn(db *sql.DB, alterSQL string) error {
 // Load opens the SQLite database index.
 // schemaVersion is the PRAGMA user_version Load brings a database to; see the
 // per-version notes in Load.
-const schemaVersion = 13
+const schemaVersion = 14
 
 // sqlOpen is sql.Open; a package var so a test can capture the *sql.DB Load
 // opens and check that an early error closes it (ML-20).
@@ -353,6 +353,17 @@ func Load(dbPath string) (idx *Index, err error) {
 	// v13 adds the camera column and idx_entries_camera, created
 	// unconditionally above; the backfill probes the rows.
 	//
+	// v14 NULLs every cached media_date again: the capture-date rules changed
+	// (Keys:CreationDate with its capture-zone offset before the UTC QuickTime
+	// CreateDate, DateTimeOriginal before CreateDate, "Z" dates read as UTC:
+	// SM-2/SM-3/SM-4) and a failed exiftool read used to be cached as the
+	// file's mtime (IM-3). The backfill re-probes them.
+	//
+	// Every migration statement's error is checked (CI-3): user_version is
+	// only written once all of them succeeded, so a statement that failed
+	// (SQLITE_BUSY while pv-scan holds the lock, an I/O error) fails Load and
+	// is retried on the next open instead of being skipped for good.
+	//
 	// A failed read must not be taken as version 0: that would re-run the
 	// destructive migrations (v1 NULLs quick_hash, v4 deletes the faces).
 	userVersion, err := readUserVersion(db)
@@ -362,18 +373,24 @@ func Load(dbPath string) (idx *Index, err error) {
 	if userVersion < 1 {
 		// v1: quick_hash now mixes the file size into the digest, so any
 		// values stored under the old format must be re-hashed.
-		_, _ = db.Exec("UPDATE entries SET quick_hash = NULL")
+		if _, err := db.Exec("UPDATE entries SET quick_hash = NULL"); err != nil {
+			return nil, fmt.Errorf("schema v1: %w", err)
+		}
 	}
 	if userVersion < 2 {
 		// v2: year column populated from the YYYY-MM-DD parent dir. Backfill
 		// existing rows so the sidebar's Years/ListByYear queries can group
 		// in SQL instead of streaming every row to Go.
-		backfillYear(db)
+		if err := backfillYear(db); err != nil {
+			return nil, fmt.Errorf("schema v2: %w", err)
+		}
 	}
 	if userVersion < 3 {
 		// v3: drop idx_entries_path — it duplicated the primary key on path
 		// and only added write overhead.
-		_, _ = db.Exec("DROP INDEX IF EXISTS idx_entries_path")
+		if _, err := db.Exec("DROP INDEX IF EXISTS idx_entries_path"); err != nil {
+			return nil, fmt.Errorf("schema v3: %w", err)
+		}
 	}
 
 	_, err = db.Exec(`
@@ -414,8 +431,9 @@ func Load(dbPath string) (idx *Index, err error) {
 		// face package, and re-detection is already gated by thumb_mtime so only
 		// the wiped rows pay for it. On a fresh database these tables are empty,
 		// so the deletes are harmless no-ops.
-		_, _ = db.Exec("DELETE FROM faces")
-		_, _ = db.Exec("DELETE FROM face_clusters")
+		if err := execMigration(db, 4, "DELETE FROM faces", "DELETE FROM face_clusters"); err != nil {
+			return nil, err
+		}
 	}
 
 	if userVersion < 5 {
@@ -426,8 +444,9 @@ func Load(dbPath string) (idx *Index, err error) {
 		//     can't serve; idx_entries_yearexpr (created above) replaces it.
 		//   - idx_entries_duration: no query ever filters or orders by
 		//     duration_ms.
-		_, _ = db.Exec("DROP INDEX IF EXISTS idx_entries_year")
-		_, _ = db.Exec("DROP INDEX IF EXISTS idx_entries_duration")
+		if err := execMigration(db, 5, "DROP INDEX IF EXISTS idx_entries_year", "DROP INDEX IF EXISTS idx_entries_duration"); err != nil {
+			return nil, err
+		}
 	}
 
 	if userVersion < 6 {
@@ -439,7 +458,9 @@ func Load(dbPath string) (idx *Index, err error) {
 		// idx_entries_favorite so favorites pages/neighbors stop paying a temp
 		// b-tree for `ORDER BY path`. Write cost is unchanged (one b-tree either
 		// way).
-		_, _ = db.Exec("DROP INDEX IF EXISTS idx_entries_favorite")
+		if err := execMigration(db, 6, "DROP INDEX IF EXISTS idx_entries_favorite"); err != nil {
+			return nil, err
+		}
 
 		// (b) Year (C-03): recreate idx_entries_yearexpr with path appended. The
 		// index name is unchanged, so the top-level CREATE IF NOT EXISTS is a
@@ -448,8 +469,10 @@ func Load(dbPath string) (idx *Index, err error) {
 		// database the top-level CREATE already built the (expr, path) form, so
 		// this rebuilds an empty index — negligible. The expression MUST stay
 		// textually identical to yearExpr for SQLite to keep using the index.
-		_, _ = db.Exec("DROP INDEX IF EXISTS idx_entries_yearexpr")
-		_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_entries_yearexpr ON entries(" + yearExpr + ", path)")
+		if err := execMigration(db, 6, "DROP INDEX IF EXISTS idx_entries_yearexpr",
+			"CREATE INDEX IF NOT EXISTS idx_entries_yearexpr ON entries("+yearExpr+", path)"); err != nil {
+			return nil, err
+		}
 
 		// (c) Face-row hygiene (C-01, one-time): deletes and organize moves before
 		// e07d4ed left face rows keyed to paths no longer in entries — they kept
@@ -459,25 +482,32 @@ func Load(dbPath string) (idx *Index, err error) {
 		// are no-ops on a database that never had orphans (e.g. a fresh one).
 		// Going forward RemoveEntry/RemoveEntries delete face rows and MovePath
 		// relocates them, so no new orphans accrue.
-		_, _ = db.Exec("DELETE FROM faces WHERE path NOT IN (SELECT path FROM entries)")
-		_, _ = db.Exec("UPDATE face_clusters SET sample_face_id = NULL " +
-			"WHERE sample_face_id IS NOT NULL AND sample_face_id NOT IN (SELECT id FROM faces)")
+		if err := execMigration(db, 6, "DELETE FROM faces WHERE path NOT IN (SELECT path FROM entries)",
+			"UPDATE face_clusters SET sample_face_id = NULL "+
+				"WHERE sample_face_id IS NOT NULL AND sample_face_id NOT IN (SELECT id FROM faces)"); err != nil {
+			return nil, err
+		}
 	}
 
 	if userVersion < 8 {
 		// v8: seed face_thumb_mtime from the face rows written before the column
 		// existed, so paths that already have faces aren't re-detected once.
-		_, _ = db.Exec(`UPDATE entries SET face_thumb_mtime =
+		if err := execMigration(db, 8, `UPDATE entries SET face_thumb_mtime =
 			(SELECT MAX(thumb_mtime) FROM faces WHERE faces.path = entries.path)
-			WHERE face_thumb_mtime IS NULL AND path IN (SELECT path FROM faces)`)
+			WHERE face_thumb_mtime IS NULL AND path IN (SELECT path FROM faces)`); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := migrateV9(db, userVersion); err != nil {
 		return nil, fmt.Errorf("schema v9: %w", err)
 	}
 
-	if userVersion < 10 {
-		_, _ = db.Exec("UPDATE entries SET media_date = NULL WHERE media_date IS NOT NULL")
+	// v10 and v14 both NULL the cached capture dates; one pass covers both.
+	if userVersion < 14 {
+		if err := execMigration(db, 14, "UPDATE entries SET media_date = NULL WHERE media_date IS NOT NULL"); err != nil {
+			return nil, err
+		}
 	}
 
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS face_scan_keep (
@@ -495,10 +525,23 @@ func Load(dbPath string) (idx *Index, err error) {
 	}
 
 	if userVersion < schemaVersion {
-		_, _ = db.Exec("PRAGMA user_version = " + strconv.Itoa(schemaVersion))
+		if _, err := db.Exec("PRAGMA user_version = " + strconv.Itoa(schemaVersion)); err != nil {
+			return nil, fmt.Errorf("write schema version: %w", err)
+		}
 	}
 
 	return &Index{db: db, path: dbPath}, nil
+}
+
+// execMigration runs one versioned migration's statements, stopping at the
+// first failure (CI-3).
+func execMigration(db *sql.DB, version int, stmts ...string) error {
+	for _, q := range stmts {
+		if _, err := db.Exec(q); err != nil {
+			return fmt.Errorf("schema v%d: %w", version, err)
+		}
+	}
+	return nil
 }
 
 // readUserVersion reads PRAGMA user_version. A package var so a test can
@@ -807,10 +850,10 @@ func (i *Index) ListByYear(year int, filter string, showRAW bool, dir string) []
 // NULL but the path's parent directory is a YYYY-MM-DD bucket. Runs once on
 // schema migration; rows whose parent isn't a date stay NULL and the SQL
 // expression falls back to mtime year.
-func backfillYear(db *sql.DB) {
+func backfillYear(db *sql.DB) error {
 	rows, err := db.Query("SELECT path FROM entries WHERE year IS NULL")
 	if err != nil {
-		return
+		return err
 	}
 	type upd struct {
 		path string
@@ -820,7 +863,8 @@ func backfillYear(db *sql.DB) {
 	for rows.Next() {
 		var p string
 		if err := rows.Scan(&p); err != nil {
-			continue
+			rows.Close()
+			return err
 		}
 		if y := pathYear(p); y != 0 {
 			pending = append(pending, upd{path: p, year: y})
@@ -828,27 +872,28 @@ func backfillYear(db *sql.DB) {
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		log.Printf("cache: backfillYear: %v", err)
-		return
+		return err
 	}
 	rows.Close()
 	if len(pending) == 0 {
-		return
+		return nil
 	}
 	tx, err := db.Begin()
 	if err != nil {
-		return
+		return err
 	}
+	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
 	stmt, err := tx.Prepare("UPDATE entries SET year = ? WHERE path = ?")
 	if err != nil {
-		tx.Rollback()
-		return
+		return err
 	}
+	defer stmt.Close()
 	for _, u := range pending {
-		_, _ = stmt.Exec(u.year, u.path)
+		if _, err := stmt.Exec(u.year, u.path); err != nil {
+			return err
+		}
 	}
-	stmt.Close()
-	_ = tx.Commit()
+	return tx.Commit()
 }
 
 // typeFilterClause builds an SQL fragment ("" or " AND ...") and the

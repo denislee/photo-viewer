@@ -41,9 +41,9 @@ func TestOrganizeCachesMediaDate(t *testing.T) {
 
 	var probes atomic.Int64
 	orig := mediaDateProber
-	mediaDateProber = func(string) time.Time {
+	mediaDateProber = func(string) (time.Time, bool) {
 		probes.Add(1)
-		return time.Date(2024, 3, 15, 0, 0, 0, 0, time.UTC)
+		return time.Date(2024, 3, 15, 0, 0, 0, 0, time.UTC), true
 	}
 	t.Cleanup(func() { mediaDateProber = orig })
 

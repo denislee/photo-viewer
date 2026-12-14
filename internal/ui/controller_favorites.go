@@ -67,6 +67,7 @@ func (c *Controller) drainFavorites() {
 func (c *Controller) writeFavorite(fw favWrite) {
 	err := c.index.SetFavorite(fw.path, fw.want)
 	if err == nil {
+		c.favGen.Add(1)
 		if c.activeDir() == FavoritesView {
 			// Un-favoriting here removes the row from the favorites listing,
 			// which only a full re-query can do — patch-in-place can't drop rows.

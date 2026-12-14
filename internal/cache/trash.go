@@ -26,6 +26,9 @@ const trashMetaSuffix = ".meta"
 type trashMeta struct {
 	OriginalPath string `json:"original_path"`
 	TrashedAt    string `json:"trashed_at"`
+	// Favorite records the row's favorite flag: a delete removes the row, so
+	// without it a restore from the trash would come back unfavorited (UC-4).
+	Favorite bool `json:"favorite,omitempty"`
 }
 
 // TrashDir returns the directory used for soft-deleted files. It prefers
@@ -69,6 +72,12 @@ func TrashDir(libraryRoot, cacheDir string) (string, error) {
 // plain os.Remove (the rename being the only fast path; doing a copy+delete
 // here would defeat the purpose).
 func MoveToTrash(src, trashDir string) (string, error) {
+	return MoveToTrashFavorite(src, trashDir, false)
+}
+
+// MoveToTrashFavorite is MoveToTrash that also records the file's favorite
+// flag in the sidecar, for TrashItemInfo to hand back on restore.
+func MoveToTrashFavorite(src, trashDir string, favorite bool) (string, error) {
 	if err := os.MkdirAll(trashDir, 0o755); err != nil {
 		return "", err
 	}
@@ -87,7 +96,7 @@ func MoveToTrash(src, trashDir string) (string, error) {
 	// Best-effort sidecar — the file is already in trash even if this fails;
 	// without it Restore won't know where the file came from, but the user
 	// can still Empty Trash to free space.
-	meta := trashMeta{OriginalPath: absSrc, TrashedAt: time.Now().UTC().Format(time.RFC3339)}
+	meta := trashMeta{OriginalPath: absSrc, TrashedAt: time.Now().UTC().Format(time.RFC3339), Favorite: favorite}
 	if data, mErr := json.Marshal(meta); mErr == nil {
 		_ = os.WriteFile(dst+trashMetaSuffix, data, 0o644)
 	}
@@ -312,15 +321,22 @@ func dirSize(root string) int64 {
 // TrashOriginalPath returns the original location recorded in trashPath's
 // sidecar metadata.
 func TrashOriginalPath(trashPath string) (string, error) {
+	orig, _, err := TrashItemInfo(trashPath)
+	return orig, err
+}
+
+// TrashItemInfo returns the original location and the favorite flag recorded
+// in trashPath's sidecar metadata.
+func TrashItemInfo(trashPath string) (original string, favorite bool, err error) {
 	data, err := os.ReadFile(trashPath + trashMetaSuffix)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	var meta trashMeta
 	if err := json.Unmarshal(data, &meta); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return meta.OriginalPath, nil
+	return meta.OriginalPath, meta.Favorite, nil
 }
 
 // TrashOriginalPaths returns the original paths of every item in trashDir

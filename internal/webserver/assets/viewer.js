@@ -138,7 +138,9 @@
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: id }),
+      // Send the wanted state (WS-4): a repeated press is idempotent instead
+      // of a second blind toggle racing the first.
+      body: JSON.stringify({ id: id, on: !favBtn.classList.contains('on') }),
     }).then(function(r){ return r.json(); })
       .then(function(d){
         if (d.favorite) {

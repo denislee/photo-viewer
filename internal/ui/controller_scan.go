@@ -31,10 +31,30 @@ func (c *Controller) Rebuild() error {
 		c.warmUpCancel()
 		c.warmUpCancel = nil
 	}
+	// A previous Rebuild still running (rescan or face phase) is superseded:
+	// cancel it and wait below until it stops writing, so its scan cannot
+	// restore or sweep against the index this one is about to wipe (UC-2).
+	if c.rebuildCancel != nil {
+		c.rebuildCancel()
+	}
+	prevDone := c.rebuildDone
 	ctx, cancel := context.WithCancel(context.Background())
-	c.scanCancel = cancel
+	done := make(chan struct{})
+	c.rebuildCancel, c.rebuildDone = cancel, done
 	idx := c.index
 	c.mu.Unlock()
+	finish := func() {
+		c.mu.Lock()
+		if c.rebuildDone == done {
+			c.rebuildCancel, c.rebuildDone = nil, nil
+		}
+		c.mu.Unlock()
+		cancel()
+		close(done)
+	}
+	if prevDone != nil {
+		<-prevDone
+	}
 	// A detection pass writing face rows would race the wipe below, and so
 	// would a Regroup's ReplaceClusters or an import's index scan: cancel
 	// those two and wait for them (B-4).
@@ -50,6 +70,7 @@ func (c *Controller) Rebuild() error {
 	// (so the lock-free readers of it no longer race). cache.IndexPath's
 	// read-only-root handling is irrelevant here since we touch no db path.
 	if err := idx.Clear(); err != nil {
+		finish()
 		return err
 	}
 	// Drop the on-the-fly HLS transcode cache. Unlike the renditions, its
@@ -61,32 +82,61 @@ func (c *Controller) Rebuild() error {
 		log.Printf("rebuild: clear %s cache: %v", cache.HLSDir, err)
 	}
 	go func() {
-		// scanInto blocks until the rescan's result channel drains and its final
+		defer finish()
+		// scanDirs blocks until the rescan's result channel drains and its final
 		// ReconcileBatch has committed, so this returns with the index fully
-		// repopulated. Only then run the opportunistic VACUUM (C-05): Clear above
-		// moved the old library's pages to the freelist but never handed them back
-		// to the filesystem, so the `.photo-viewer.db` next to the media keeps its
-		// old high-water mark until something rewrites the file. VACUUM is done
-		// here — after a full rebuild, off the UI goroutine, once the scan writes
-		// are finished — rather than inside Clear (which would add its cost to
-		// rebuild latency) or after an incremental SelectDir scan (nothing was
-		// purged there). Skip it when this scan was cancelled: a newer scan/rebuild
-		// has taken over as the writer, so vacuuming now would only contend with
-		// it, and that newer run will do its own housekeeping if it's a rebuild.
-		// Best-effort: log on failure, never block or crash the app.
-		c.scanInto(ctx, c.libraryRoot)
-		if ctx.Err() != nil {
+		// repopulated — or reports that it did not: the process bar's Cancel
+		// stops only the scan's own context, so its result, not ctx, is what
+		// says whether the rescan finished (UC-1). Only a finished rescan may
+		// run the post-scan phase: RestoreFaceScan(true) and SweepOrphanTags
+		// judge every row missing from the index as deleted, and on a partial
+		// index that would drop the faces and the durable tags of the photos
+		// not rescanned yet.
+		if !c.scanDirsOpts(ctx, []string{c.libraryRoot}, scanOpts{tidy: true, deferBackfill: true}) {
+			c.maybeBackfill()
 			return
 		}
-		if err := c.index.Vacuum(); err != nil {
+		// The opportunistic VACUUM (C-05): Clear above moved the old library's
+		// pages to the freelist but never handed them back to the filesystem,
+		// so the `.photo-viewer.db` next to the media keeps its old high-water
+		// mark until something rewrites the file. VACUUM is done here — after a
+		// full rebuild, off the UI goroutine, once the scan writes are finished —
+		// rather than inside Clear (which would add its cost to rebuild latency)
+		// or after an incremental SelectDir scan (nothing was purged there). The
+		// backfill waits for it (UC-5): after Clear every row lacks its camera,
+		// and its write pages would block on VACUUM's lock past busy_timeout.
+		// Best-effort: log on failure, never block or crash the app.
+		if err := rebuildVacuum(c); err != nil {
 			log.Printf("rebuild: vacuum: %v", err)
 		}
-		// scanInto already swept orphans against the rebuilt rows.
+		c.maybeBackfill()
+		// scanDirs already swept orphans against the rebuilt rows.
 		// Faces: re-detect (the durable tags re-attach as rows are written),
 		// regroup so names re-link, then sweep tags of vanished files.
 		c.afterRebuildFaces(ctx)
 	}()
 	return nil
+}
+
+// rebuildVacuum is the Rebuild's VACUUM; a seam so tests can observe it.
+var rebuildVacuum = func(c *Controller) error { return c.index.Vacuum() }
+
+// rebuilding reports whether a Rebuild's rescan or post-scan phase is running.
+func (c *Controller) rebuilding() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rebuildDone != nil
+}
+
+// waitRebuild blocks until the running Rebuild, if any, has returned. A test
+// seam.
+func (c *Controller) waitRebuild() {
+	c.mu.Lock()
+	done := c.rebuildDone
+	c.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // ClearThumbnailCache deletes every generated rendition (thumbnails at each
@@ -115,18 +165,45 @@ func (c *Controller) ClearThumbnailCache(done func(error)) {
 }
 
 // scanInto incrementally scans dir into the index, then re-links moved
-// favorites and thumbnails and sweeps orphaned renditions.
-func (c *Controller) scanInto(ctx context.Context, dir string) {
-	c.scanDirs(ctx, []string{dir}, true)
+// favorites and thumbnails and sweeps orphaned renditions. It reports whether
+// the scan ran to the end (see scanDirs).
+func (c *Controller) scanInto(ctx context.Context, dir string) bool {
+	return c.scanDirs(ctx, []string{dir}, true)
 }
+
+// scanOpts tunes scanDirsOpts.
+type scanOpts struct {
+	// tidy runs the post-scan housekeeping (favorite and thumbnail relinks,
+	// face-scan restore, orphan sweep).
+	tidy bool
+	// deferBackfill leaves the idle backfill to the caller (Rebuild starts it
+	// after its VACUUM, UC-5).
+	deferBackfill bool
+}
+
+// scanWalk walks one directory for scanDirsOpts; a seam so tests can hold a
+// scan open.
+var scanWalk = scan.WalkWith
+
+// tidyPartialEvery throttles the rendition relink after scans of less than
+// the whole library (TH-2).
+const tidyPartialEvery = time.Minute
 
 // scanDirs incrementally scans each of dirs into the index under one process
 // bar entry. With tidy it then runs the post-scan housekeeping (favorite and
 // thumbnail relinks, orphan sweep); a scan that only adds files — the date
-// folders an import filed into (OPT-07) — skips it.
-func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
+// folders an import filed into (OPT-07) — skips it. It reports whether the
+// scan ran to the end: false when it was cancelled (by its caller's context
+// or by the process bar's Cancel, which only reaches the scan's own context).
+func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) bool {
+	return c.scanDirsOpts(ctx, dirs, scanOpts{tidy: tidy})
+}
+
+// scanDirsOpts is scanDirs with every option.
+func (c *Controller) scanDirsOpts(ctx context.Context, dirs []string, opts scanOpts) bool {
+	tidy := opts.tidy
 	if len(dirs) == 0 {
-		return
+		return true
 	}
 	dir := dirs[0]
 	if len(dirs) > 1 {
@@ -153,7 +230,7 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 	wrote := false
 	defer func() {
 		proc.End()
-		if whole || wrote {
+		if (whole || wrote) && !opts.deferBackfill {
 			c.maybeBackfill()
 		}
 		if c.invalidate != nil {
@@ -187,7 +264,7 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 	go func() {
 		defer close(results)
 		for _, d := range dirs {
-			for r := range scan.WalkWith(ctx, d, scan.WalkOptions{KnownDurationMs: c.index.KnownDurationMs}) {
+			for r := range scanWalk(ctx, d, scan.WalkOptions{KnownDurationMs: c.index.KnownDurationMs}) {
 				select {
 				case results <- r:
 				case <-ctx.Done():
@@ -239,7 +316,7 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 			if refreshPending {
 				c.scheduleRefreshRecount(c.activeDir())
 			}
-			return
+			return false
 		}
 		batch = append(batch, r)
 		if len(batch) >= 1000 || (len(batch) > 0 && time.Now().After(flushAt)) {
@@ -247,8 +324,14 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 		}
 	}
 	flush(true)
+	// A cancelled walk closes its channel, so the loop above can end normally
+	// on a scan that stopped half-way: everything below judges the index as a
+	// complete picture of dirs and must not run on a partial one (UC-2).
+	if ctx.Err() != nil {
+		return false
+	}
 	if !tidy {
-		return
+		return true
 	}
 	// Re-attach favorites whose files moved outside the app (pv-organize, a
 	// file manager) to their new rows, so the Favorites view doesn't keep
@@ -265,7 +348,9 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 	// completes, the faces of files that did not come back are dropped too,
 	// so a cancelled Rebuild cannot keep faces (and their /face crops) of
 	// deleted photos alive. A no-op unless a Rebuild left parked rows.
-	if c.index.FaceScanParked() {
+	// Re-checked here: RestoreFaceScan(true) drops the faces of every path
+	// missing from the index, so it must only follow a scan that finished.
+	if ctx.Err() == nil && c.index.FaceScanParked() {
 		if _, err := c.index.RestoreFaceScan(whole); err != nil {
 			log.Printf("restore face scan: %v", err)
 		} else if p := c.facePipe(); whole && p != nil {
@@ -273,23 +358,41 @@ func (c *Controller) scanDirs(ctx context.Context, dirs []string, tidy bool) {
 			c.bumpPeople()
 		}
 	}
-	c.tidyRenditions(ctx, proc)
+	c.tidyRenditions(ctx, proc, whole, wrote)
+	return ctx.Err() == nil
 }
 
 // tidyRenditions runs after a completed scan: renditions of files moved
 // outside the app follow them to their new rows (TC-11), then renditions no
-// row refers to are deleted (TC-03). Both only read directory names and the
-// index, so they cost well under a second on a large library. A cancelled
-// scan skips them: its rows are incomplete.
-func (c *Controller) tidyRenditions(ctx context.Context, proc *Process) {
+// row refers to are deleted (TC-03). A cancelled scan skips them: its rows are
+// incomplete. Both read every row and list every shard of every tier, so they
+// do not run after each folder click (TH-2): the relink only when the scan
+// covered the whole library or changed rows (throttled to tidyPartialEvery
+// for partial scans), the sweep only after a whole-library scan — a folder
+// scan says nothing about the rest of the library, and during a Rebuild the
+// index holds only what the rescan has reached so far.
+func (c *Controller) tidyRenditions(ctx context.Context, proc *Process, whole, wrote bool) {
 	if ctx.Err() != nil || c.store == nil {
 		return
+	}
+	if !whole {
+		if !wrote {
+			return
+		}
+		now := time.Now().UnixNano()
+		last := c.lastPartialTidy.Load()
+		if now-last < int64(tidyPartialEvery) || !c.lastPartialTidy.CompareAndSwap(last, now) {
+			return
+		}
 	}
 	proc.SetStatus("Tidying thumbnail cache")
 	if n, err := cache.RelinkMovedThumbs(c.index, c.store, fileExists); err != nil {
 		log.Printf("relink thumbnails: %v", err)
 	} else if n > 0 {
 		log.Printf("relinked the thumbnails of %d moved file(s)", n)
+	}
+	if !whole {
+		return
 	}
 	if res, err := cache.SweepOrphans(ctx, c.index, c.store, c.trashDir); err != nil {
 		if !errors.Is(err, cache.ErrNoLiveRows) { // an empty library: nothing to judge

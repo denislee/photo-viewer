@@ -2,8 +2,11 @@ package fsutil
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -17,40 +20,59 @@ import (
 // never replaced (the error then satisfies errors.Is(err, fs.ErrExist)).
 // Cancelling ctx aborts the copy. The temp is removed on every error path.
 func CopyTo(ctx context.Context, src, dst string) error {
+	_, err := copyTo(ctx, src, dst, false)
+	return err
+}
+
+// copyTo is CopyTo that, when sum is set, also returns the SHA-256 of the bytes
+// read from src. The source is then wrapped so the copy cannot take the kernel
+// copy path, whose bytes the digest would not see.
+func copyTo(ctx context.Context, src, dst string, sum bool) ([]byte, error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer in.Close()
 	info, err := in.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	tmp, err := createTemp(filepath.Dir(dst), filepath.Base(dst), info.Mode().Perm())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tmpName := tmp.Name()
-	if err := fillTemp(ctx, tmp, in); err != nil {
+	var r io.Reader = in
+	var h hash.Hash
+	if sum {
+		h = sha256.New()
+		r = io.TeeReader(struct{ io.Reader }{in}, h)
+	}
+	if err := fillTemp(ctx, tmp, r); err != nil {
 		os.Remove(tmpName)
-		return err
+		return nil, err
 	}
 	// Best-effort, matching CopyUnique: a failed stamp doesn't invalidate a
 	// good copy.
 	_ = os.Chtimes(tmpName, info.ModTime(), info.ModTime())
 	if err := renameExclusive(tmpName, dst); err != nil {
 		os.Remove(tmpName)
-		return err
+		return nil, err
 	}
-	return nil
+	if h == nil {
+		return nil, nil
+	}
+	return h.Sum(nil), nil
 }
 
 // MoveTo renames src to exactly dst without replacing an existing dst. Only
 // when the rename fails with EXDEV (different filesystems — the usual case
 // when the destination is a USB drive on a separate mount) does it fall back
-// to CopyTo, fsync dst's directory (SyncDir) so the new entry is durable, and
-// only then remove src. Every other rename error is returned as is.
+// to a copy, fsync dst's directory (SyncDir) so the new entry is durable,
+// re-read the copy against the bytes read from src (VerifyCopy, SM-10), and
+// only then remove src; a copy that fails the check is removed and src kept.
+// Every other rename error is returned as is.
 func MoveTo(ctx context.Context, src, dst string) error {
 	err := renameExclusive(src, dst)
 	if err == nil {
@@ -59,16 +81,21 @@ func MoveTo(ctx context.Context, src, dst string) error {
 	if !errors.Is(err, syscall.EXDEV) {
 		return err
 	}
-	// Cross-filesystem: copy durably, then unlink the source. CopyTo fsyncs the
-	// file data before its rename; here we additionally fsync the destination
-	// directory so the rename's directory entry is itself durable before we
-	// drop the source. Otherwise a power loss could lose the entry even though
-	// the file's data was synced — leaving zero copies.
-	if err := CopyTo(ctx, src, dst); err != nil {
+	// Cross-filesystem: copy durably, then unlink the source. The copy fsyncs
+	// the file data before its rename; here we additionally fsync the
+	// destination directory so the rename's directory entry is itself durable
+	// before we drop the source. Otherwise a power loss could lose the entry
+	// even though the file's data was synced — leaving zero copies.
+	sum, err := copyTo(ctx, src, dst, true)
+	if err != nil {
 		return err
 	}
 	if err := SyncDir(filepath.Dir(dst)); err != nil {
 		return err
+	}
+	if err := verifyCopy(dst, sum); err != nil {
+		_ = os.Remove(dst)
+		return fmt.Errorf("copy of %s failed verification, source kept: %w", src, err)
 	}
 	// Count the move as a success only after the source unlink succeeds; a
 	// leftover source with the copy already in place is surfaced so the caller

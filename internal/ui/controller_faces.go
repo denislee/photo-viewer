@@ -114,6 +114,7 @@ type faceState struct {
 	passPending    bool          // a DetectFaces request during a pass: re-run once after it (B-3)
 	toast          string
 	toastEnd       time.Time
+	toastUndo      bool // the toast reports an edit Ctrl+Z can undo (UR-3)
 	debounce       *time.Timer
 
 	// ver bumps on every change to people/groups so views reload lazily;
@@ -744,6 +745,7 @@ func (c *Controller) PeopleOp(fn func(idx *cache.Index) (*cache.Undo, string, er
 			return err
 		})
 		c.faces.ops.Unlock()
+		undoable := false
 		if err == nil && undo != nil {
 			c.faces.mu.Lock()
 			c.faces.undo = pushUndo(c.faces.undo, undo)
@@ -752,9 +754,10 @@ func (c *Controller) PeopleOp(fn func(idx *cache.Index) (*cache.Undo, string, er
 			if tooLarge && msg != "" {
 				msg += " (too large to undo)"
 			}
+			undoable = !tooLarge
 		}
 		if err == nil && msg != "" {
-			c.setToast(msg)
+			c.showToast(msg, undoable)
 		}
 		var exists *cache.ErrNameExists
 		if err != nil && !errors.As(err, &exists) {
@@ -846,9 +849,13 @@ func (c *Controller) CanUndoPeople() bool {
 	return len(c.faces.undo) > 0
 }
 
-func (c *Controller) setToast(msg string) {
+func (c *Controller) setToast(msg string) { c.showToast(msg, false) }
+
+// showToast shows msg for toastFor; undoable adds the "Ctrl+Z undo" hint
+// (ToastLine), for a people edit that pushed an undo record.
+func (c *Controller) showToast(msg string, undoable bool) {
 	c.faces.mu.Lock()
-	c.faces.toast, c.faces.toastEnd = msg, time.Now().Add(toastFor)
+	c.faces.toast, c.faces.toastEnd, c.faces.toastUndo = msg, time.Now().Add(toastFor), undoable
 	c.faces.mu.Unlock()
 	if c.invalidate != nil {
 		c.invalidate()
@@ -862,6 +869,23 @@ func (c *Controller) Toast() (string, bool) {
 	defer c.faces.mu.Unlock()
 	if c.faces.toast == "" || time.Now().After(c.faces.toastEnd) {
 		return "", false
+	}
+	return c.faces.toast, true
+}
+
+// toastUndoHint is appended to the toast of an undoable people edit.
+const toastUndoHint = "   ·   Ctrl+Z undo"
+
+// ToastLine is the text drawn for the current toast: the message, plus the
+// undo hint only when Ctrl+Z would undo what it reports (UR-3).
+func (c *Controller) ToastLine() (string, bool) {
+	c.faces.mu.Lock()
+	defer c.faces.mu.Unlock()
+	if c.faces.toast == "" || time.Now().After(c.faces.toastEnd) {
+		return "", false
+	}
+	if c.faces.toastUndo {
+		return c.faces.toast + toastUndoHint, true
 	}
 	return c.faces.toast, true
 }

@@ -37,6 +37,12 @@ func renameExclusive(src, dst string) error {
 	return linkOrCheckedRename(src, dst)
 }
 
+// RenameNoReplace renames src to dst without ever replacing an existing dst:
+// it fails with an error satisfying errors.Is(err, fs.ErrExist) instead (see
+// renameExclusive). For callers outside the package that publish a temp file
+// they wrote themselves, e.g. the recompressing export (SM-8).
+func RenameNoReplace(src, dst string) error { return renameExclusive(src, dst) }
+
 // errNoReplaceUnsupported reports that the atomic rename primitive isn't
 // available for this platform, kernel, or filesystem.
 var errNoReplaceUnsupported = errors.New("rename without replace unsupported")

@@ -105,3 +105,62 @@ func TestVideoFrameGrabWithThreadCap(t *testing.T) {
 		t.Errorf("thumb %dx%d exceeds the 128px bound", cfg.Width, cfg.Height)
 	}
 }
+
+// TestVideoShortClipRetriesFromStart pins TH-1: a sub-second clip seeked past
+// its end makes ffmpeg exit 0 having encoded nothing. dst is pre-created (the
+// store's temp), so a bare existence check counted that as success and left a
+// 0-byte thumbnail; Video must instead take its -i retry and write a frame.
+func TestVideoShortClipRetriesFromStart(t *testing.T) {
+	if !haveFfmpeg() {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "short.avi")
+	gen := exec.Command("ffmpeg", "-y", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc=duration=0.5:size=320x240:rate=10",
+		"-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "5", src)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Skipf("could not synthesize test clip: %v: %s", err, out)
+	}
+	dst := filepath.Join(dir, "thumb.tmp")
+	if err := os.WriteFile(dst, nil, 0o644); err != nil { // the store's pre-created temp
+		t.Fatal(err)
+	}
+	if err := Video(context.Background(), src, dst, 128); err != nil {
+		t.Fatalf("Video: %v", err)
+	}
+	info, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() == 0 {
+		t.Fatal("Video left an empty thumbnail for a sub-second clip (retry never ran)")
+	}
+}
+
+// TestFfmpegThumbPercentInPath pins TH-5: image2 treats its output name as a
+// frame-number pattern unless -update 1 is given, so a "%d" in the cache path
+// (a library folder named "Trip 50%d") broke every ffmpeg rendition.
+func TestFfmpegThumbPercentInPath(t *testing.T) {
+	if !haveFfmpeg() {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := filepath.Join(t.TempDir(), "Trip 50%d")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "clip.avi")
+	gen := exec.Command("ffmpeg", "-y", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=10",
+		"-c:v", "mjpeg", "-q:v", "5", src)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Skipf("could not synthesize test clip: %v: %s", err, out)
+	}
+	dst := filepath.Join(dir, "x.tmp")
+	if err := Video(context.Background(), src, dst, 128); err != nil {
+		t.Fatalf("Video into a %%d path: %v", err)
+	}
+	if info, err := os.Stat(dst); err != nil || info.Size() == 0 {
+		t.Fatalf("thumbnail not written at the literal path: %v", err)
+	}
+}

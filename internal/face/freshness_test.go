@@ -29,7 +29,7 @@ func TestZeroFaceImageNotRedetectedByNextPipeline(t *testing.T) {
 
 	// This run finds no faces at all.
 	a := NewPipeline(idx, nil)
-	if changed := a.assignAndPersist(job, nil); changed {
+	if changed := indexAndPersist(a, job, nil); changed {
 		t.Fatal("zero detections must not create a cluster")
 	}
 	if got, ok := idx.LoadFaceFreshness()[path]; !ok || got != 100 {

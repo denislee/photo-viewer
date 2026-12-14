@@ -62,11 +62,10 @@ func TestCancelledRootScanStillBackfills(t *testing.T) {
 	files := writeBackfillFixture(t, root, "a.jpg", "b.jpg", "c.jpg")
 
 	c := newTestController(t, root, filepath.Join(t.TempDir(), "cache"))
-	mtime := time.Unix(1_700_000_000, 0)
 	// One seeded row with camera NULL; the scan itself is cancelled and
 	// contributes nothing, so this row is all the backfill can find.
 	c.index.ReconcileBatch([]scan.Result{
-		{Path: files[0], Type: scan.TypePhoto, Size: 1, ModTime: mtime},
+		diskResult(t, files[0]),
 	})
 
 	origCam := cameraProber
@@ -74,7 +73,7 @@ func TestCancelledRootScanStillBackfills(t *testing.T) {
 	t.Cleanup(func() { cameraProber = origCam })
 
 	origDate := mediaDateProber
-	mediaDateProber = func(string) time.Time { return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local) }
+	mediaDateProber = func(string) (time.Time, bool) { return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local), true }
 	t.Cleanup(func() { mediaDateProber = origDate })
 
 	c.EnableBackfill()
@@ -115,9 +114,8 @@ func TestMaybeBackfillQueuesRerun(t *testing.T) {
 	a, b := files[0], files[1]
 
 	c := newTestController(t, root, filepath.Join(t.TempDir(), "cache"))
-	mtime := time.Unix(1_700_000_000, 0)
 	c.index.ReconcileBatch([]scan.Result{
-		{Path: a, Type: scan.TypePhoto, Size: 1, ModTime: mtime},
+		diskResult(t, a),
 	})
 
 	entered := make(chan struct{})
@@ -135,7 +133,7 @@ func TestMaybeBackfillQueuesRerun(t *testing.T) {
 	t.Cleanup(func() { cameraProber = origCam })
 
 	origDate := mediaDateProber
-	mediaDateProber = func(string) time.Time { return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local) }
+	mediaDateProber = func(string) (time.Time, bool) { return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local), true }
 	t.Cleanup(func() { mediaDateProber = origDate })
 
 	c.EnableBackfill()
@@ -150,7 +148,7 @@ func TestMaybeBackfillQueuesRerun(t *testing.T) {
 	// b arrives behind the running pass's keyset cursor; asking again must
 	// queue a re-run rather than start a concurrent one.
 	c.index.ReconcileBatch([]scan.Result{
-		{Path: b, Type: scan.TypePhoto, Size: 2, ModTime: mtime},
+		diskResult(t, b),
 	})
 	start := time.Now()
 	c.maybeBackfill()
@@ -183,9 +181,8 @@ func TestBackfillCameraStepRunsFirst(t *testing.T) {
 	files := writeBackfillFixture(t, root, "a.jpg")
 
 	c := newTestController(t, root, filepath.Join(t.TempDir(), "cache"))
-	mtime := time.Unix(1_700_000_000, 0)
 	c.index.ReconcileBatch([]scan.Result{
-		{Path: files[0], Type: scan.TypePhoto, Size: 1, ModTime: mtime},
+		diskResult(t, files[0]),
 	})
 
 	var mu sync.Mutex
@@ -204,9 +201,9 @@ func TestBackfillCameraStepRunsFirst(t *testing.T) {
 	t.Cleanup(func() { cameraProber = origCam })
 
 	origDate := mediaDateProber
-	mediaDateProber = func(string) time.Time {
+	mediaDateProber = func(string) (time.Time, bool) {
 		record("date")
-		return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local)
+		return time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local), true
 	}
 	t.Cleanup(func() { mediaDateProber = origDate })
 
@@ -226,4 +223,15 @@ func TestBackfillCameraStepRunsFirst(t *testing.T) {
 	if got[0] != "camera" {
 		t.Errorf("first probe call = %q; want %q (the camera step runs first)", got[0], "camera")
 	}
+}
+
+// diskResult is p's scan result from its real size and mtime: the backfill
+// only stores a value on a row matching the file it probed (CI-2).
+func diskResult(t *testing.T, p string) scan.Result {
+	t.Helper()
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return scan.Result{Path: p, Type: scan.DetectType(p), Size: info.Size(), ModTime: info.ModTime()}
 }

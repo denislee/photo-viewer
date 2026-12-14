@@ -257,6 +257,7 @@ func TestLocatePerLibraryCacheDirs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		sweepAfterFixtures(t)
 		if _, err := SweepOrphans(context.Background(), idx, storeA, ""); err != nil {
 			t.Fatal(err)
 		}
@@ -387,6 +388,7 @@ func TestSweepOrphans(t *testing.T) {
 	os.WriteFile(faceOrphan, []byte("x"), 0o644)
 	gone = append(gone, faceOrphan)
 
+	sweepAfterFixtures(t)
 	res, err := SweepOrphans(ctx, idx, store, trashDir)
 	if err != nil {
 		t.Fatal(err)
@@ -725,5 +727,108 @@ func TestCorruptLargerTierFallsBackToSource(t *testing.T) {
 	os.Remove(src)
 	if _, err := store.Path(e); err == nil {
 		t.Fatal("negative control: Path succeeded with neither a source nor a decodable larger tier")
+	}
+}
+
+// TestFreshToleranceOnlyOnCoarseMtimes pins TH-6: a rendition stamped one
+// second off its source is fresh only on a filesystem that cannot store odd
+// seconds (FAT). Elsewhere a source rewritten a second after its rendition was
+// stamped (a sync tool writing twice) must be regenerated.
+func TestFreshToleranceOnlyOnCoarseMtimes(t *testing.T) {
+	store, err := NewThumbStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.coarseMtime {
+		t.Skip("test temp dir is on a coarse-mtime filesystem")
+	}
+	rend := filepath.Join(t.TempDir(), "r.jpg")
+	if err := os.WriteFile(rend, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := time.Unix(1_700_000_000, 0)
+	setMtime(t, rend, src)
+	info, _ := os.Stat(rend)
+	if !store.freshInfo(info, src) {
+		t.Fatal("exact stamp not fresh")
+	}
+	if store.freshInfo(info, src.Add(time.Second)) {
+		t.Error("stamp 1 s older than the source counted as fresh on a fine-grained filesystem")
+	}
+	if store.freshInfo(info, src.Add(-time.Second)) {
+		t.Error("stamp 1 s newer than the source counted as fresh on a fine-grained filesystem")
+	}
+	store.coarseMtime = true
+	if !store.freshInfo(info, src.Add(time.Second)) || !store.freshInfo(info, src.Add(-time.Second)) {
+		t.Error("±1 s stamp not fresh on a coarse-mtime filesystem")
+	}
+	if left, _ := filepath.Glob(filepath.Join(store.dir, ".mtime-probe-*")); len(left) != 0 {
+		t.Errorf("mtime probe left behind: %v", left)
+	}
+}
+
+// sweepAfterFixtures moves SweepOrphans' clock forward for the rest of the
+// test, so the fixture files it just created count as older than the sweep
+// (TH-3 leaves files changed after the sweep started alone).
+func sweepAfterFixtures(t *testing.T) {
+	t.Helper()
+	old := sweepStart
+	sweepStart = func() time.Time { return time.Now().Add(time.Minute) }
+	t.Cleanup(func() { sweepStart = old })
+}
+
+// TestSweepKeepsRenditionsChangedDuringSweep pins TH-3: a rendition renamed
+// (the delete flow moving a file's thumbnails to its trash id) or created
+// after the sweep took its live snapshot is not in that snapshot, but must
+// not be deleted; an orphan that predates the sweep still is.
+func TestSweepKeepsRenditionsChangedDuringSweep(t *testing.T) {
+	cacheDir := t.TempDir()
+	store, err := NewThumbStore(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := loadIndex(t)
+	src := filepath.Join(t.TempDir(), "a.jpg")
+	writeTestJPEG(t, src, color.RGBA{5, 5, 5, 255})
+	indexFile(t, idx, src, scan.TypePhoto)
+
+	put := func(id string) string {
+		p := filepath.Join(cacheDir, ThumbDir, id[:2], id+".jpg")
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte("jpg"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	oldOrphan := put(ThumbIDFor("/gone/old.jpg"))
+	toRename := put(ThumbIDFor("/lib/b.jpg"))
+
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	old := sweepStart
+	sweepStart = func() time.Time { return start.Add(sweepCtimeGrace) }
+	t.Cleanup(func() { sweepStart = old })
+	time.Sleep(50 * time.Millisecond)
+
+	// After the sweep started: b.jpg is trashed, its rendition renamed to the
+	// trash path's id (no trash dir is passed, so that id is not live).
+	renamed := filepath.Join(cacheDir, ThumbDir, ThumbIDFor("/trash/b.jpg")[:2], ThumbIDFor("/trash/b.jpg")+".jpg")
+	os.MkdirAll(filepath.Dir(renamed), 0o755)
+	if err := os.Rename(toRename, renamed); err != nil {
+		t.Fatal(err)
+	}
+	created := put(ThumbIDFor("/lib/new-import.jpg"))
+
+	if _, err := SweepOrphans(context.Background(), idx, store, ""); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(oldOrphan) {
+		t.Error("orphan older than the sweep was kept")
+	}
+	if !fileExists(renamed) {
+		t.Error("rendition renamed after the sweep started was deleted")
+	}
+	if !fileExists(created) {
+		t.Error("rendition created after the sweep started was deleted")
 	}
 }

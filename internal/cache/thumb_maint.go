@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // rendition tiers every library cache may hold, besides ThumbDir. Maintenance
@@ -191,12 +192,19 @@ var ErrNoLiveRows = errors.New("cache: index has no rows; refusing to sweep rend
 //
 // Only "<id>.jpg" names (and "<id>" HLS dirs) are judged; anything else,
 // including in-flight "*.tmp" files, is left to sweepStaleTmp. It reads
-// directory names only, never stats a rendition, and stops early when ctx is
-// cancelled. It refuses to run against an index with no rows: an empty live
+// directory names, stats only the orphan candidates, and stops early when ctx
+// is cancelled. It refuses to run against an index with no rows: an empty live
 // set means a failed or not-yet-run scan, not a library without files.
 // trashDir, when set, is the library's resolved trash directory.
+//
+// The live set is a snapshot, while the delete flow, trash restores, in-app
+// moves and new generations keep renaming and creating renditions during the
+// (possibly seconds-long) listing. A file whose ctime is at or after the
+// sweep's start was renamed or created since the snapshot, so it is left for
+// the next sweep instead of being judged against a stale live set (TH-3).
 func SweepOrphans(ctx context.Context, idx *Index, store *ThumbStore, trashDir string) (SweepResult, error) {
 	var res SweepResult
+	since := sweepStart().Add(-sweepCtimeGrace)
 	live, err := idx.LiveThumbIDs()
 	if err != nil {
 		return res, err
@@ -229,7 +237,7 @@ func SweepOrphans(ctx context.Context, idx *Index, store *ThumbStore, trashDir s
 		return ok
 	}
 	for _, s := range stores {
-		if err := sweepShards(ctx, s.dir, isLive, &res); err != nil {
+		if err := sweepShards(ctx, s.dir, since, isLive, &res); err != nil {
 			return res, err
 		}
 	}
@@ -237,7 +245,7 @@ func SweepOrphans(ctx context.Context, idx *Index, store *ThumbStore, trashDir s
 	// Crops are named by FaceCropKey; crops still named by face id (before
 	// FR-10) match no key and are reclaimed here once.
 	if faces, err := idx.LiveFaceCropKeys(); err == nil {
-		err := sweepShards(ctx, filepath.Join(store.CacheDir(), "faces"), func(name string) bool {
+		err := sweepShards(ctx, filepath.Join(store.CacheDir(), "faces"), since, func(name string) bool {
 			key, ok := strings.CutSuffix(name, ".jpg")
 			if !ok {
 				return true
@@ -272,6 +280,9 @@ func SweepOrphans(ctx context.Context, idx *Index, store *ThumbStore, trashDir s
 					continue
 				}
 				p := filepath.Join(vdir, sh.Name(), d.Name())
+				if changedSince(p, since) {
+					continue
+				}
 				res.Bytes += dirSize(p)
 				if os.RemoveAll(p) == nil {
 					res.Files++
@@ -282,9 +293,30 @@ func SweepOrphans(ctx context.Context, idx *Index, store *ThumbStore, trashDir s
 	return res, nil
 }
 
+// sweepStart is the clock SweepOrphans reads its start time from; tests move
+// it forward so files they just created count as older than the sweep.
+var sweepStart = time.Now
+
+// sweepCtimeGrace widens the "changed since the sweep started" window: the
+// kernel stamps ctimes from a coarse clock that can trail time.Now by a tick.
+const sweepCtimeGrace = time.Second
+
+// changedSince reports whether p's ctime is at or after since, i.e. it was
+// created or renamed after the sweep took its live snapshot (TH-3). A file
+// that can't be stat'ed, or a platform without ctimes, reports false.
+func changedSince(p string, since time.Time) bool {
+	info, err := os.Lstat(p)
+	if err != nil {
+		return false
+	}
+	ct, ok := changeTime(info)
+	return ok && !ct.Before(since)
+}
+
 // sweepShards removes every file directly under root's shard directories
-// (root/<aa>/<name>) for which keep returns false.
-func sweepShards(ctx context.Context, root string, keep func(name string) bool, res *SweepResult) error {
+// (root/<aa>/<name>) for which keep returns false, except files changed
+// since `since` (see changedSince).
+func sweepShards(ctx context.Context, root string, since time.Time, keep func(name string) bool, res *SweepResult) error {
 	shards, err := os.ReadDir(root)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -309,10 +341,14 @@ func sweepShards(ctx context.Context, root string, keep func(name string) bool, 
 				continue
 			}
 			p := filepath.Join(dir, f.Name())
-			var size int64
-			if info, err := f.Info(); err == nil {
-				size = info.Size()
+			info, err := os.Lstat(p)
+			if err != nil {
+				continue // already gone
 			}
+			if ct, ok := changeTime(info); ok && !ct.Before(since) {
+				continue // renamed or created after the live snapshot
+			}
+			size := info.Size()
 			if os.Remove(p) == nil {
 				res.Files++
 				res.Bytes += size

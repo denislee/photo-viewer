@@ -90,7 +90,7 @@ func (c *Controller) DrainDeletions(timeout time.Duration) bool {
 // aborting the batch. Never mutates widget state directly — the single recount
 // request at the end repaints via the Controller's refresh path.
 func (c *Controller) restoreBatch(paths []string) {
-	results, restored, renamed := collectRestores(paths, c.store)
+	results, restored, renamed, favorites := collectRestores(paths, c.store)
 	for orig, dst := range renamed {
 		if err := c.index.MoveTags(orig, dst); err != nil {
 			log.Printf("trash: move face tags %s: %v", orig, err)
@@ -98,6 +98,13 @@ func (c *Controller) restoreBatch(paths []string) {
 	}
 	if len(results) > 0 {
 		c.index.ReconcileBatchChanged(results)
+		// The delete dropped the row and its favorite flag with it; the
+		// sidecar kept it (UC-4).
+		for _, p := range favorites {
+			if err := c.index.SetFavorite(p, true); err != nil {
+				log.Printf("trash: restore favorite %s: %v", p, err)
+			}
+		}
 		// The restored files lost their face rows on delete; their durable
 		// tags re-attach when the pass re-detects them.
 		if c.facesRunning() {
@@ -120,16 +127,20 @@ func (c *Controller) restoreBatch(paths []string) {
 //
 // renamed maps original path → restored path for files that came back under
 // a new name ("x (restored 1).jpg"), so their face tags can be re-keyed.
-func collectRestores(paths []string, store *cache.ThumbStore) (results []scan.Result, restored int, renamed map[string]string) {
+// favorites lists the restored paths whose sidecar recorded a favorite.
+func collectRestores(paths []string, store *cache.ThumbStore) (results []scan.Result, restored int, renamed map[string]string, favorites []string) {
 	results = make([]scan.Result, 0, len(paths))
 	for _, p := range paths {
-		orig, _ := cache.TrashOriginalPath(p)
+		orig, fav, _ := cache.TrashItemInfo(p)
 		dst, err := cache.RestoreFromTrash(p, store)
 		if err != nil {
 			log.Printf("trash: restore failed for %s: %v", p, err)
 			continue
 		}
 		restored++
+		if fav {
+			favorites = append(favorites, dst)
+		}
 		if orig != "" && orig != dst {
 			if renamed == nil {
 				renamed = map[string]string{}
@@ -147,7 +158,7 @@ func collectRestores(paths []string, store *cache.ThumbStore) (results []scan.Re
 			ModTime: info.ModTime(),
 		})
 	}
-	return results, restored, renamed
+	return results, restored, renamed, favorites
 }
 
 // patchLocalDeletion is the in-memory mirror of "these paths went away" —
@@ -265,7 +276,7 @@ func (c *Controller) deleteBatch(paths []string, recount, keepOnFail bool) {
 	if c.trashDir != "" {
 		failed = nil
 		for _, p := range paths {
-			dst, err := cache.MoveToTrash(p, c.trashDir)
+			dst, err := cache.MoveToTrashFavorite(p, c.trashDir, c.index.IsFavorite(p))
 			if err == nil {
 				if c.store != nil {
 					_ = c.store.Rename(cache.ThumbIDFor(p), cache.ThumbIDFor(dst))
@@ -308,12 +319,19 @@ func (c *Controller) deleteBatch(paths []string, recount, keepOnFail bool) {
 			log.Printf("delete: remove failed for %s: %v", p, rmErr)
 		}
 	}
-	if err := c.index.RemoveEntries(gone); err != nil {
+	// Through the face pipeline: the delete takes the faces out of their
+	// clusters' centroids, which its in-memory cache must not miss (FP-3),
+	// and its freshness mirror must forget the paths (FP-4).
+	if err := c.facePipe().RemoveEntries(c.index, gone); err != nil {
 		log.Printf("delete: index cleanup failed for %d path(s): %v", len(gone), err)
 		recount = true
 	}
 	if recount {
 		c.scheduleRefreshRecount(c.activeDir())
+	} else if len(gone) > 0 {
+		// The local patch decremented the path keys and Favorites only; the
+		// Cameras and Years rows count the same files (UC-6).
+		c.refreshGroupCounts(true, true)
 	}
 }
 
@@ -344,6 +362,13 @@ func (c *Controller) resolveDuplicates(sets []DupResolution) {
 	c.faces.ops.Lock()
 	for _, r := range sets {
 		if r.Keep == "" || len(r.Drop) == 0 {
+			continue
+		}
+		// The set may come from a stale result (the Duplicates view reuses a
+		// finished pass, UV-1): never trash the copies when the one to keep
+		// is no longer there, or every copy of the file would go.
+		if _, err := os.Stat(r.Keep); err != nil {
+			log.Printf("duplicates: keep %s: %v (copies left in place)", r.Keep, err)
 			continue
 		}
 		err := c.mutate(func(idx *cache.Index) error { return idx.MergeDuplicateInto(r.Keep, r.Drop) })
@@ -429,6 +454,53 @@ func (c *Controller) swapCountsLocked(fn func(next map[string]int)) {
 	fn(next)
 	c.dirCounts = next
 	c.dirCountsVer++
+}
+
+// refreshGroupCounts re-queries the sidebar's Cameras (cameras) and/or Years
+// (years) group counts and patches just those keys into the published
+// dirCounts, dropping groups that emptied. It is the cheap alternative to a
+// full refresh for callers that only moved those counts: a delete (the local
+// patch only reaches path keys, UC-6) and each camera-backfill page (UC-8).
+// A refresh racing it recomputes the same values from the index.
+func (c *Controller) refreshGroupCounts(cameras, years bool) {
+	c.mu.Lock()
+	filter, showRAW := c.mediaFilter, c.showRAW
+	c.mu.Unlock()
+	var cams []cache.CameraCount
+	if cameras {
+		var err error
+		if cams, err = c.index.CameraCounts(filter, showRAW); err != nil {
+			log.Printf("camera counts: %v", err)
+			cameras = false
+		}
+	}
+	var ys []cache.YearStat
+	if years {
+		ys = c.index.Years(filter, showRAW)
+	}
+	if !cameras && !years {
+		return
+	}
+	c.mu.Lock()
+	if c.mediaFilter == filter && c.showRAW == showRAW {
+		c.swapCountsLocked(func(next map[string]int) {
+			for k := range next {
+				if (cameras && isCameraDir(k)) || (years && isLibraryYearDir(k)) {
+					delete(next, k)
+				}
+			}
+			for _, cc := range cams {
+				next[CameraDir(cc.Model)] = cc.Count
+			}
+			for _, y := range ys {
+				next[LibraryYearDir(y.Year)] = y.Count
+			}
+		})
+	}
+	c.mu.Unlock()
+	if c.invalidate != nil {
+		c.invalidate()
+	}
 }
 
 // bumpTrashCount adjusts the cached trash count by delta. Seeds the count

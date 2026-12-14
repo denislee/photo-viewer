@@ -389,7 +389,6 @@ func (g *Grid) Layout(gtx layout.Context, th *Theme, entries []cache.Entry, ctrl
 	}
 
 	thumbs := ctrl.Thumbs()
-	thumbs.BeginFrame()
 	cellPx := gtx.Dp(g.cellSize)
 	gapPx := gtx.Dp(cellGapDp)
 	// The scrollbar occupies a strip on the right edge (material.Occupy), so

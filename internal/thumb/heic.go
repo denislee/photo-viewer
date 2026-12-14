@@ -14,13 +14,24 @@ import (
 	"github.com/dns/photo-viewer/internal/tools"
 )
 
-// ffmpegNoHEIC latches true the first time ffmpeg fails to open a HEIC that the
-// heif-convert fallback then decodes fine — strong evidence this ffmpeg build
-// simply lacks a HEIC/HEVC decoder (a corrupt file would have failed the
-// fallback too). Once set, HEIC() skips the ffmpeg attempt so a HEIC-heavy
-// library doesn't pay one doomed fork per file forever. One-way; a process
-// restart re-probes.
+// ffmpegNoHEIC latches true once ffmpeg has failed ffmpegNoHEICAfter HEICs in a
+// row that the heif-convert fallback then decoded fine, with no ffmpeg success
+// in between — strong evidence this ffmpeg build simply lacks a HEIC/HEVC
+// decoder (a corrupt file would have failed the fallback too). Once set,
+// HEIC() skips the ffmpeg attempt so a HEIC-heavy library doesn't pay one
+// doomed fork per file forever. One-way; a process restart re-probes.
+//
+// A single such failure is not enough (TH-7): one overlay/alpha or slightly
+// damaged HEIF that only heif-convert reads used to switch every later HEIC
+// to the several-times-slower full-resolution heif-convert path.
 var ffmpegNoHEIC atomic.Bool
+
+// ffmpegHEICMisses counts the consecutive ffmpeg-failed / fallback-decoded
+// HEICs since the last ffmpeg success (see ffmpegNoHEIC).
+var ffmpegHEICMisses atomic.Int32
+
+// ffmpegNoHEICAfter is how many consecutive misses latch ffmpegNoHEIC.
+const ffmpegNoHEICAfter = 3
 
 // HEIC converts a HEIC/HEIF file to JPEG and resamples it.
 //
@@ -37,6 +48,7 @@ func HEIC(ctx context.Context, src, dst string, size int) error {
 		if haveFfmpeg() {
 			ffmpegTried = true
 			if err := heicViaFfmpeg(ctx, src, dst, size); err == nil {
+				ffmpegHEICMisses.Store(0)
 				return nil
 			}
 			// fall through — ffmpeg either lacks HEIC or refused this file.
@@ -52,9 +64,10 @@ func HEIC(ctx context.Context, src, dst string, size int) error {
 	if lastErr != nil {
 		return lastErr
 	}
-	// The fallback decoded a file ffmpeg had just refused: latch that ffmpeg
-	// can't do HEIC so future files skip the wasted fork (see ffmpegNoHEIC).
-	if ffmpegTried {
+	// The fallback decoded a file ffmpeg had just refused: after enough of
+	// those in a row, latch that ffmpeg can't do HEIC so future files skip the
+	// wasted fork (see ffmpegNoHEIC).
+	if ffmpegTried && ffmpegHEICMisses.Add(1) >= ffmpegNoHEICAfter {
 		ffmpegNoHEIC.Store(true)
 	}
 	// jpg is a freshly written JPEG of unknown size. Skip the os.Stat /

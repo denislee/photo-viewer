@@ -68,7 +68,7 @@ func TestRenditionRequestStopsOnDisconnect(t *testing.T) {
 	gone, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, route := range []string{"/thumb/", "/display/"} {
-		req := httptest.NewRequest("GET", route+id, nil).WithContext(gone)
+		req := httptest.NewRequest("GET", "http://127.0.0.1"+route+id, nil).WithContext(gone)
 		h.ServeHTTP(httptest.NewRecorder(), req)
 	}
 	if store.Has(e) {
@@ -80,7 +80,7 @@ func TestRenditionRequestStopsOnDisconnect(t *testing.T) {
 
 	for _, route := range []string{"/thumb/", "/display/"} {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("GET", route+id, nil))
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1"+route+id, nil))
 		if rec.Code != http.StatusOK {
 			t.Errorf("live %s request: status %d", route, rec.Code)
 		}

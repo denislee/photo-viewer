@@ -30,7 +30,11 @@ type viewerFaces struct {
 	openPerson func(id int64)
 
 	Show bool
-	sel  int // selected box, -1 none
+	// sel is the selected box (-1 none) and selPath the photo it belongs to.
+	// Both are UI-goroutine only (UR-2): the load goroutine never touches
+	// them, and a selection only counts while its photo is the one shown.
+	sel     int
+	selPath string
 
 	mu      sync.Mutex
 	path    string
@@ -68,9 +72,6 @@ func (vf *viewerFaces) forPath(path string) []cache.FaceInfo {
 				}
 			}
 			vf.mu.Lock()
-			if vf.path != path {
-				vf.sel = -1
-			}
 			vf.path, vf.ver, vf.faces, vf.people, vf.loading = path, ver, fs, ppl, false
 			vf.mu.Unlock()
 			if vf.ctrl.invalidate != nil {
@@ -160,26 +161,38 @@ func (vf *viewerFaces) draw(gtx layout.Context, th *Theme, path string, img f32R
 		g := gtx
 		g.Constraints = layout.Exact(r.Size())
 		if vf.clicks[k].Clicked(g) {
-			vf.sel = k
-			vf.openPicker()
+			vf.sel, vf.selPath = k, path
+			vf.openPicker(path)
 		}
 		vf.clicks[k].Layout(g, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{Size: gtx.Constraints.Min} })
 		st.Pop()
 	}
 }
 
-// selected returns the selected face, if any.
-func (vf *viewerFaces) selected() (cache.FaceInfo, bool) {
+// selected returns the selected face of path, if any: a selection made on
+// another photo (or before the faces of path loaded) is none.
+func (vf *viewerFaces) selected(path string) (cache.FaceInfo, bool) {
+	if vf.sel < 0 || vf.selPath != path {
+		return cache.FaceInfo{}, false
+	}
 	vf.mu.Lock()
 	defer vf.mu.Unlock()
-	if vf.sel < 0 || vf.sel >= len(vf.faces) {
+	if vf.path != path || vf.sel >= len(vf.faces) {
 		return cache.FaceInfo{}, false
 	}
 	return vf.faces[vf.sel], true
 }
 
-func (vf *viewerFaces) openPicker() {
-	f, ok := vf.selected()
+// clearSelection drops the selected box. The viewer calls it on every
+// navigation (UR-2).
+func (vf *viewerFaces) clearSelection() {
+	if vf != nil {
+		vf.sel, vf.selPath = -1, ""
+	}
+}
+
+func (vf *viewerFaces) openPicker(path string) {
+	f, ok := vf.selected(path)
 	if !ok {
 		return
 	}
@@ -202,7 +215,7 @@ func (vf *viewerFaces) handleKey(ke key.Event, path string) bool {
 	case "P":
 		vf.Show = !vf.Show
 		if !vf.Show {
-			vf.sel = -1
+			vf.clearSelection()
 		}
 		return true
 	case "T":
@@ -212,27 +225,32 @@ func (vf *viewerFaces) handleKey(ke key.Event, path string) bool {
 			return true
 		}
 		vf.Show = true
-		vf.sel = (vf.sel + 1) % len(faces)
+		if vf.selPath != path {
+			vf.sel = -1
+		}
+		vf.sel, vf.selPath = (vf.sel+1)%len(faces), path
 		return true
 	}
 	if vf.sel < 0 {
 		return false
 	}
-	f, ok := vf.selected()
+	f, ok := vf.selected(path)
 	if !ok {
-		vf.sel = -1
+		// A selection left over from another photo: drop it and let the key
+		// do what it does without one (UR-2).
+		vf.clearSelection()
 		return false
 	}
 	switch ke.Name {
 	case key.NameEscape:
-		vf.sel = -1
+		vf.clearSelection()
 	case key.NameReturn, key.NameEnter:
-		vf.openPicker()
+		vf.openPicker(path)
 	case "Y":
 		if f.PersonID.Valid {
 			vf.ctrl.Retag([]int64{f.ID}, cache.VerdictConfirmed, f.PersonID.Int64, "Confirmed "+f.PersonName)
 		} else {
-			vf.openPicker()
+			vf.openPicker(path)
 		}
 	case "N":
 		if f.PersonID.Valid {

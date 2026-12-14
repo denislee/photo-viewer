@@ -91,6 +91,10 @@ func MoveUniqueDeferredSum(ctx context.Context, src, dir, base string) (dst stri
 // from its source.
 var ErrCopyMismatch = errors.New("copy does not match the bytes read from its source")
 
+// verifyCopy is VerifyCopy, a seam so tests can simulate a copy corrupted on
+// its way to disk.
+var verifyCopy = VerifyCopy
+
 // VerifyCopy re-reads path from disk and checks its SHA-256 against sum.
 func VerifyCopy(path string, sum []byte) error {
 	_ = DropCache(path)

@@ -3,6 +3,7 @@ package webserver
 import (
 	"fmt"
 	"html"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -435,18 +436,29 @@ func viewHref(id, ctxQ string) string {
 }
 
 // pageNumber parses a 1-based "?p=" parameter, defaulting to 1 for empty
-// or invalid input. Negative or zero pages collapse to 1.
+// or invalid input. Negative or zero pages collapse to 1, and a huge page is
+// capped at maxPage so (page-1)*pageSize and the offset arithmetic after it
+// can never overflow into a negative slice bound (WS-2).
 func pageNumber(s string) int {
 	n, err := strconv.Atoi(s)
 	if err != nil || n < 1 {
 		return 1
 	}
-	return n
+	return min(n, maxPage)
 }
+
+// maxPage is the largest page pageNumber returns: far past any real listing,
+// and small enough that (maxPage-1)*pageSize+pageSize fits in an int.
+const maxPage = math.MaxInt/pageSize - 1
 
 // pageSlice returns page (1-based, pageSize per page) of all, clamping an
 // out-of-range page to an empty slice, and whether more items follow (W4-08).
 func pageSlice[T any](all []T, page int) ([]T, bool) {
+	// Compare page counts instead of multiplying first, so no page number
+	// can overflow the offset (WS-2).
+	if page < 1 || page-1 >= (len(all)+pageSize-1)/pageSize {
+		return all[len(all):], false
+	}
 	offset := min((page-1)*pageSize, len(all))
 	end := min(offset+pageSize, len(all))
 	return all[offset:end], end < len(all)

@@ -1,7 +1,9 @@
 package scan
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -12,6 +14,8 @@ import (
 
 	"github.com/rwcarlsen/goexif/exif"
 	"github.com/rwcarlsen/goexif/tiff"
+
+	"github.com/dns/photo-viewer/internal/tools"
 )
 
 // MediaInfo holds extended metadata for a file.
@@ -26,32 +30,53 @@ type MediaInfo struct {
 }
 
 // dateLayouts are the timestamp formats exiftool emits for creation-date tags:
-// naive local time and the two zoned variants. Shared by every date reader.
+// naive local time and the zoned form. "Z07:00" accepts both a numeric offset
+// and a bare "Z" (UTC, how exiftool prints XMP dates); a literal "Z" in the
+// layout would have read "…22:00:00Z" as 22:00 local time (SM-3). Shared by
+// every date reader.
 var dateLayouts = []string{
 	"2006:01:02 15:04:05",
-	"2006:01:02 15:04:05-07:00",
-	"2006:01:02 15:04:05Z",
+	"2006:01:02 15:04:05Z07:00",
 }
 
 // metaExiftool and openExifFile are seams so tests can prove a successful
-// exiftool read never opens the file for the goexif fallback, and can stub the
-// metadata write without a real exiftool; production never reassigns them.
+// exiftool read never opens the file for the goexif fallback; production never
+// reassigns them. Writes go through metaWriteExiftool instead.
 var metaExiftool = RunExiftool
 var openExifFile = os.Open
 
 // parseExifDate parses one exiftool creation-date value in any of the
-// dateLayouts. Shared by GetMediaInfo and readMetadataDate.
+// dateLayouts. Shared by GetMediaInfo and readMetadataDate. The result is
+// always in time.Local, so its calendar day is the same whether a caller
+// formats it directly (import) or round-trips it through the index's unix
+// seconds (ProbedMediaDate reconstructs in time.Local).
 //
 // A naive value (no offset) is a camera wall clock, so it is parsed in
 // time.Local: that makes it the same kind of instant as a file's mtime, which
 // GetOldestMediaDate compares it with (IMP-01: parsing it as UTC made every
 // file look hours "newer" than its mtime in UTC+ zones). Format still prints
 // the same wall clock, so the YYYY-MM-DD folder a date maps to is unchanged.
-// Zoned values keep their own offset.
+//
+// A value with a numeric offset names the zone it was recorded in, so its wall
+// clock there is the capture-local time, the same clock a naive EXIF date
+// records: it is kept as that wall clock in time.Local, so a phone video's
+// CreationDate (+09:00) files on the same day as the photos shot with it
+// (SM-2). QuickTime dates read with QuickTimeUTC carry this machine's own
+// offset, so for them that is the same instant. A bare "Z" only says UTC, not
+// where the file was made, so it stays that instant, shown in time.Local (SM-3).
 func parseExifDate(s string) (time.Time, bool) {
 	for _, layout := range dateLayouts {
-		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+		t, err := time.ParseInLocation(layout, s, time.Local)
+		if err != nil {
+			continue
+		}
+		switch {
+		case layout == dateLayouts[0]:
 			return t, true
+		case strings.HasSuffix(s, "Z"):
+			return t.In(time.Local), true
+		default:
+			return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.Local), true
 		}
 	}
 	return time.Time{}, false
@@ -99,8 +124,8 @@ func GetMediaInfo(path string) MediaInfo {
 	// and must not be switched — don't "fix" it to match this.)
 	out, exifErr := metaExiftool(withQuickTimeUTC("-j",
 		"-Model", "-LensModel",
-		"-CreateDate", "-DateTimeOriginal", "-MediaCreateDate",
-		"-EXIF:ModifyDate",
+		"-DateTimeOriginal", "-Keys:CreationDate", "-QuickTime:CreationDate",
+		"-CreateDate", "-MediaCreateDate", "-EXIF:ModifyDate",
 		"-FNumber", "-ExposureTime", "-ISO", "-FocalLength",
 		path)...)
 	if exifErr == nil {
@@ -117,7 +142,7 @@ func GetMediaInfo(path string) MediaInfo {
 			}
 			info.ISO = exifJSONString(rec, "ISO")
 			info.FocalLength = exifJSONString(rec, "FocalLength")
-			for _, tag := range []string{"CreateDate", "DateTimeOriginal", "MediaCreateDate", "ModifyDate"} {
+			for _, tag := range dateTagPriority {
 				v := exifJSONString(rec, tag)
 				if v == "" {
 					continue
@@ -263,21 +288,61 @@ func GetOldestMediaDate(path string) (oldest time.Time, metaDate time.Time, mtim
 // SetMediaDate writes the given time into the file's EXIF/QuickTime
 // creation tags via exiftool. It also updates the filesystem mtime so the
 // two stay in sync. Returns an error if exiftool is missing or the write
-// fails.
+// fails. It is SetMediaDateCtx without a caller context.
 func SetMediaDate(path string, t time.Time) error {
+	return SetMediaDateCtx(context.Background(), path, t)
+}
+
+// exiftoolWriteBase and exiftoolWriteRate size a metadata write's timeout
+// (exiftoolWriteTimeout). Vars only so tests can shrink them.
+var (
+	exiftoolWriteBase = 2 * time.Minute
+	// exiftoolWriteRate is the slowest throughput a write is allowed: exiftool
+	// rewrites the whole file (read + write) into <file>_exiftool_tmp, so a
+	// 3 GB MOV on a USB 2 card needs minutes, not seconds.
+	exiftoolWriteRate int64 = 5 << 20 // bytes per second
+)
+
+// exiftoolWriteTimeout is how long a metadata write of a size-byte file may run.
+func exiftoolWriteTimeout(size int64) time.Duration {
+	return exiftoolWriteBase + time.Duration(size/exiftoolWriteRate)*time.Second
+}
+
+// metaWriteExiftool runs one exiftool metadata write. A seam so tests can stub
+// the write; production execs exiftool directly (never the daemon, SM-1).
+var metaWriteExiftool = func(ctx context.Context, args ...string) ([]byte, error) {
+	if !haveExiftool() {
+		return nil, errors.New("exiftool not installed")
+	}
+	return tools.Run(ctx, nil, "exiftool", args...)
+}
+
+// exiftoolTempSuffix is what exiftool appends to a file it rewrites in place
+// (-overwrite_original writes <file>_exiftool_tmp, then renames it over).
+const exiftoolTempSuffix = "_exiftool_tmp"
+
+// SetMediaDateCtx is SetMediaDate under ctx: cancelling ctx kills the write.
+//
+// The write never rides the pooled -stay_open daemon (SM-1). A rewrite costs
+// time proportional to the file — a multi-GB video takes far longer than the
+// daemon's 15 s read timeout, whose kill left a GB-sized <file>_exiftool_tmp
+// behind and made every retry fail with "Temporary file already exists". It
+// runs one exiftool per file with a size-scaled timeout instead, and a stale
+// temp file from an earlier killed write is removed before and after it.
+func SetMediaDateCtx(ctx context.Context, path string, t time.Time) error {
 	stamp := t.Format("2006:01:02 15:04:05")
-	// Route the write through the pooled -stay_open daemon (RunExiftool) rather
-	// than a fresh exec per file (S-14): a "fix dates" pass over hundreds of
-	// files otherwise pays exiftool's ~50–150 ms fork+Perl startup each time,
-	// while every metadata READ already rides the daemon. Writes are safe on the
-	// daemon protocol — the update summary is plain text on stdout (only "-b"
-	// binary reads are excluded). RunExiftool applies the argsUnsafeForDaemon
-	// gate, so a path carrying a newline (which would corrupt the newline-framed
-	// argfile stream) transparently falls back to a one-shot exec; it also
-	// short-circuits to one-shot when the daemon spawn is backing off. It goes
-	// through the metaExiftool seam (RunExiftool in production) so tests can
-	// stub the write.
-	out, err := metaExiftool(withQuickTimeUTC(
+	var size int64
+	if fi, err := os.Stat(path); err == nil {
+		size = fi.Size()
+	}
+	tmp := path + exiftoolTempSuffix
+	// A temp file left by a write that was killed mid-way (crash, timeout)
+	// makes exiftool refuse to write at all. Only exiftool creates this name,
+	// so it is safe to drop.
+	_ = os.Remove(tmp)
+	ctx, cancel := context.WithTimeout(ctx, exiftoolWriteTimeout(size))
+	defer cancel()
+	out, err := metaWriteExiftool(ctx, withQuickTimeUTC(
 		"-overwrite_original",
 		"-P",
 		"-DateTimeOriginal="+stamp,
@@ -289,18 +354,14 @@ func SetMediaDate(path string, t time.Time) error {
 		"-TrackModifyDate="+stamp,
 		path)...)
 	if err != nil {
-		// RunExiftool already reports why: a one-shot failure folds exiftool's
-		// first stderr line into the error (tools.Run), and a missing tool
-		// arrives as "exiftool not installed". The returned stdout is empty on
-		// error, so it must not be folded into the message.
+		// A killed write (timeout or cancel) can leave a partial temp file.
+		_ = os.Remove(tmp)
+		// tools.Run already reports why, folding exiftool's first stderr line
+		// into the error; a missing tool arrives as "exiftool not installed".
 		return err
 	}
-	// The daemon reports write success/failure only through its stdout summary:
-	// the "{ready}" sentinel that frames the response fires whether the write
-	// succeeded or not, and exiftool's human-readable "Error:" line goes to the
-	// daemon's discarded stderr. Detect a failed write from the stdout summary
-	// (this is what catches the daemon path — the one-shot path already failed
-	// the err check above).
+	// exiftool exits 0 with "0 image files updated" in some no-op cases;
+	// require the stdout summary to acknowledge the update.
 	if exiftoolWriteFailed(out) {
 		return fmt.Errorf("exiftool: write failed: %s", strings.TrimSpace(string(out)))
 	}
@@ -319,16 +380,46 @@ func exiftoolWriteFailed(out []byte) bool {
 	return strings.Contains(s, "weren't updated") || !strings.Contains(s, "files updated")
 }
 
+// dateTagPriority is the order date tags win in (GetMediaInfo's JSON read;
+// readMetadataDate requests dateTagArgs, the same order, because exiftool's
+// values-only output follows the command line). DateTimeOriginal comes first:
+// a photo's CreateDate is the digitized time, i.e. the scan date of a scanned
+// print (SM-4). A video's QuickTime CreationDate (Keys or UserData) carries the
+// capture zone's offset, while QuickTime CreateDate is UTC that QuickTimeUTC
+// converts to this machine's zone, so a clip shot abroad would land on another
+// day than the photos shot with it (SM-2). ModifyDate is the last resort,
+// mirroring goexif's DateTime fallback to IFD0 DateTime.
+var dateTagPriority = []string{"DateTimeOriginal", "CreationDate", "CreateDate", "MediaCreateDate", "ModifyDate"}
+
+// dateTagArgs requests dateTagPriority's tags, in that order.
+var dateTagArgs = []string{
+	"-DateTimeOriginal", "-Keys:CreationDate", "-QuickTime:CreationDate",
+	"-CreateDate", "-MediaCreateDate", "-EXIF:ModifyDate",
+}
+
 // readMetadataDate is the shared implementation used by GetMediaDate and
 // GetOldestMediaDate. It returns the metadata creation date (if any) and a
 // flag indicating whether one was found.
 func readMetadataDate(path string) (time.Time, bool) {
+	t, ok, _ := probeMetadataDate(path)
+	return t, ok
+}
+
+// probeMetadataDate is readMetadataDate plus whether the read itself worked:
+// err is non-nil when the file could not be read or exiftool failed and the
+// goexif fallback found no date either, so "no date" is not an answer worth
+// caching (IM-3).
+func probeMetadataDate(path string) (time.Time, bool, error) {
+	// exiftool's -stay_open daemon reports a file it could not open only on
+	// its discarded stderr, which reads as "no date tag" (SM-6), so check the
+	// file is readable first.
+	if err := checkReadable(path); err != nil {
+		return time.Time{}, false, err
+	}
 	// No exec.LookPath guard: RunExiftool errors out cleanly when exiftool is
 	// absent, so the err != nil path below skips straight to the goexif
-	// fallback (S-06), which only runs when exiftool errored. -EXIF:ModifyDate
-	// is requested last so it only wins when no capture date exists — it mirrors
-	// goexif's DateTime fallback to IFD0 DateTime.
-	out, err := metaExiftool(withQuickTimeUTC("-s", "-S", "-CreateDate", "-DateTimeOriginal", "-MediaCreateDate", "-EXIF:ModifyDate", path)...)
+	// fallback (S-06), which only runs when exiftool errored.
+	out, err := metaExiftool(withQuickTimeUTC(append(append([]string{"-s", "-S"}, dateTagArgs...), path)...)...)
 	if err == nil {
 		lines := strings.SplitSeq(strings.TrimSpace(string(out)), "\n")
 		for line := range lines {
@@ -337,20 +428,33 @@ func readMetadataDate(path string) (time.Time, bool) {
 				continue
 			}
 			if t, ok := parseExifDate(line); ok {
-				return t, true
+				return t, true, nil
 			}
 		}
-		return time.Time{}, false
+		return time.Time{}, false, nil
 	}
-	if f, err := openExifFile(path); err == nil {
+	if f, ferr := openExifFile(path); ferr == nil {
 		defer f.Close()
-		if x, err := decodeExifLimited(f); err == nil {
-			if tm, err := x.DateTime(); err == nil {
-				return tm, true
+		if x, xerr := decodeExifLimited(f); xerr == nil {
+			if tm, terr := x.DateTime(); terr == nil {
+				return tm, true, nil
 			}
 		}
 	}
-	return time.Time{}, false
+	return time.Time{}, false, err
+}
+
+// checkReadable reports why path cannot be opened for reading, or nil. The
+// -stay_open exiftool daemon answers an unreadable file with an empty,
+// successful response (its error goes to the discarded stderr), so callers that
+// cache "no tag" check this first (SM-6). It is deliberately not the
+// openExifFile seam: that one counts goexif decodes.
+func checkReadable(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // GetCameraModel returns the camera model the file's metadata names (EXIF or
@@ -360,6 +464,12 @@ func readMetadataDate(path string) (time.Time, bool) {
 // recording "no camera". Like readMetadataDate it reads the values-only short
 // format: -Model is one tag, so the first line is the value.
 func GetCameraModel(path string) (model string, ok bool) {
+	// The -stay_open daemon reports a file it could not open (missing,
+	// permission denied) only on its discarded stderr, which would read as
+	// "no camera" and be cached for good (SM-6): check it opens first.
+	if checkReadable(path) != nil {
+		return "", false
+	}
 	out, err := metaExiftool("-s", "-S", "-Model", path)
 	if err == nil {
 		first, _, _ := strings.Cut(string(out), "\n")
@@ -386,15 +496,33 @@ func GetCameraModel(path string) (model string, ok bool) {
 // metadata date is found, falls back to the file's modification time and
 // finally the current time.
 func GetMediaDate(path string) time.Time {
-	if t, ok := readMetadataDate(path); ok {
-		return t
+	t, _, _ := ProbeMediaDate(path)
+	return t
+}
+
+// ProbeMediaDate is GetMediaDate that says where its answer came from. t is
+// what GetMediaDate returns; found reports a metadata date (false: t is the
+// file's mtime, or the current time when even the stat failed); err is
+// non-nil when the metadata could not be read at all — the file is unreadable,
+// or exiftool failed (absent, timed out) and goexif found nothing — so the
+// caller must not cache t as the file's capture date: once exiftool works the
+// file may well have one (IM-3). err is nil when the read worked and the file
+// simply names no date.
+func ProbeMediaDate(path string) (t time.Time, found bool, err error) {
+	t, found, err = probeMetadataDate(path)
+	if found {
+		return t, true, nil
 	}
 	// Fallback 1: File modification time.
-	if fi, err := os.Stat(path); err == nil {
-		return fi.ModTime()
+	fi, serr := os.Stat(path)
+	if serr != nil {
+		// Fallback 2: current time.
+		if err == nil {
+			err = serr
+		}
+		return time.Now(), false, err
 	}
-	// Fallback 2: current time.
-	return time.Now()
+	return fi.ModTime(), false, err
 }
 
 // SameDateFolder reports whether path already sits in the folder for date. It

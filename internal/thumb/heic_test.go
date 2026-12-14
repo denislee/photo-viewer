@@ -2,7 +2,9 @@ package thumb
 
 import (
 	"context"
+	"image/color"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -92,5 +94,65 @@ func TestHEICToJPEGKeepsFfmpegReason(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %q", err, want)
 		}
+	}
+}
+
+// TestHEICLatchNeedsConsecutiveFfmpegMisses pins TH-7: one HEIC that ffmpeg
+// can't decode but heif-convert can (an overlay/alpha or damaged HEIF) must
+// not switch the ffmpeg path off for the session; only ffmpegNoHEICAfter such
+// misses in a row, with no ffmpeg success in between, latch ffmpegNoHEIC.
+func TestHEICLatchNeedsConsecutiveFfmpegMisses(t *testing.T) {
+	oldFfmpeg, oldHeifConvert := haveFfmpeg, haveHeifConvert
+	haveFfmpeg = func() bool { return true }
+	haveHeifConvert = func() bool { return true }
+	t.Cleanup(func() { haveFfmpeg, haveHeifConvert = oldFfmpeg, oldHeifConvert })
+	oldNoHEIC, oldMisses := ffmpegNoHEIC.Load(), ffmpegHEICMisses.Load()
+	ffmpegNoHEIC.Store(false)
+	ffmpegHEICMisses.Store(0)
+	t.Cleanup(func() { ffmpegNoHEIC.Store(oldNoHEIC); ffmpegHEICMisses.Store(oldMisses) })
+
+	dir := t.TempDir()
+	jpg := filepath.Join(dir, "decoded.jpg")
+	writeJPEG(t, jpg, color.RGBA{9, 9, 9, 255})
+	cpPath, err := exec.LookPath("cp")
+	if err != nil {
+		t.Skip("cp not found")
+	}
+	// ffmpeg refuses files named bad*.heic and "decodes" the others by copying
+	// the fixture JPEG to its last argument; heif-convert always succeeds.
+	ff := "#!/bin/sh\ncase \"$*\" in *bad*) exit 1;; esac\nfor a; do last=$a; done\n" + cpPath + " \"$PV_FIXTURE_JPG\" \"$last\"\n"
+	hc := "#!/bin/sh\nfor a; do last=$a; done\n" + cpPath + " \"$PV_FIXTURE_JPG\" \"$last\"\n"
+	for name, script := range map[string]string{"ffmpeg": ff, "heif-convert": hc} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PV_FIXTURE_JPG", jpg)
+	t.Setenv("PATH", dir)
+
+	run := func(name string) {
+		t.Helper()
+		src := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(src, []byte("heic"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := HEIC(context.Background(), src, filepath.Join(t.TempDir(), "out.jpg"), 32); err != nil {
+			t.Fatalf("HEIC(%s): %v", name, err)
+		}
+	}
+	run("bad1.heic")
+	if ffmpegNoHEIC.Load() {
+		t.Fatal("one ffmpeg miss latched ffmpegNoHEIC")
+	}
+	run("good.heic") // an ffmpeg success resets the run of misses
+	for i := 1; i < ffmpegNoHEICAfter; i++ {
+		run("bad-again.heic")
+	}
+	if ffmpegNoHEIC.Load() {
+		t.Fatal("misses separated by an ffmpeg success latched ffmpegNoHEIC")
+	}
+	run("bad-last.heic")
+	if !ffmpegNoHEIC.Load() {
+		t.Fatalf("%d consecutive misses did not latch ffmpegNoHEIC", ffmpegNoHEICAfter)
 	}
 }

@@ -18,13 +18,15 @@ import (
 //
 // A plain rename can't cross filesystems (EXDEV) — an SD card or a separate
 // library disk is the common case — so only then does it fall back to a
-// crash-safe copy (CopyUnique) that claims its name the same no-replace way,
-// fsyncs dir so the new entry is durable, and only then removes src. Every other
-// rename error (permission denied, disk full, …) is returned as is instead of
-// being masked by a silent copy. Cancelling ctx aborts the copy and leaves src
-// untouched.
+// crash-safe copy (CopyUniqueSum) that claims its name the same no-replace way,
+// fsyncs dir so the new entry is durable, re-reads the copy from disk against
+// the bytes read from src (VerifyCopy: a flaky card reader or USB bridge can
+// corrupt a copy that fsyncs fine, SM-10), and only then removes src. A copy
+// that fails the check is removed and src kept. Every other rename error
+// (permission denied, disk full, …) is returned as is instead of being masked
+// by a silent copy. Cancelling ctx aborts the copy and leaves src untouched.
 func MoveUnique(ctx context.Context, src, dir, base string) (string, error) {
-	dst, copied, err := MoveUniqueDeferred(ctx, src, dir, base)
+	dst, copied, sum, err := MoveUniqueDeferredSum(ctx, src, dir, base)
 	if err != nil || !copied {
 		return dst, err
 	}
@@ -32,6 +34,10 @@ func MoveUnique(ctx context.Context, src, dir, base string) (string, error) {
 	// loss could still drop the new entry after src is gone — zero copies.
 	if err := SyncDir(dir); err != nil {
 		return "", err
+	}
+	if err := verifyCopy(dst, sum); err != nil {
+		_ = os.Remove(dst)
+		return "", fmt.Errorf("copy of %s failed verification, source kept: %w", src, err)
 	}
 	if err := os.Remove(src); err != nil {
 		return "", fmt.Errorf("copied to %s but could not remove source %s: %w", dst, src, err)
@@ -180,6 +186,13 @@ func copyFileCtx(ctx context.Context, dst *os.File, src *os.File) error {
 // permissions (os.CreateTemp would leave every moved file 0600), and CopyTo
 // passes the source's bits, never more permissive than the umask allows.
 func createTemp(dir, base string, perm fs.FileMode) (*os.File, error) {
+	return CreateTemp(dir, base, perm)
+}
+
+// CreateTemp creates a new file for writing in dir named <base>.tmp, or
+// <base>.<n>.tmp when that is taken, exclusively (O_EXCL): two writers aiming
+// at the same destination never share (and truncate) one temp file.
+func CreateTemp(dir, base string, perm fs.FileMode) (*os.File, error) {
 	for n := 0; ; n++ {
 		name := filepath.Join(dir, base+".tmp")
 		if n > 0 {

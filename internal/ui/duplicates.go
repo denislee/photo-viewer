@@ -82,9 +82,16 @@ type DuplicatesView struct {
 	cancelBtn     widget.Clickable
 	confirming    bool
 	confirmingAll bool
-	groupList     widget.List
-	detailList    widget.List
-	groupClicks   []*widget.Clickable
+	// confirmKeep is the KEEP path of the group the pending confirmation
+	// was armed for: deleteNewer only executes for that same group (UV-2).
+	confirmKeep string
+	// resumeAt is where j/k pick the selection up again after a delete
+	// cleared it (a delete leaves nothing selected so a held Enter cannot
+	// arm and trash the next group, UV-2).
+	resumeAt    int
+	groupList   widget.List
+	detailList  widget.List
+	groupClicks []*widget.Clickable
 
 	invalidate func()
 
@@ -146,11 +153,53 @@ func (d *DuplicatesView) Show() {
 	if d.hashing || (d.haveResult && d.idx.Generation() == d.resultGen) {
 		d.Open = true
 		d.stopReleaseLocked()
+		reuse := !d.hashing
+		gen := d.gen
+		groups := d.groups
 		d.mu.Unlock()
+		if reuse {
+			// Files may have been trashed, moved or re-filed since the pass
+			// finished, and the index generation only moves on a Rebuild:
+			// re-check the kept result off the UI goroutine so a group whose
+			// keeper is gone is not resolved against it (UV-1).
+			go d.revalidate(gen, groups)
+		}
 		return
 	}
 	d.mu.Unlock()
 	d.startHash()
+}
+
+// revalidate re-runs pruneMissing over a reused result of pass gen and drops
+// the copies that are gone from the groups the view currently shows (patched
+// through applyDeletion, so a delete made meanwhile is not undone).
+func (d *DuplicatesView) revalidate(gen int, groups []cache.DuplicateGroup) {
+	alive := make(map[string]bool)
+	for _, g := range d.pruneMissing(groups) {
+		for _, e := range g.Entries {
+			alive[e.Path] = true
+		}
+	}
+	var missing []string
+	for _, g := range groups {
+		for _, e := range g.Entries {
+			if !alive[e.Path] {
+				missing = append(missing, e.Path)
+			}
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	d.mu.Lock()
+	if d.gen != gen || d.hashing {
+		d.mu.Unlock()
+		return
+	}
+	d.confirming = false
+	d.confirmingAll = false
+	d.mu.Unlock()
+	d.applyDeletion(missing)
 }
 
 // armReleaseLocked schedules the release of pass gen's result once the view
@@ -212,6 +261,7 @@ func (d *DuplicatesView) startHash() {
 	d.groups = nil
 	d.haveResult = false
 	d.selected = -1
+	d.resumeAt = 0
 	d.hashing = true
 	d.done = 0
 	d.total = 0
@@ -425,7 +475,12 @@ func (d *DuplicatesView) Move(delta int) bool {
 	}
 	old := d.selected
 	if old < 0 {
-		d.selected = 0
+		// After a delete resumeAt is the group that slid into the deleted
+		// one's row: j lands on it, k on the one above.
+		d.selected = d.resumeAt
+		if delta < 0 {
+			d.selected--
+		}
 	} else {
 		d.selected += delta
 	}
@@ -463,8 +518,18 @@ func (d *DuplicatesView) Activate() {
 		d.deleteNewer()
 		return
 	}
-	d.confirming = true
+	d.armConfirmLocked()
 	d.mu.Unlock()
+}
+
+// armConfirmLocked arms the delete confirmation for the selected group and
+// remembers which group it was armed for. d.mu must be held.
+func (d *DuplicatesView) armConfirmLocked() {
+	if d.selected < 0 || d.selected >= len(d.groups) || len(d.groups[d.selected].Entries) == 0 {
+		return
+	}
+	d.confirming = true
+	d.confirmKeep = d.groups[d.selected].Entries[0].Path
 }
 
 // deleteNewer removes every entry in the selected group except the copy to
@@ -476,7 +541,20 @@ func (d *DuplicatesView) deleteNewer() {
 		return
 	}
 	g := d.groups[d.selected]
+	armed := d.confirming && len(g.Entries) > 0 && g.Entries[0].Path == d.confirmKeep
 	d.confirming = false
+	d.confirmKeep = ""
+	if !armed {
+		// The confirmation was not armed for this group (the selection
+		// moved, or the result changed under it): never trash unreviewed
+		// copies (UV-2).
+		d.mu.Unlock()
+		return
+	}
+	// Leave nothing selected: a held or repeated Enter must not arm and
+	// then trash the group that slides under the selection (UV-2).
+	d.resumeAt = d.selected
+	d.selected = -1
 	d.mu.Unlock()
 	if len(g.Entries) < 2 {
 		return
@@ -602,7 +680,7 @@ func (d *DuplicatesView) Layout(gtx layout.Context, th *Theme) layout.Dimensions
 	}
 	if d.deleteBtn.Clicked(gtx) {
 		d.mu.Lock()
-		d.confirming = true
+		d.armConfirmLocked()
 		d.mu.Unlock()
 	}
 	if d.cancelBtn.Clicked(gtx) {

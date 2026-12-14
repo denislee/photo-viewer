@@ -26,10 +26,10 @@ func TestRebuildKeepsGroupNames(t *testing.T) {
 	}
 	reconcile()
 	for k, path := range paths[:3] {
-		p.assignAndPersist(Job{Entry: cache.Entry{Type: scan.TypePhoto, Path: path}, ThumbMod: 1},
+		indexAndPersist(p, Job{Entry: cache.Entry{Type: scan.TypePhoto, Path: path}, ThumbMod: 1},
 			[]Detection{{BBox: [4]int{1, 1, 5, 5}, ImgW: 10, ImgH: 10, Embedding: axisVec(0.01 * float32(k))}})
 	}
-	p.assignAndPersist(Job{Entry: cache.Entry{Type: scan.TypePhoto, Path: "/far.jpg"}, ThumbMod: 1},
+	indexAndPersist(p, Job{Entry: cache.Entry{Type: scan.TypePhoto, Path: "/far.jpg"}, ThumbMod: 1},
 		[]Detection{{BBox: [4]int{1, 1, 5, 5}, ImgW: 10, ImgH: 10, Embedding: farVec()}})
 	pid, err := idx.CreatePerson("Ana")
 	if err != nil {

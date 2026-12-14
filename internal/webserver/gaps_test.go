@@ -254,7 +254,7 @@ func TestHLSPhotoIDNotFound(t *testing.T) {
 
 	for _, name := range []string{"index.m3u8", "seg0.ts"} {
 		rec := httptest.NewRecorder()
-		s.handler("").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/hls/"+id+"/"+name, nil))
+		s.handler("").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/hls/"+id+"/"+name, nil))
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("GET /hls/%s/%s = %d, want 404 (photo, not video)", id, name, rec.Code)
 		}
@@ -293,7 +293,7 @@ func TestAPIInfoStatusAndShape(t *testing.T) {
 
 	get := func(query string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		s.handler("").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/info"+query, nil))
+		s.handler("").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/info"+query, nil))
 		return rec
 	}
 

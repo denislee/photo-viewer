@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -408,6 +409,7 @@ func (v *Viewer) Show(entries []cache.Entry, idx int) {
 	v.Index = idx
 	v.syncIndex()
 	v.Open = true
+	v.faces.clearSelection()
 	v.ResetZoom()
 	v.rapidNav = false
 	v.navAt = time.Now()
@@ -453,6 +455,7 @@ func (v *Viewer) removeEntry(i int) {
 func (v *Viewer) Close() {
 	v.Open = false
 	v.Confirming = false
+	v.faces.clearSelection()
 	v.ResetZoom()
 	v.loadingPath = ""
 	v.cancelLoading()
@@ -804,6 +807,7 @@ func (v *Viewer) ConfirmDelete(deleter func(path string)) {
 	}
 	v.Index = min(v.Index, len(v.entries)-1)
 	v.syncIndex()
+	v.faces.clearSelection()
 	// Drop the deleted entry from the recent cache too — the path no
 	// longer exists, and the cache entry would never get evicted otherwise.
 	v.recentMu.Lock()
@@ -849,6 +853,7 @@ func (v *Viewer) step(dir int) {
 	v.init()
 	v.Index += dir
 	v.syncIndex()
+	v.faces.clearSelection()
 	v.ResetZoom()
 	v.navigated()
 	v.cancelLoading()
@@ -1227,8 +1232,27 @@ func (v *Viewer) dimensionsFor(e cache.Entry) string {
 	if e.Type == scan.TypeRAW || e.Type == scan.TypeHEIC || e.Type == scan.TypeVideo {
 		return "—"
 	}
-	return v.dims.get(e.Path, "…", decodeDimensions, v.invalidate)
+	return v.dims.get(viewerMetaKey(e), "…", decodeDimensionsKey, v.invalidate)
 }
+
+// viewerMetaKey keys the viewer's per-file memos on the path and the file's
+// mtime, so a file edited in place (or a new file under a reused name) is
+// read again instead of showing the old file's values (UR-1).
+func viewerMetaKey(e cache.Entry) string {
+	return e.Path + "\x00" + strconv.FormatInt(e.ModTime.UnixNano(), 10)
+}
+
+// viewerMetaPath is the path part of a viewerMetaKey.
+func viewerMetaPath(key string) string {
+	if i := strings.IndexByte(key, 0); i >= 0 {
+		return key[:i]
+	}
+	return key
+}
+
+func decodeDimensionsKey(key string) string { return decodeDimensions(viewerMetaPath(key)) }
+
+func fetchMediaInfoKey(key string) cachedInfo { return fetchMediaInfo(viewerMetaPath(key)) }
 
 func decodeDimensions(path string) string {
 	f, err := os.Open(path)
@@ -1271,7 +1295,7 @@ var pendingInfo = cachedInfo{Created: "…", Camera: "…", Lens: "…", Apertur
 // mediaInfoFor returns the extended metadata for the entry, or pendingInfo
 // while the background fetch is still running.
 func (v *Viewer) mediaInfoFor(e cache.Entry) cachedInfo {
-	return v.info.get(e.Path, pendingInfo, fetchMediaInfo, v.invalidate)
+	return v.info.get(viewerMetaKey(e), pendingInfo, fetchMediaInfoKey, v.invalidate)
 }
 
 // fetchMediaInfo reads path's metadata into the info panel's display form.

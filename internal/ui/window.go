@@ -371,6 +371,15 @@ func drawRoot(gtx layout.Context, th *Theme, ctrl *Controller, views *appViews, 
 
 	treeDir, currentDir, entries, subdirs := ctrl.Snapshot()
 
+	// One thumbnail-request frame per window frame, whatever is drawn: the
+	// viewer and Duplicates request thumbnails too, and with the counter
+	// advanced only by the grid their requests never went stale, so paging
+	// fast through the viewer generated a thumbnail for every skipped item
+	// (UR-4).
+	if tc := ctrl.Thumbs(); tc != nil {
+		tc.BeginFrame()
+	}
+
 	totalW := gtx.Constraints.Max.X
 	totalH := gtx.Constraints.Max.Y
 	showShortcuts := GetConfig().ShowShortcutHints
@@ -437,6 +446,7 @@ func layoutOverlays(gtx layout.Context, th *Theme, ctrl *Controller, views *appV
 			v.Layout(gtx2, th, ctrl.Thumbs())
 		}
 		m.layout(gtx2, th)
+		drawOverlayToast(gtx, th, ctrl, f)
 		drawShortcut()
 		return true
 	}
@@ -449,11 +459,21 @@ func layoutOverlays(gtx layout.Context, th *Theme, ctrl *Controller, views *appV
 		gtx2.Constraints = layout.Exact(image.Pt(f.totalW, f.totalH-f.sbH))
 		v.InTrash = f.currentDir == TrashView
 		v.Layout(gtx2, th, ctrl.Thumbs())
+		drawOverlayToast(gtx, th, ctrl, f)
 		drawShortcut()
 		return true
 	}
 
 	return false
+}
+
+// drawOverlayToast draws the current toast over a full-window overlay: the
+// viewer's face actions, Review verdicts and Settings' Recheck report their
+// outcome as a toast, which only the main screen used to draw (UR-3).
+func drawOverlayToast(gtx layout.Context, th *Theme, ctrl *Controller, f rootFrame) {
+	if text, ok := ctrl.ToastLine(); ok {
+		drawToast(gtx, th, text, image.Rect(0, 0, f.totalW, f.totalH-f.sbH))
+	}
 }
 
 // layoutBody draws the main screen: the toolbar, the resizable sidebar with
@@ -575,8 +595,8 @@ func layoutBody(gtx layout.Context, th *Theme, ctrl *Controller, views *appViews
 	}
 
 	drawProcBar()
-	if msg, ok := ctrl.Toast(); ok {
-		drawToast(gtx, th, msg, image.Rect(leftW+splitW, bodyY, totalW, bodyY+bodyH))
+	if text, ok := ctrl.ToastLine(); ok {
+		drawToast(gtx, th, text, image.Rect(leftW+splitW, bodyY, totalW, bodyY+bodyH))
 	}
 	drawShortcut()
 

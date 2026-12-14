@@ -225,10 +225,10 @@ func TestPipelineDropsReapedClusters(t *testing.T) {
 	job := func(path string, mod int64) Job {
 		return Job{Entry: cache.Entry{Type: scan.TypePhoto, Path: path}, ThumbMod: mod}
 	}
-	p.assignAndPersist(job("/a.jpg", 1), []Detection{{Embedding: axisVec(0)}})
-	p.assignAndPersist(job("/b.jpg", 1), []Detection{{Embedding: axisVec(5)}})
+	indexAndPersist(p, job("/a.jpg", 1), []Detection{{Embedding: axisVec(0)}})
+	indexAndPersist(p, job("/b.jpg", 1), []Detection{{Embedding: axisVec(5)}})
 	// /a.jpg re-detected with no face: its cluster empties.
-	p.assignAndPersist(job("/a.jpg", 2), nil)
+	indexAndPersist(p, job("/a.jpg", 2), nil)
 	if got := len(idx.AllClusters()); got != 1 {
 		t.Fatalf("stored clusters = %d, want 1 (the emptied one reaped)", got)
 	}
@@ -239,7 +239,7 @@ func TestPipelineDropsReapedClusters(t *testing.T) {
 		t.Errorf("cached clusters = %d, want 1", n)
 	}
 	// A face like /a.jpg's old one gets a live cluster.
-	p.assignAndPersist(job("/c.jpg", 1), []Detection{{Embedding: axisVec(0)}})
+	indexAndPersist(p, job("/c.jpg", 1), []Detection{{Embedding: axisVec(0)}})
 	known := map[int64]bool{}
 	for _, c := range idx.AllClusters() {
 		known[c.ID] = true

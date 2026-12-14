@@ -147,7 +147,13 @@ func (s *Server) handleFace(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	path, err := face.Avatar(s.faceCacheDir, s.index, s.store, f)
+	// Background priority under the request context, like /thumb (WS-3): a
+	// phone opening /people after "Clear thumbnail cache" must not queue a
+	// hundred source decodes ahead of the GUI, nor keep them after it leaves.
+	path, err := face.Avatar(r.Context(), cache.PrioBackground, s.faceCacheDir, s.index, s.store, f)
+	if r.Context().Err() != nil {
+		return // client gone: nothing to write
+	}
 	if err != nil || path == "" {
 		http.NotFound(w, r)
 		return

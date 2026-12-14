@@ -139,3 +139,15 @@ func TestOrganizeDryRunOutputIsStable(t *testing.T) {
 		t.Fatalf("dry run created dst/2023 (stat err = %v)", err)
 	}
 }
+
+// TestOrganizeMissingSourceFails is the SM-9 regression: a -src that does not
+// exist (an unmounted card) walked nothing and the run reported "Moved 0
+// files" with exit 0; it must count as a failure so the exit status is 1.
+func TestOrganizeMissingSourceFails(t *testing.T) {
+	dir := t.TempDir()
+	var out bytes.Buffer
+	count, failures := organize(context.Background(), filepath.Join(dir, "unmounted"), filepath.Join(dir, "dst"), false, 1, &out)
+	if count != 0 || failures == 0 {
+		t.Errorf("organize(missing src) = %d moved, %d failures; want 0 moved and a failure", count, failures)
+	}
+}

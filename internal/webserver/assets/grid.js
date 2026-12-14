@@ -142,7 +142,8 @@
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: id }),
+      // Send the wanted state (WS-4), not a blind toggle.
+      body: JSON.stringify({ id: id, on: !cell.querySelector('.star') }),
     }).then(function(r){ return r.json(); })
       .then(function(d){
         var star = cell.querySelector('.star');

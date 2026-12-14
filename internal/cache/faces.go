@@ -3,6 +3,7 @@ package cache
 import (
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -132,6 +133,24 @@ type FaceOpResult struct {
 // orphan (or clobber another file's faces). A mismatch is rejected up front,
 // before anything is written.
 func (i *Index) WriteFacesForPath(path string, thumbMtime int64, ops []FaceOp) ([]FaceOpResult, error) {
+	return i.writeFacesForPath(path, thumbMtime, ops, false)
+}
+
+// ErrNotIndexed is WriteFacesForIndexedPath's answer for a path with no
+// entries row.
+var ErrNotIndexed = errors.New("path is not indexed")
+
+// WriteFacesForIndexedPath is WriteFacesForPath for the detection pipeline: it
+// writes nothing and returns ErrNotIndexed when path's entries row is gone
+// (FP-5). A job finishing after its file was deleted would otherwise commit
+// faces, centroid updates and new clusters for a file nobody can see; nothing
+// joins faces to entries, so they would count in People and Review and weight
+// the centroids until a Rebuild reaps them.
+func (i *Index) WriteFacesForIndexedPath(path string, thumbMtime int64, ops []FaceOp) ([]FaceOpResult, error) {
+	return i.writeFacesForPath(path, thumbMtime, ops, true)
+}
+
+func (i *Index) writeFacesForPath(path string, thumbMtime int64, ops []FaceOp, requireEntry bool) ([]FaceOpResult, error) {
 	for k, op := range ops {
 		if op.Face.Path != path {
 			return nil, fmt.Errorf("WriteFacesForPath(%q): op %d has Face.Path %q", path, k, op.Face.Path)
@@ -168,6 +187,16 @@ func (i *Index) WriteFacesForPath(path string, thumbMtime int64, ops []FaceOp) (
 		return nil, err
 	}
 	defer tx.Rollback()
+
+	if requireEntry {
+		var one int
+		if err := tx.QueryRow("SELECT 1 FROM entries WHERE path = ?", path).Scan(&one); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrNotIndexed
+			}
+			return nil, err
+		}
+	}
 
 	// Take the path's previous faces out of their clusters' centroids before
 	// dropping the rows; the ops' UpdatedCentroid values were computed by the
@@ -338,6 +367,16 @@ func (i *Index) MoveFaces(oldPath, newPath string) error {
 // clusters table rather than a correlated subquery per row, so the cost
 // stays O(faces) instead of O(clusters × faces).
 func (i *Index) AllClusters() []Cluster {
+	out, err := i.AllClustersErr()
+	if err != nil {
+		log.Printf("cache: AllClusters: %v", err)
+	}
+	return out
+}
+
+// AllClustersErr is AllClusters reporting a failed read (FP-6): the face
+// pipeline must not take an unreadable table for "no clusters yet".
+func (i *Index) AllClustersErr() ([]Cluster, error) {
 	rows, err := i.db.Query(`
 		SELECT c.id, c.label, c.person_id, c.centroid, c.sample_face_id,
 			COALESCE(f.cnt, 0) AS cnt
@@ -350,7 +389,7 @@ func (i *Index) AllClusters() []Cluster {
 		) f ON f.cluster_id = c.id
 		ORDER BY cnt DESC, c.id ASC`)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	var out []Cluster
@@ -362,10 +401,7 @@ func (i *Index) AllClusters() []Cluster {
 			out = append(out, c)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		log.Printf("cache: AllClusters: %v", err)
-	}
-	return out
+	return out, rows.Err()
 }
 
 // The cluster APIs below (RenameCluster, PathsInCluster, SampleFace,

@@ -710,17 +710,30 @@ func (v *FuzzySearchView) FocusEditor(gtx layout.Context) {
 func (v *FuzzySearchView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	if v.closeBtn.Clicked(gtx) {
 		v.Close()
+		return layout.Dimensions{}
 	}
+	submit := false
 	for {
 		evt, ok := v.editor.Update(gtx)
 		if !ok {
 			break
 		}
 		if _, ok := evt.(widget.SubmitEvent); ok {
-			v.Activate()
+			submit = true
 		}
 	}
+	// Score the query first: an Enter in the same frame as the last
+	// keystroke (fast typing, paste+Enter) picks from this query's results,
+	// not the previous one's (UV-7).
 	v.recomputeResults()
+	if submit {
+		v.Activate()
+	}
+	// OnPick usually closes the palette; laying on would re-pin the
+	// candidate list Close just let go of (UV-6, ML-12).
+	if !v.Open {
+		return layout.Dimensions{}
+	}
 
 	// Drain row click events.
 	if cap(v.rowTags) < len(v.results) {
@@ -751,6 +764,9 @@ func (v *FuzzySearchView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 				v.selected = i
 				v.Activate()
 			}
+		}
+		if !v.Open {
+			return layout.Dimensions{}
 		}
 	}
 

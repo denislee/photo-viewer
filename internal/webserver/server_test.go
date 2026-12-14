@@ -1512,7 +1512,7 @@ func TestTrashUsesResolvedDirOnReadOnlyRoot(t *testing.T) {
 
 	s := New(idx, store, nil, libRoot, td)
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/trash", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/trash", nil)
 	s.handler("").ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {

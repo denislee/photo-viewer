@@ -205,7 +205,7 @@ type thumbCache struct {
 	budget   atomic.Int64
 	resident atomic.Int64
 
-	// frame counts grid layouts (BeginFrame); requests remember the frame
+	// frame counts window frames (BeginFrame); requests remember the frame
 	// they were last wanted in.
 	frame atomic.Uint64
 
@@ -245,6 +245,39 @@ type thumbEntry struct {
 	// clears both.
 	failCount  int
 	retryAfter time.Time
+	// srcMod and srcSize are the source file's mtime and size the ready
+	// image was made from. A request for the same path whose entry differs
+	// (edited in place, or a different file under a reused name) is a miss
+	// (UR-1).
+	srcMod  time.Time
+	srcSize int64
+}
+
+// staleFor reports whether te's ready image was made from a different
+// version of e's file. Unknown values (zero) on either side never count as
+// a change.
+func (te *thumbEntry) staleFor(e cache.Entry) bool {
+	if !te.ready {
+		return false
+	}
+	if !e.ModTime.IsZero() && !te.srcMod.IsZero() && !e.ModTime.Equal(te.srcMod) {
+		return true
+	}
+	return e.Size > 0 && te.srcSize > 0 && e.Size != te.srcSize
+}
+
+// resetLocked forgets te's image so the next request decodes it again.
+// Caller holds the shard's mutex.
+func (tc *thumbCache) resetLocked(te *thumbEntry) {
+	te.ready = false
+	te.op = paint.ImageOp{}
+	te.size = image.Point{}
+	if te.bytes != 0 {
+		tc.resident.Add(-te.bytes)
+		te.bytes = 0
+	}
+	te.failCount = 0
+	te.retryAfter = time.Time{}
 }
 
 func newThumbCache(store *cache.ThumbStore, invalidate func()) *thumbCache {
@@ -276,8 +309,9 @@ func newThumbCache(store *cache.ThumbStore, invalidate func()) *thumbCache {
 	return tc
 }
 
-// BeginFrame advances the request frame counter. The grid calls it once per
-// layout; requests not renewed within thumbStaleFrames frames are dropped.
+// BeginFrame advances the request frame counter. drawRoot calls it once per
+// window frame (UR-4), whichever view draws; requests not renewed within
+// thumbStaleFrames frames are dropped.
 func (tc *thumbCache) BeginFrame() { tc.frame.Add(1) }
 
 // EnsureCapacity sizes the byte budget for `working` cells of the given tier
@@ -380,7 +414,7 @@ func (tc *thumbCache) peek(e cache.Entry, tier thumbTier) (paint.ImageOp, image.
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	if el, ok := sh.entries[key]; ok {
-		if te := el.Value.(*thumbEntry); te.ready {
+		if te := el.Value.(*thumbEntry); te.ready && !te.staleFor(e) {
 			return te.op, te.size, true
 		}
 	}
@@ -403,6 +437,9 @@ func (tc *thumbCache) get(e cache.Entry, tier thumbTier, prio thumbPrio) (paint.
 	sh.mu.Lock()
 	te := tc.touchOrCreate(sh, key)
 	te.lastWanted = tc.frame.Load()
+	if te.staleFor(e) {
+		tc.resetLocked(te)
+	}
 	if te.ready {
 		op, sz := te.op, te.size
 		sh.mu.Unlock()
@@ -595,6 +632,7 @@ func (tc *thumbCache) finish(j thumbJob, op paint.ImageOp, sz image.Point, ok bo
 		te.op = op
 		te.size = sz
 		te.ready = true
+		te.srcMod, te.srcSize = j.e.ModTime, j.e.Size
 		te.failCount = 0
 		n := int64(sz.X) * int64(sz.Y) * 4
 		tc.resident.Add(n - te.bytes)

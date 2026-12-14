@@ -241,7 +241,7 @@ func TestHLSPlaylistETag(t *testing.T) {
 
 	get := func(ifNoneMatch string) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/hls/"+id+"/index.m3u8", nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/hls/"+id+"/index.m3u8", nil)
 		if ifNoneMatch != "" {
 			req.Header.Set("If-None-Match", ifNoneMatch)
 		}
@@ -560,7 +560,7 @@ func TestHLSTrashPlaylistAndSegmentsProbeOnce(t *testing.T) {
 	get := func(name string) *httptest.ResponseRecorder {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		s.handler("").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/hls/"+id+"/"+name, nil))
+		s.handler("").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/hls/"+id+"/"+name, nil))
 		return rec
 	}
 

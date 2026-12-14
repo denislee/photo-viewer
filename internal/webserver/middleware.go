@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,9 +31,11 @@ const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inl
 	"object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
 // secureHeaders wraps next so every response carries hardening headers (W-11).
-// X-Content-Type-Options: nosniff matters most on /media, where a RAW original
-// ships without a Content-Type and would otherwise be MIME-sniffed by the
-// browser. The CSP and Referrer-Policy are meaningful on the HTML documents;
+// X-Content-Type-Options: nosniff stops the browser from MIME-sniffing a
+// response; it does nothing about server-side sniffing, so /media and /display
+// always set an explicit Content-Type (application/octet-stream for RAW and
+// unknown extensions, see mimeFor) rather than letting http.ServeFile run
+// http.DetectContentType (WS-5). The CSP and Referrer-Policy are meaningful on the HTML documents;
 // setting them on binary/JSON responses too is harmless — a directly fetched
 // image is not a document that loads sub-resources — and keeps the middleware a
 // single unconditional header write with no Content-Type-dependent branching.
@@ -46,6 +50,82 @@ func secureHeaders(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// hostGuard rejects requests whose Host header (or Origin, when one is sent) is
+// not a name this server can legitimately be reached by (WS-1). Without it a
+// DNS-rebinding page — evil.example re-pointed at 127.0.0.1 — is same-origin
+// with the gallery and can read every page, every /media original and POST
+// /api/favorite, since a loopback bind needs no password. bindHost is the host
+// Start listened on ("" in tests, treated as loopback: the strict policy). A
+// rejected request gets 421 Misdirected Request before any route runs.
+func hostGuard(next http.Handler, bindHost string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !hostAllowed(bindHost, r.Host) {
+			http.Error(w, "misdirected request", http.StatusMisdirectedRequest)
+			return
+		}
+		// A cross-origin page that does reach us (e.g. a rebound name on a
+		// LAN bind) is told off by Origin, which browsers send on every
+		// POST and on cross-origin fetches. "null" and unparsable values are
+		// left to the handlers (the favorite endpoint rejects them).
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "null" {
+			if u, err := url.Parse(origin); err == nil && u.Host != "" && !hostAllowed(bindHost, u.Host) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// isLoopbackHost reports whether h (no port) names the loopback interface.
+func isLoopbackHost(h string) bool {
+	if h == "" || strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// hostAllowed reports whether hostport (a Host header or an Origin's host,
+// port optional) is acceptable for a server bound to bindHost:
+//   - loopback bind ("", 127.0.0.1, localhost, ::1): only localhost and
+//     loopback IP literals, any port;
+//   - any other bind (0.0.0.0, a LAN IP): any IP literal, localhost, the bind
+//     host itself, this machine's hostname (short or full) and mDNS *.local
+//     names. Arbitrary DNS names — the rebinding vector — are refused.
+func hostAllowed(bindHost, hostport string) bool {
+	h := hostport
+	if host, _, err := net.SplitHostPort(hostport); err == nil {
+		h = host
+	}
+	h = strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(h, "["), "]"), ".")
+	h = strings.ToLower(h)
+	if h == "" {
+		return false
+	}
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	if isLoopbackHost(bindHost) {
+		return ip != nil && ip.IsLoopback()
+	}
+	if ip != nil {
+		return true
+	}
+	if strings.HasSuffix(h, ".local") || strings.EqualFold(h, bindHost) {
+		return true
+	}
+	if name, err := os.Hostname(); err == nil && name != "" {
+		name = strings.ToLower(name)
+		short, _, _ := strings.Cut(name, ".")
+		if h == name || h == short {
+			return true
+		}
+	}
+	return false
 }
 
 // Auth brute-force throttle (W-11). basicAuth admits at most authFailBurst

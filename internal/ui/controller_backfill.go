@@ -5,8 +5,8 @@ import (
 	"log"
 	"os"
 	"sync/atomic"
-	"time"
 
+	"github.com/dns/photo-viewer/internal/cache"
 	"github.com/dns/photo-viewer/internal/scan"
 	"github.com/dns/photo-viewer/internal/workpool"
 )
@@ -69,8 +69,8 @@ func (c *Controller) backfill() bool {
 	// reads the model, while the other two steps only save work that their
 	// users otherwise do on demand.
 	if !backfillColumn(ctx, proc, &c.cameraProbe, "camera models", "Reading camera models",
-		c.index.CountMissingCamera, c.index.PathsMissingCamera, cameraProber,
-		c.index.SetCameras, func() { c.scheduleRefreshRecount(c.activeDir()) }) {
+		c.index.CountMissingCamera, c.index.PathsMissingCamera, stamped(cameraProber),
+		c.index.SetCamerasStamped, c.afterCameraPage) {
 		return false
 	}
 
@@ -87,8 +87,33 @@ func (c *Controller) backfill() bool {
 	// Step 3: probe the capture date of every row that lacks one.
 	return backfillColumn(ctx, proc, nil, "capture dates", "Reading capture dates",
 		c.index.CountMissingMediaDate, c.index.PathsMissingMediaDate,
-		func(p string) (time.Time, bool) { return mediaDateProber(p), true },
-		c.index.SetProbedMediaDates, nil)
+		stamped(mediaDateProber),
+		c.index.SetProbedMediaDatesStamped, nil)
+}
+
+// stamped wraps a backfill probe so each value carries the size and mtime the
+// file had when it was read: the write then skips a row a rescan saw change
+// meanwhile, instead of caching a value of the old bytes for good (CI-2).
+func stamped[T any](probe func(string) (T, bool)) func(string) (cache.Stamped[T], bool) {
+	return func(p string) (cache.Stamped[T], bool) {
+		info, err := os.Stat(p)
+		if err != nil {
+			return cache.Stamped[T]{}, false
+		}
+		v, ok := probe(p)
+		return cache.StampOf(v, info), ok
+	}
+}
+
+// afterCameraPage runs after each stored page of camera models. Only the
+// Cameras group's counts moved, so it re-queries just those (UC-8): a full
+// recount re-listed the grid and every sidebar count per 500-row page. A grid
+// showing a camera view is re-listed, since its rows may have grown.
+func (c *Controller) afterCameraPage() {
+	c.refreshGroupCounts(true, false)
+	if dir := c.activeDir(); isCameraDir(dir) {
+		c.scheduleRefresh(dir)
+	}
 }
 
 // probeProgress mirrors one backfill step's progress for UI outside the

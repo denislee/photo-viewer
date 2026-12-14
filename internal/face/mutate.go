@@ -30,6 +30,24 @@ func (p *Pipeline) Mutate(fn func(*cache.Index) error) error {
 	return err
 }
 
+// RemoveEntries drops paths' index rows (and with them their faces, links
+// and their share of every centroid) through Mutate, so a worker can't write
+// a centroid computed from the cached, pre-delete one (FP-3), and forgets
+// them in the freshness mirror, so a file restored from the trash with the
+// same thumbnail is detected again (FP-4). Safe on a nil Pipeline.
+func (p *Pipeline) RemoveEntries(idx *cache.Index, paths []string) error {
+	if p == nil {
+		return idx.RemoveEntries(paths)
+	}
+	err := p.Mutate(func(idx *cache.Index) error { return idx.RemoveEntries(paths) })
+	p.freshnessMu.Lock()
+	for _, path := range paths {
+		delete(p.freshness, path)
+	}
+	p.freshnessMu.Unlock()
+	return err
+}
+
 // Retag records a user decision on faces (cache.Index.TagFaces) and then
 // re-places each face the decision moves:
 //

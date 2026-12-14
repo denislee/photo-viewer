@@ -290,9 +290,10 @@ func CloseExiftoolPool() {
 var exiftoolReqTimeout = 15 * time.Second
 
 // errExiftoolTimeout marks a request that blew exiftoolReqTimeout. It flows
-// through RunExiftool's existing "any error retires the daemon" path, so a
-// timed-out request tears the daemon down (killing the wedged child) and falls
-// back to the one-shot exec, and the next caller transparently respawns it.
+// through RunExiftool's "any error retires the daemon" path, so a timed-out
+// request tears the daemon down (killing the wedged child) and the next caller
+// transparently respawns it; unlike a protocol error it is returned to the
+// caller rather than re-run one-shot (SM-7).
 var errExiftoolTimeout = errors.New("exiftool: request timed out")
 
 // haveExiftool reports whether exiftool is on PATH, cached in internal/tools.
@@ -307,8 +308,8 @@ var haveExiftool = tools.Exiftool
 // -stay_open daemon and returns its stdout, so callers outside the package
 // (e.g. internal/thumb's RAW preview probe) don't pay a fresh fork per read.
 // The first call spawns the daemon; subsequent calls reuse it. On any I/O
-// error (or a timeout) the daemon is torn down and exiftool falls back to a
-// per-call exec.Command. The callers can be either; both work.
+// error the daemon is torn down and exiftool falls back to a per-call
+// exec.Command; a timeout tears it down too but returns errExiftoolTimeout.
 //
 // stdout must stay textual: the daemon protocol is newline-framed, so a "-b"
 // binary value printed to stdout can desync the stream. Binary extraction can
@@ -368,6 +369,13 @@ func RunExiftool(args ...string) ([]byte, error) {
 			// daemon's stream, so retire just this instance; the next caller
 			// spawns a fresh one. Other pool daemons are unaffected.
 			p.retire(d)
+			// A timeout means exiftool itself stalled on this request: a
+			// one-shot re-run of it would stall again, for up to
+			// exiftoolOneShotTimeout more (SM-7). Only a protocol failure
+			// (EOF, desync, a dead daemon) is worth retrying one-shot.
+			if errors.Is(err, errExiftoolTimeout) {
+				return nil, err
+			}
 			return runExiftoolOneShot(args...)
 		}
 		p.checkin(d) // check the live daemon back in

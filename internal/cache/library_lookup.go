@@ -2,6 +2,7 @@ package cache
 
 import (
 	"database/sql"
+	"os"
 	"time"
 
 	"github.com/dns/photo-viewer/internal/scan"
@@ -63,6 +64,51 @@ func setColumn[T any](i *Index, col string, vals map[string]T, conv func(T) any)
 		}
 	}
 	return tx.Commit()
+}
+
+// Stamped is a value probed from a file together with the size and mtime the
+// file had when it was read.
+type Stamped[T any] struct {
+	Value   T
+	Size    int64
+	ModTime time.Time
+}
+
+// StampOf returns the file's current size and mtime as a Stamped value.
+func StampOf[T any](v T, info os.FileInfo) Stamped[T] {
+	return Stamped[T]{Value: v, Size: info.Size(), ModTime: info.ModTime()}
+}
+
+// setColumnStamped is setColumn for values probed from the file: a row whose
+// size or mtime no longer match the probed file's is left alone (CI-2). A
+// rescan that saw the file change already NULLed the column, so the stale
+// value would otherwise count as fresh for good.
+func setColumnStamped[T any](i *Index, col string, vals map[string]Stamped[T], conv func(T) any) error {
+	if len(vals) == 0 {
+		return nil
+	}
+	tx, err := i.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare("UPDATE entries SET " + col + " = ? WHERE path = ? AND size = ? AND mtime = ?")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for path, v := range vals {
+		if _, err := stmt.Exec(conv(v.Value), path, v.Size, v.ModTime.Unix()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// SetProbedMediaDatesStamped is SetProbedMediaDates guarded by each file's
+// probed size and mtime (CI-2).
+func (i *Index) SetProbedMediaDatesStamped(dates map[string]Stamped[time.Time]) error {
+	return setColumnStamped(i, "media_date", dates, func(t time.Time) any { return t.Unix() })
 }
 
 // DatedEntry is an indexed entry with its probed media date.

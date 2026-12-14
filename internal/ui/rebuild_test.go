@@ -73,6 +73,9 @@ func TestRebuildKeepsRenditions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The orphan sweep spares files created or renamed within a second of its
+	// start (TH-3), so let the fixture age past that before Rebuild sweeps.
+	time.Sleep(1100 * time.Millisecond)
 
 	if err := c.Rebuild(); err != nil {
 		t.Fatalf("Rebuild: %v", err)

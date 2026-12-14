@@ -103,3 +103,71 @@ func TestInteractiveJoinPromotesBackgroundFlight(t *testing.T) {
 		<-fg
 	}
 }
+
+// TestFanOutFollowsLeaderPromotion pins TH-4: a background display-tier
+// generation (web /display) fans out to the 256 px base tier while still
+// holding its own flight. An interactive caller that joined the display flight
+// promoted it and is waiting on that flight, so the fan-out's slot wait must
+// follow the promotion into the interactive queue instead of waiting behind
+// the background work.
+func TestFanOutFollowsLeaderPromotion(t *testing.T) {
+	store, err := NewThumbStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp, err := store.Tier(DisplayDir, DisplaySize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := pngEntry(t, "a.png")
+	sem := store.cpuSem
+	n := sem.Cap()
+	for range n {
+		sem.acquire(PrioInteractive)
+	}
+
+	bg := make(chan error, 1)
+	go func() {
+		_, err := disp.PathBackground(e)
+		bg <- err
+	}()
+	waitQueued(t, sem, PrioBackground, 1) // the display leader's source decode
+
+	// A background job queued behind the leader that keeps its slot, so the
+	// leader's slot passes to it and the fan-out has to queue.
+	hog := make(chan struct{})
+	hogGot := make(chan struct{})
+	go func() {
+		sem.acquire(PrioBackground)
+		close(hogGot)
+		<-hog
+		sem.release()
+	}()
+	waitQueued(t, sem, PrioBackground, 2)
+
+	fg := make(chan error, 1)
+	go func() {
+		_, err := disp.Path(e) // interactive: joins and promotes the display flight
+		fg <- err
+	}()
+	waitQueued(t, sem, PrioInteractive, 1) // the promoted leader
+	waitQueued(t, sem, PrioBackground, 1)  // the hog
+
+	sem.release() // the leader decodes, then hands its slot to the hog
+	<-hogGot
+	// The fan-out's derive now waits for a slot: in the interactive queue,
+	// since the caller waiting on the display flight is interactive.
+	waitQueued(t, sem, PrioInteractive, 1)
+	waitQueued(t, sem, PrioBackground, 0)
+
+	for range n - 1 {
+		sem.release()
+	}
+	close(hog)
+	if err := <-bg; err != nil {
+		t.Errorf("background display Path: %v", err)
+	}
+	if err := <-fg; err != nil {
+		t.Errorf("interactive display Path: %v", err)
+	}
+}

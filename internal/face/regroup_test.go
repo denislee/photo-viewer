@@ -30,7 +30,7 @@ func faceDetection(emb []float32) Detection {
 // clusters, centroids and tags are exactly what a scan would have produced.
 func persistDetections(t *testing.T, p *Pipeline, path string, dets ...Detection) {
 	t.Helper()
-	p.assignAndPersist(Job{
+	indexAndPersist(p, Job{
 		Entry:    cache.Entry{Type: scan.TypePhoto, Path: path},
 		ThumbMod: 1,
 	}, dets)

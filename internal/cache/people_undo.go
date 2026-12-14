@@ -21,6 +21,9 @@ type Undo struct {
 
 	tagPaths []string
 	tags     []tagRow
+	// createdTags are the tags the op added to its tag paths: undo deletes
+	// them by id (FP-1), wherever a file move has taken them since.
+	createdTags []tagRef
 
 	clusters map[int64]sql.NullInt64 // face_clusters.person_id before
 
@@ -28,6 +31,12 @@ type Undo struct {
 }
 
 type faceMove struct{ face, from int64 }
+
+// tagRef names one face_tags row and the path it had when recorded.
+type tagRef struct {
+	id   int64
+	path string
+}
 
 // AddMove records that face was moved out of cluster from (0 = it was
 // unclustered) after this op, so ApplyUndo moves it back.
@@ -217,6 +226,21 @@ func (i *Index) peopleTx(label string, fn func(*sql.Tx, *undoBuilder) error) (*U
 // scope: the faces of its tag paths and of its clusters (FR-08). Every op
 // records both before writing, so the scope is complete without a full pass.
 func (u *Undo) finish(tx *sql.Tx) error {
+	snap := make(map[int64]bool, len(u.tags))
+	for _, t := range u.tags {
+		snap[t.id] = true
+	}
+	for _, p := range u.tagPaths {
+		ids, err := queryInt64s(tx, "SELECT id FROM face_tags WHERE path = ?", p)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if !snap[id] {
+				u.createdTags = append(u.createdTags, tagRef{id, p})
+			}
+		}
+	}
 	for _, p := range u.tagPaths {
 		if _, err := tx.Exec(`DELETE FROM face_tag_links WHERE face_id IN (SELECT id FROM faces WHERE path = ?)
 			AND tag_id NOT IN (SELECT id FROM face_tags WHERE path = ?)`, p, p); err != nil {
@@ -237,6 +261,13 @@ func (u *Undo) finish(tx *sql.Tx) error {
 // ApplyUndo restores the rows snapshotted in u and re-derives the affected
 // faces. Restored tags are re-attached by the matcher, so an undo still lands
 // correctly after the faces were re-detected in between.
+//
+// Tags are restored by id (FP-1): a file moved since the op (Re-file by date,
+// a trash restore under a new name, a Duplicates resolve) carried its tags to
+// its new path, so each snapshotted tag goes back to wherever its path's tags
+// live now, and only the tags the op created are deleted. Keyed by the old
+// path, the undo deleted nothing, dragged the old rows back to a path no file
+// has, and left the op's own tag in force.
 func (i *Index) ApplyUndo(u *Undo) error {
 	if u == nil {
 		return nil
@@ -287,24 +318,60 @@ func (i *Index) ApplyUndo(u *Undo) error {
 			return err
 		}
 	}
-	for _, p := range u.tagPaths {
-		if _, err := tx.Exec("DELETE FROM face_tags WHERE path = ?", p); err != nil {
+	// movedTo maps a snapshotted path to the path its tags were re-keyed to.
+	movedTo := map[string]string{}
+	locate := func(id int64, from string) error {
+		var cur string
+		err := tx.QueryRow("SELECT path FROM face_tags WHERE id = ?", id).Scan(&cur)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, ok := movedTo[from]; !ok && cur != from {
+			movedTo[from] = cur
+		}
+		return nil
+	}
+	for _, t := range u.tags {
+		if err := locate(t.id, t.path); err != nil {
+			return err
+		}
+	}
+	for _, c := range u.createdTags {
+		if err := locate(c.id, c.path); err != nil {
+			return err
+		}
+	}
+	for _, c := range u.createdTags {
+		if _, err := tx.Exec("DELETE FROM face_tags WHERE id = ?", c.id); err != nil {
 			return err
 		}
 	}
 	for _, t := range u.tags {
+		path := t.path
+		if q, ok := movedTo[path]; ok {
+			path = q
+		}
 		if _, err := tx.Exec(`INSERT OR REPLACE INTO face_tags (id, path, nx, ny, nw, nh, embedding, verdict, person_id, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			t.id, t.path, t.nx, t.ny, t.nw, t.nh, t.embedding, t.verdict, t.personID, t.updatedAt); err != nil {
+			t.id, path, t.nx, t.ny, t.nw, t.nh, t.embedding, t.verdict, t.personID, t.updatedAt); err != nil {
 			return err
 		}
 	}
+	paths := slices.Clone(u.tagPaths)
+	for _, q := range movedTo {
+		paths = append(paths, q)
+	}
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
 	for id, p := range u.clusters {
 		if _, err := tx.Exec("UPDATE face_clusters SET person_id = ? WHERE id = ?", p, id); err != nil {
 			return err
 		}
 	}
-	for _, p := range u.tagPaths {
+	for _, p := range paths {
 		if err := linkTagsTx(tx, p); err != nil {
 			return err
 		}
@@ -319,7 +386,7 @@ func (i *Index) ApplyUndo(u *Undo) error {
 	if err := rederiveFacesTx(tx, moved...); err != nil {
 		return err
 	}
-	if err := rederivePathsTx(tx, u.tagPaths...); err != nil {
+	if err := rederivePathsTx(tx, paths...); err != nil {
 		return err
 	}
 	slices.Sort(clusters)
@@ -376,6 +443,9 @@ func (u *Undo) Bytes() int {
 	for _, r := range u.people {
 		n += rowOverhead + len(r.name) + len(r.coverPath.String) + len(r.coverBox.String)
 	}
+	for _, c := range u.createdTags {
+		n += 24 + len(c.path)
+	}
 	n += 8*len(u.created) + 16*len(u.moves) + 48*len(u.clusters)
 	return n
 }
@@ -416,6 +486,7 @@ func (u *Undo) Merge(o *Undo) {
 		u.tags = slices.DeleteFunc(u.tags, func(t tagRow) bool { return inO[t.path] })
 	}
 	u.tags = append(u.tags, o.tags...)
+	u.createdTags = append(u.createdTags, o.createdTags...)
 	if len(o.clusters) > 0 && u.clusters == nil {
 		u.clusters = map[int64]sql.NullInt64{}
 	}

@@ -29,17 +29,17 @@ func TestBackfillFillsMediaDates(t *testing.T) {
 	c := newTestController(t, root, filepath.Join(t.TempDir(), "cache"))
 	mtime := time.Unix(1_700_000_000, 0)
 	c.index.ReconcileBatch([]scan.Result{
-		{Path: a, Type: scan.TypePhoto, Size: 1, ModTime: mtime},
-		{Path: b, Type: scan.TypePhoto, Size: 1, ModTime: mtime},
+		diskResult(t, a),
+		diskResult(t, b),
 		{Path: missing, Type: scan.TypePhoto, Size: 1, ModTime: mtime},
 	})
 
 	want := time.Date(2024, 3, 5, 10, 0, 0, 0, time.Local)
 	orig := mediaDateProber
 	var calls atomic.Int64
-	mediaDateProber = func(string) time.Time {
+	mediaDateProber = func(string) (time.Time, bool) {
 		calls.Add(1)
-		return want
+		return want, true
 	}
 	t.Cleanup(func() { mediaDateProber = orig })
 

@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/dns/photo-viewer/internal/fsutil"
 	"github.com/dns/photo-viewer/internal/imgfit"
 	"github.com/dns/photo-viewer/internal/imgorient"
 	"github.com/dns/photo-viewer/internal/scan"
@@ -141,11 +143,11 @@ func recompressImage(ctx context.Context, src, dst string, maxEdge, quality int)
 	// large-downscale regime where bilinear aliases badly, the same reason the
 	// 256 px thumb path uses it. Exports aren't latency-critical (video is
 	// ffmpeg-bound anyway), so the extra CPU is fine.
-	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	out, err := fsutil.CreateTemp(filepath.Dir(dst), filepath.Base(dst), 0o666)
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	err = thumb.FitEncode(out, img, maxEdge, orient, quality)
 	if cerr := out.Close(); err == nil {
 		err = cerr
@@ -172,7 +174,10 @@ func recompressImage(ctx context.Context, src, dst string, maxEdge, quality int)
 // in-process decode budget: one ffmpeg pass decodes, fits the long edge to
 // maxEdge and writes the JPEG, durably, then stamps the source's mtime.
 func recompressImageViaFfmpeg(ctx context.Context, src, dst string, maxEdge, quality int, mtime time.Time) error {
-	tmp := dst + ".tmp.jpg"
+	tmp, err := claimTemp(dst)
+	if err != nil {
+		return err
+	}
 	if err := runHEICRecompress(ctx, src, tmp, []string{"-vf", heicScaleFilter(maxEdge)}, quality); err != nil {
 		return err
 	}
@@ -259,8 +264,11 @@ func recompressHEIC(ctx context.Context, src, dst string, maxEdge, quality int) 
 // orientation tag, matching recompressImage's baked-in-orientation contract.
 // The write is atomic and durable (temp + fsync + rename), like recompressVideo.
 func recompressHEICViaFfmpeg(ctx context.Context, src, dst string, maxEdge, quality int) error {
-	tmp := dst + ".tmp.jpg"
-	err := runHEICRecompress(ctx, src, tmp,
+	tmp, err := claimTemp(dst)
+	if err != nil {
+		return err
+	}
+	err = runHEICRecompress(ctx, src, tmp,
 		[]string{"-filter_complex", "[0:g:0]" + heicScaleFilter(maxEdge)}, quality)
 	if err != nil {
 		// Only a rejected stream-group specifier (no grid, or an older ffmpeg)
@@ -291,7 +299,9 @@ func runHEICRecompress(ctx context.Context, src, tmp string, filterArgs []string
 	args = append(args,
 		"-c:v", "mjpeg",
 		"-q:v", strconv.Itoa(mjpegQScale(quality)),
-		"-f", "image2",
+		// -update 1: one image, not a frame-number pattern, so a '%' in the
+		// destination name is taken literally.
+		"-f", "image2", "-update", "1",
 		tmp,
 	)
 	if _, err := tools.Run(ctx, nil, "ffmpeg", args...); err != nil {
@@ -301,15 +311,36 @@ func runHEICRecompress(ctx context.Context, src, tmp string, filterArgs []string
 	return nil
 }
 
+// claimTemp exclusively creates the temp file an ffmpeg pass writes before
+// publishTemp moves it to dst, and returns its name. A fixed name (and
+// os.Create) let two exports aiming at one destination share and truncate the
+// same temp (SM-8); ffmpeg then overwrites the claimed file (-y), with its
+// output format named explicitly since the name ends in ".tmp".
+func claimTemp(dst string) (string, error) {
+	f, err := fsutil.CreateTemp(filepath.Dir(dst), filepath.Base(dst), 0o666)
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
+}
+
 // publishTemp makes an ffmpeg-written temp durable and moves it into place. The
 // child process's write leaves the bytes only in the page cache; fsync before
 // the rename so a yanked USB drive or power loss can't leave a truncated file
 // at dst after the export reported success — the guarantee recompressImage
-// gives its in-process encode (S-22). The temp is removed on any failure.
+// gives its in-process encode (S-22). The rename never replaces an existing
+// dst (fs.ErrExist instead): the plan-time free-name check can be raced by
+// another export or a file appearing meanwhile, as copy and move already
+// guard against (SM-8). The temp is removed on any failure.
 func publishTemp(tmp, dst string) error {
 	err := syncFile(tmp)
 	if err == nil {
-		err = os.Rename(tmp, dst)
+		err = fsutil.RenameNoReplace(tmp, dst)
 	}
 	if err != nil {
 		os.Remove(tmp)
@@ -352,6 +383,56 @@ func mjpegQScale(quality int) int {
 	return max(min(qv, 31), 2)
 }
 
+// hdrToneMapFilter converts a PQ/HLG source (transfer is ffprobe's
+// color_transfer) to BT.709 SDR before the scale: linear light, BT.709
+// primaries, Hable tone curve, back to BT.709 transfer. The input transfer,
+// primaries and matrix are named explicitly, since zscale refuses a stream
+// whose frames do not carry them ("no path between colorspaces").
+func hdrToneMapFilter(transfer string) string {
+	return "zscale=tin=" + transfer + ":pin=bt2020:min=bt2020nc:t=linear:npl=100,format=gbrpf32le," +
+		"zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+}
+
+// haveToneMapFilters reports whether ffmpeg has the zscale and tonemap filters
+// hdrToneMapFilter needs (zscale needs a build with libzimg). Probed once.
+var haveToneMapFilters = sync.OnceValue(func() bool {
+	if !haveFfmpeg() {
+		return false
+	}
+	out, err := tools.Run(context.Background(), nil, "ffmpeg", "-hide_banner", "-filters")
+	if err != nil {
+		return false
+	}
+	has := func(name string) bool {
+		for line := range strings.Lines(string(out)) {
+			if f := strings.Fields(line); len(f) >= 2 && f[1] == name {
+				return true
+			}
+		}
+		return false
+	}
+	return has("zscale") && has("tonemap")
+})
+
+// hdrTransfer returns src's first video stream's transfer when it is HDR (PQ
+// "smpte2084" or HLG "arib-std-b67"), else "". Unknown (no ffprobe, probe
+// error) counts as SDR.
+func hdrTransfer(ctx context.Context, src string) string {
+	if !tools.FFprobe() {
+		return ""
+	}
+	out, err := tools.Run(ctx, nil, "ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=color_transfer", "-of", "csv=p=0", src)
+	if err != nil {
+		return ""
+	}
+	switch tr := strings.TrimSpace(string(out)); tr {
+	case "smpte2084", "arib-std-b67":
+		return tr
+	}
+	return ""
+}
+
 // recompressVideo invokes ffmpeg to transcode src into dst, fitting the
 // frame inside maxEdge × maxEdge (aspect preserved, never upscaled) and
 // using libx264 at the given CRF for the video stream. Audio is re-encoded
@@ -368,22 +449,28 @@ func recompressVideo(ctx context.Context, src, dst string, maxEdge, crf int) err
 	// The trailing -2 rounding ensures both axes stay even (required by
 	// libx264's chroma subsampling).
 	vf := fmt.Sprintf("scale=w=%d:h=%d:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2", maxEdge, maxEdge)
-	tmp := dst + ".tmp.mp4"
-	args := []string{
-		"-loglevel", "error",
-		"-y",
-		"-i", src,
-		"-vf", vf,
-		"-c:v", "libx264",
-		"-preset", "medium",
-		"-crf", fmt.Sprintf("%d", crf),
-		"-c:a", "aac",
-		"-b:a", "128k",
-		"-movflags", "+faststart",
-		tmp,
+	transfer := hdrTransfer(ctx, src)
+	tonemap := transfer != "" && haveToneMapFilters()
+	tmp, err := claimTemp(dst)
+	if err != nil {
+		return err
 	}
-	if _, err := tools.Run(ctx, nil, "ffmpeg", args...); err != nil {
-		os.Remove(tmp)
+	if tonemap {
+		err = runVideoRecompress(ctx, src, tmp, hdrToneMapFilter(transfer)+","+vf, crf, true)
+		if err != nil && ctx.Err() == nil {
+			// A source zscale cannot convert: export it untone-mapped (still
+			// 8-bit and BT.709-tagged) rather than not at all. The failed run
+			// removed its temp, so claim a fresh one.
+			tonemap = false
+			if tmp, err = claimTemp(dst); err != nil {
+				return err
+			}
+		}
+	}
+	if !tonemap {
+		err = runVideoRecompress(ctx, src, tmp, vf, crf, transfer != "")
+	}
+	if err != nil {
 		return err
 	}
 	if err := publishTemp(tmp, dst); err != nil {
@@ -393,5 +480,42 @@ func recompressVideo(ctx context.Context, src, dst string, maxEdge, crf int) err
 	// not encode time. Best-effort, matching fsutil.CopyTo's ignored Chtimes
 	// error.
 	_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
+	return nil
+}
+
+// runVideoRecompress runs recompressVideo's ffmpeg pass into tmp with the
+// video filter vf. hdr tags the output BT.709. tmp is removed on failure.
+func runVideoRecompress(ctx context.Context, src, tmp, vf string, crf int, hdr bool) error {
+	args := []string{
+		"-loglevel", "error",
+		"-y",
+		"-i", src,
+		"-vf", vf,
+		"-c:v", "libx264",
+		"-preset", "medium",
+		"-crf", fmt.Sprintf("%d", crf),
+		// 8-bit 4:2:0 High profile (SM-5): libx264 otherwise keeps a 10-bit
+		// or 4:2:2 source's pixel format and writes High 10 / High 4:2:2,
+		// which browsers, phones and messengers cannot decode.
+		"-pix_fmt", "yuv420p",
+		"-profile:v", "high",
+	}
+	if hdr {
+		// PQ/HLG pixels are tone-mapped to SDR when zscale is built in;
+		// either way the 8-bit output is tagged BT.709 so players don't apply
+		// an HDR transfer to it.
+		args = append(args, "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709")
+	}
+	args = append(args,
+		"-c:a", "aac",
+		"-b:a", "128k",
+		"-movflags", "+faststart",
+		"-f", "mp4",
+		tmp,
+	)
+	if _, err := tools.Run(ctx, nil, "ffmpeg", args...); err != nil {
+		os.Remove(tmp)
+		return err
+	}
 	return nil
 }

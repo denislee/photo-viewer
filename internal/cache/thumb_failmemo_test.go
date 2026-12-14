@@ -112,3 +112,34 @@ func TestPathFailureMemoBypassedByNewerSource(t *testing.T) {
 		t.Fatalf("Path with newer source mtime: %v", err)
 	}
 }
+
+// TestWriteRenditionEmptyOutputIsMemoizedFailure pins TH-1: a generator that
+// returns nil but leaves its (pre-created) temp empty must count as a failed
+// generation — no 0-byte rendition renamed into place, and the failure
+// memoized so the next request does not fork the generator again.
+func TestWriteRenditionEmptyOutputIsMemoizedFailure(t *testing.T) {
+	store, err := NewThumbStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(t.TempDir(), "clip.mp4")
+	e := failMemoEntry(t, src, []byte("video bytes"))
+	dst := store.thumbPath(e.ThumbID)
+
+	err = store.writeRendition(e, dst, true, func(string) error { return nil })
+	if err == nil {
+		t.Fatal("writeRendition accepted an empty generator output")
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatalf("empty rendition renamed into place (stat err = %v)", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(dst), "*.tmp")); len(left) != 0 {
+		t.Fatalf("temp files left behind: %v", left)
+	}
+	store.flightMu.Lock()
+	_, memoized := store.failed[e.ThumbID]
+	store.flightMu.Unlock()
+	if !memoized {
+		t.Fatal("empty generator output was not memoized as a failure")
+	}
+}

@@ -108,14 +108,14 @@ func TestBackfillPagesMissingDates(t *testing.T) {
 	var calls atomic.Int64
 	var once sync.Once
 	orig := mediaDateProber
-	mediaDateProber = func(string) time.Time {
+	mediaDateProber = func(string) (time.Time, bool) {
 		calls.Add(1)
 		once.Do(func() {
 			if err := c.index.Clear(); err != nil {
 				t.Error(err)
 			}
 		})
-		return mtime
+		return mtime, true
 	}
 	t.Cleanup(func() { mediaDateProber = orig })
 

@@ -174,6 +174,11 @@ type ThumbStore struct {
 	// rule, until MigrateThumbStamps converts the directory.
 	legacy atomic.Bool
 
+	// coarseMtime is set when the store's filesystem cannot hold an odd-second
+	// mtime (FAT's 2 s granularity), probed once at construction. Only then
+	// does freshInfo allow a stamp one second off its source (TH-6).
+	coarseMtime bool
+
 	// Singleflight: concurrent Path() calls for the same thumb id share one
 	// generation. The first caller stores a channel here; followers wait on
 	// it and re-stat the result. Keyed by thumb id.
@@ -261,6 +266,7 @@ func newStore(cacheDir, subdir string, size int, cpuSem, extSem *prioSem, fam *f
 		failed:   make(map[string]failMemo),
 	}
 	s.legacy.Store(!initStampMarker(d))
+	s.coarseMtime = coarseMtimes(d)
 	if fam == nil {
 		fam = &family{stores: map[string]*ThumbStore{}}
 	}
@@ -289,6 +295,32 @@ func initStampMarker(dir string) bool {
 		}
 	}
 	return os.WriteFile(marker, nil, 0o644) == nil
+}
+
+// coarseMtimeProbe is the odd-second mtime coarseMtimes stamps on its probe
+// file; a filesystem that stores mtimes at 2 s granularity cannot keep it.
+var coarseMtimeProbe = time.Unix(1_700_000_001, 0)
+
+// coarseMtimes reports whether dir's filesystem rounds mtimes to more than a
+// second: it stamps a probe file with an odd-second mtime and reads it back.
+// A probe that cannot be written or read is treated as coarse, the lenient
+// (pre-TH-6) rule, so an odd filesystem never makes every rendition stale.
+func coarseMtimes(dir string) bool {
+	f, err := os.CreateTemp(dir, ".mtime-probe-*")
+	if err != nil {
+		return true
+	}
+	name := f.Name()
+	f.Close()
+	defer os.Remove(name)
+	if err := os.Chtimes(name, coarseMtimeProbe, coarseMtimeProbe); err != nil {
+		return true
+	}
+	info, err := os.Stat(name)
+	if err != nil {
+		return true
+	}
+	return info.ModTime().Unix() != coarseMtimeProbe.Unix()
 }
 
 // Tier returns the sibling store at <cacheDir>/<subdir> generating size px
@@ -527,7 +559,7 @@ func (s *ThumbStore) PathInfoCtx(ctx context.Context, e Entry, prio Prio) (strin
 	// family's base tier its rendition too, from our file (TC-04). It runs at
 	// the caller's priority, since the caller is still waiting on it.
 	if fromSource {
-		s.fanOut(e, dst, prio)
+		s.fanOut(e, dst, prio, f.promoted)
 	}
 	info, ok := s.fresh(dst, e.ModTime)
 	if !ok {
@@ -578,6 +610,19 @@ func (s *ThumbStore) writeRendition(e Entry, dst string, memo bool, gen func(tmp
 		os.Remove(tmp)
 		// A request its caller gave up on says nothing about the source.
 		if memo && !errors.Is(err, errAbandoned) {
+			s.memoFail(e, err)
+		}
+		return err
+	}
+	// A generator that reports success but leaves the temp empty (ffmpeg can
+	// exit 0 having encoded nothing) produced no rendition: fresh() would
+	// reject the renamed file, and every later request would run the
+	// generator again. Count it as a generation failure so the memo holds it
+	// off (TH-1).
+	if info, err := os.Stat(tmp); err == nil && info.Size() == 0 {
+		os.Remove(tmp)
+		err = fmt.Errorf("thumb for %s: generator wrote an empty file", e.Path)
+		if memo {
 			s.memoFail(e, err)
 		}
 		return err
@@ -700,7 +745,12 @@ func (s *ThumbStore) derive(reqCtx context.Context, src, dst string, prio Prio, 
 // fork for a video). Larger tiers are never fanned out to: they cost much
 // more and only big cells or the viewer want them. Best-effort and
 // non-blocking: a sibling already generating e is left to finish on its own.
-func (s *ThumbStore) fanOut(e Entry, src string, prio Prio) {
+//
+// fanOut runs while the caller still holds its own flight, so an interactive
+// caller joining that flight (B-11) is waiting on the fan-out too: leaderPromoted
+// (the caller's flight's promoted channel) promotes the base-tier flight, whose
+// slot wait then moves to the interactive queue (TH-4).
+func (s *ThumbStore) fanOut(e Entry, src string, prio Prio, leaderPromoted <-chan struct{}) {
 	var base *ThumbStore
 	for _, t := range s.fam.list() {
 		if base == nil || t.size < base.size {
@@ -723,6 +773,15 @@ func (s *ThumbStore) fanOut(e Entry, src string, prio Prio) {
 	base.inflight[e.ThumbID] = f
 	base.flightMu.Unlock()
 	defer base.endFlight(e.ThumbID, f)
+	if leaderPromoted != nil {
+		go func() {
+			select {
+			case <-leaderPromoted:
+				f.promote()
+			case <-f.done:
+			}
+		}()
+	}
 	if _, ok := base.fresh(dst, e.ModTime); ok {
 		return
 	}
@@ -768,9 +827,12 @@ func (s *ThumbStore) fresh(dst string, srcMod time.Time) (os.FileInfo, bool) {
 // freshInfo reports whether a rendition with this FileInfo belongs to the
 // source version with mtime srcMod. It must be non-empty (a crash between
 // rename and writeback can leave a zero-byte file) and stamped with srcMod
-// (TC-02). The comparison allows one second either way, because FAT stores
-// mtimes at 2 s granularity and a cache on an SD card would otherwise never
-// be fresh for odd-second sources. In legacy mode a rendition newer than its
+// (TC-02). On a filesystem with coarse mtimes (coarseMtime) the comparison
+// allows one second either way, because FAT stores mtimes at 2 s granularity
+// and a cache on an SD card would otherwise never be fresh for odd-second
+// sources; everywhere else the stamp must match exactly, so a source rewritten
+// a second after its rendition was made is regenerated (TH-6). In legacy mode
+// a rendition newer than its
 // source (generation time) is also accepted. A zero srcMod (no known source
 // time) accepts any non-empty file.
 func (s *ThumbStore) freshInfo(info os.FileInfo, srcMod time.Time) bool {
@@ -781,7 +843,10 @@ func (s *ThumbStore) freshInfo(info os.FileInfo, srcMod time.Time) bool {
 		return true
 	}
 	d := info.ModTime().Unix() - srcMod.Unix()
-	return (d >= -1 && d <= 1) || (d > 0 && s.legacy.Load())
+	if d == 0 || (s.coarseMtime && d >= -1 && d <= 1) {
+		return true
+	}
+	return d > 0 && s.legacy.Load()
 }
 
 func (s *ThumbStore) semFor(t scan.MediaType) *prioSem {

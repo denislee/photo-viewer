@@ -66,9 +66,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if ct := mimeFor(e.Path); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
+	w.Header().Set("Content-Type", mimeFor(e.Path)) // never sniffed (WS-5)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	// Make browser save with the original filename instead of the opaque id.
 	w.Header().Set("Content-Disposition",
@@ -239,10 +237,12 @@ func needsHLS(path string) bool {
 	}
 }
 
-// mimeFor returns a content type for common extensions. The Go stdlib's
-// http.ServeFile sniffs content from the first 512 bytes if we leave the
-// header unset, but that misclassifies HEIC and CR2 — set explicitly when
-// we can so browsers don't try to render RAW as plain text.
+// mimeFor returns the content type for path's extension, and
+// application/octet-stream for anything it doesn't know (RAW, unusual video
+// containers). It never returns "": with the header unset http.ServeFile falls
+// back to mime.TypeByExtension and then to server-side http.DetectContentType
+// sniffing, which X-Content-Type-Options: nosniff cannot stop — a crafted
+// x.dng starting with "<html><script>" would be served as text/html (WS-5).
 func mimeFor(path string) string {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
@@ -270,6 +270,14 @@ func mimeFor(path string) string {
 		return "video/x-matroska"
 	case ".avi":
 		return "video/x-msvideo"
+	case ".avif":
+		return "image/avif"
+	case ".3gp":
+		return "video/3gpp"
+	case ".mts", ".m2ts":
+		return "video/mp2t"
+	case ".mpg", ".mpeg":
+		return "video/mpeg"
 	}
-	return ""
+	return "application/octet-stream"
 }

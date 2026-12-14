@@ -123,7 +123,9 @@ func (s *Server) handleAPIFavorite(w http.ResponseWriter, r *http.Request) {
 	// same-origin POSTs (per the Fetch standard). Rejecting any non-empty
 	// Origin would 403 every real-browser favorite toggle, so treat an
 	// Origin whose host matches the page host (r.Host) as same-origin and
-	// only reject a genuine cross-origin one.
+	// only reject a genuine cross-origin one. hostGuard (WS-1) has already
+	// checked both r.Host and Origin against the bind's Host allowlist, so a
+	// DNS-rebound name never gets this far.
 	if origin := r.Header.Get("Origin"); origin != "" {
 		u, err := url.Parse(origin)
 		if err != nil || u.Host != r.Host {
@@ -156,11 +158,17 @@ func (s *Server) handleAPIFavorite(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	want := !e.Favorite
+	// An explicit "on" is idempotent; an omitted one toggles atomically in
+	// SQL, so two quick presses can't both read 0 and both write 1 (WS-4).
+	var want bool
+	var err error
 	if req.On != nil {
 		want = *req.On
+		err = s.index.SetFavorite(e.Path, want)
+	} else {
+		want, err = s.index.ToggleFavorite(e.Path)
 	}
-	if err := s.index.SetFavorite(e.Path, want); err != nil {
+	if err != nil {
 		http.Error(w, "set favorite failed", http.StatusInternalServerError)
 		return
 	}

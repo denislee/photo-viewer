@@ -35,6 +35,14 @@ func handleViewerKey(ke key.Event, viewer *Viewer, grid *Grid, ctrl *Controller,
 		return
 	}
 
+	// Ctrl+Z undoes the last people edit, as the toast of a face tag made
+	// here says (UR-3).
+	if ke.Name == "Z" && ke.Modifiers.Contain(key.ModCtrl) {
+		ctrl.UndoPeople()
+		w.Invalidate()
+		return
+	}
+
 	// Esc first backs out of a zoom, then closes the viewer.
 	if ke.Name == key.NameEscape && viewer.Zoomed() {
 		viewer.ResetZoom()

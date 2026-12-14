@@ -8,7 +8,9 @@ import (
 	"sync"
 
 	"gioui.org/layout"
+	"gioui.org/unit"
 	"gioui.org/widget"
+	"gioui.org/widget/material"
 
 	"github.com/dns/photo-viewer/internal/cache"
 	"github.com/dns/photo-viewer/internal/format"
@@ -19,19 +21,30 @@ import (
 type storageSection struct {
 	host *SettingsView
 
-	emptyTrashBtn widget.Clickable
-	clearThumbBtn widget.Clickable
+	emptyTrashBtn   widget.Clickable
+	emptyConfirmBtn widget.Clickable
+	emptyCancelBtn  widget.Clickable
+	clearThumbBtn   widget.Clickable
+
+	// emptyConfirm is the pending "Permanently delete …?" prompt of Empty
+	// Trash ("" = none): emptying is irreversible, so it takes two clicks
+	// (UV-3). Reset by show. UI goroutine only.
+	emptyConfirm string
 
 	mu       sync.Mutex
 	trashMsg string
 	thumbMsg string
 	hlsMsg   string // the web server's HLS segment cache size, "" until measured
 	hlsGen   int    // bumps per show, so a late measurement can't overwrite a newer one
+	// emptying is true while an EmptyTrash is in flight; clicks are ignored
+	// meanwhile so a double click cannot start two (UV-3).
+	emptying bool
 }
 
 func (s *storageSection) id() string { return "storage" }
 
 func (s *storageSection) show(Config) {
+	s.emptyConfirm = ""
 	s.setTrashMsg(s.trashStatus())
 	s.setThumbMsg("Thumbnails are kept across Rebuild and regenerated when a file changes")
 	s.measureHLS()
@@ -123,18 +136,13 @@ func (s *storageSection) layout(gtx layout.Context, th *Theme) layout.Dimensions
 		return layout.Dimensions{}
 	}
 	if s.emptyTrashBtn.Clicked(gtx) {
-		s.setTrashMsg("Emptying trash...")
-		ctrl.EmptyTrash(func(count int, bytes int64, err error) {
-			switch {
-			case err != nil:
-				s.setTrashMsg(fmt.Sprintf("Empty trash failed: %v", err))
-			case count == 0:
-				s.setTrashMsg("Trash is empty")
-			default:
-				s.setTrashMsg(fmt.Sprintf("Wiped %d item(s), freed %s", count, format.Bytes(bytes)))
-			}
-			s.host.redraw()
-		})
+		s.requestEmpty(ctrl.TrashStats)
+	}
+	if s.emptyCancelBtn.Clicked(gtx) {
+		s.emptyConfirm = ""
+	}
+	if s.emptyConfirmBtn.Clicked(gtx) {
+		s.confirmEmpty(ctrl.EmptyTrash)
 	}
 	if s.clearThumbBtn.Clicked(gtx) {
 		s.setThumbMsg("Clearing thumbnail cache...")
@@ -156,7 +164,7 @@ func (s *storageSection) layout(gtx layout.Context, th *Theme) layout.Dimensions
 		layout.Rigid(sectionHeader(th, "Storage & maintenance",
 			"Deleted files go to the trash first, so they can be restored until it is emptied.")),
 		vspace(8),
-		layout.Rigid(statusLine(th, msg, &s.emptyTrashBtn, "Empty Trash")),
+		layout.Rigid(s.trashRow(th, msg)),
 		vspace(6),
 		layout.Rigid(statusLine(th, thumbMsg, &s.clearThumbBtn, "Clear thumbnail cache")),
 	}
@@ -172,6 +180,77 @@ func (s *storageSection) layout(gtx layout.Context, th *Theme) layout.Dimensions
 		rows = append(rows, layout.Rigid(mutedText(th, p)))
 	}
 	return column(gtx, rows...)
+}
+
+// requestEmpty is the first Empty Trash click: it arms the confirmation
+// with what would be deleted. Ignored while an empty is in flight.
+func (s *storageSection) requestEmpty(stats func() (int, int64)) {
+	s.mu.Lock()
+	busy := s.emptying
+	s.mu.Unlock()
+	if busy {
+		return
+	}
+	count, bytes := stats()
+	if count == 0 {
+		s.emptyConfirm = ""
+		s.setTrashMsg("Trash is empty")
+		return
+	}
+	s.emptyConfirm = fmt.Sprintf("Permanently delete %d item(s) (%s)? This cannot be undone.", count, format.Bytes(bytes))
+}
+
+// confirmEmpty is the second click: it empties the trash once, provided the
+// confirmation is armed and no empty is already running.
+func (s *storageSection) confirmEmpty(empty func(done func(count int, bytes int64, err error))) {
+	if s.emptyConfirm == "" {
+		return
+	}
+	s.emptyConfirm = ""
+	s.mu.Lock()
+	if s.emptying {
+		s.mu.Unlock()
+		return
+	}
+	s.emptying = true
+	s.trashMsg = "Emptying trash..."
+	s.mu.Unlock()
+	empty(func(count int, bytes int64, err error) {
+		var msg string
+		switch {
+		case err != nil:
+			msg = fmt.Sprintf("Empty trash failed: %v", err)
+		case count == 0:
+			msg = "Trash is empty"
+		default:
+			msg = fmt.Sprintf("Wiped %d item(s), freed %s", count, format.Bytes(bytes))
+		}
+		s.mu.Lock()
+		s.emptying = false
+		s.trashMsg = msg
+		s.mu.Unlock()
+		if s.host != nil {
+			s.host.redraw()
+		}
+	})
+}
+
+// trashRow is the trash status with Empty Trash, or the armed confirmation
+// with its Delete / Cancel buttons.
+func (s *storageSection) trashRow(th *Theme, msg string) layout.Widget {
+	if s.emptyConfirm == "" {
+		return statusLine(th, msg, &s.emptyTrashBtn, "Empty Trash")
+	}
+	prompt := s.emptyConfirm
+	return func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Flexed(1, bodyText(th, prompt)),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+			layout.Rigid(material.Button(th.Theme, &s.emptyConfirmBtn, "Delete permanently").Layout),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+			layout.Rigid(material.Button(th.Theme, &s.emptyCancelBtn, "Cancel").Layout),
+		)
+	}
 }
 
 // storagePathRows labels the resolved locations, skipping unknown ones.

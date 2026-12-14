@@ -43,6 +43,21 @@ type peopleCard struct {
 	group  cache.Group
 }
 
+// peopleCardKey identifies a card across snapshots: its clickable is keyed by
+// it, so a press/release spanning a reload that re-orders the cards can only
+// activate the card that was pressed (UV-5).
+type peopleCardKey struct {
+	kind peopleCardKind
+	id   int64
+}
+
+func (c peopleCard) key() peopleCardKey {
+	if c.kind == cardKindGroup {
+		return peopleCardKey{kind: c.kind, id: c.group.ClusterID}
+	}
+	return peopleCardKey{kind: c.kind, id: c.person.ID}
+}
+
 // peopleBlockKind is the kind of one widget.List row in the overview.
 type peopleBlockKind uint8
 
@@ -117,8 +132,14 @@ type PeoplePane struct {
 	smallBtn   widget.Clickable
 	hiddenBtn  widget.Clickable
 
-	cardClicks []*widget.Clickable
-	suggClicks []*widget.Clickable
+	// cardClicks and suggClicks are keyed by card identity and suggested
+	// person id, not by position (UV-5); ensureClicks prunes them to the
+	// current lists whenever those change.
+	cardClicks map[peopleCardKey]*widget.Clickable
+	suggClicks map[int64]*widget.Clickable
+	// clicksFor/clicksSugg are the lists the clickables were last sized for.
+	clicksFor  []peopleCard
+	clicksSugg []PersonSuggestion
 
 	// active is set by Layout and cleared by Release, so the window can call
 	// Release on every frame away from People at no cost.
@@ -147,6 +168,7 @@ func (p *PeoplePane) Release() {
 	p.memo = peopleMemo{}
 	p.cardBlock = nil
 	p.cardClicks, p.suggClicks = nil, nil
+	p.clicksFor, p.clicksSugg = nil, nil
 	if p.ctrl != nil {
 		p.ctrl.releasePeopleFull()
 	}
@@ -226,26 +248,71 @@ func (p *PeoplePane) colsOr1() int {
 	return p.cols
 }
 
-// ensureClicks sizes the card and suggestion clickables, reusing their
-// backing arrays across frames.
-func (p *PeoplePane) ensureClicks(cards, sugg int) {
-	ensure := func(list []*widget.Clickable, n int) []*widget.Clickable {
-		if cap(list) < n {
-			grown := make([]*widget.Clickable, n, max(n+n/5, n+8))
-			copy(grown, list)
-			list = grown
-		} else {
-			list = list[:n]
-		}
-		for i := range list {
-			if list[i] == nil {
-				list[i] = &widget.Clickable{}
+// ensureClicks keeps one clickable per card and per suggestion, keyed by
+// identity: a card keeps its clickable (and any press in progress) when a
+// reload moves it, and clickables of cards that left the lists are dropped.
+// It only does work when the lists changed.
+func (p *PeoplePane) ensureClicks(cards []peopleCard, sugg []PersonSuggestion) {
+	if !sameSlice(cards, p.clicksFor) || p.cardClicks == nil {
+		next := make(map[peopleCardKey]*widget.Clickable, len(cards))
+		for _, c := range cards {
+			k := c.key()
+			if cl := p.cardClicks[k]; cl != nil {
+				next[k] = cl
+			} else {
+				next[k] = &widget.Clickable{}
 			}
 		}
-		return list
+		p.cardClicks, p.clicksFor = next, cards
 	}
-	p.cardClicks = ensure(p.cardClicks, cards)
-	p.suggClicks = ensure(p.suggClicks, sugg)
+	if !sameSlice(sugg, p.clicksSugg) || p.suggClicks == nil {
+		next := make(map[int64]*widget.Clickable, len(sugg))
+		for _, sg := range sugg {
+			if cl := p.suggClicks[sg.Person.ID]; cl != nil {
+				next[sg.Person.ID] = cl
+			} else {
+				next[sg.Person.ID] = &widget.Clickable{}
+			}
+		}
+		p.suggClicks, p.clicksSugg = next, sugg
+	}
+}
+
+// sameSlice reports whether a and b are the same slice (same backing array
+// start and length); a fresh snapshot always allocates new slices.
+func sameSlice[T any](a, b []T) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return len(a) == 0 || &a[0] == &b[0]
+}
+
+// cardClick is the clickable of card c (ensureClicks must have run for the
+// current card list).
+func (p *PeoplePane) cardClick(c peopleCard) *widget.Clickable {
+	cl := p.cardClicks[c.key()]
+	if cl == nil {
+		// Only reachable if a card is drawn before ensureClicks saw it.
+		cl = &widget.Clickable{}
+		if p.cardClicks == nil {
+			p.cardClicks = map[peopleCardKey]*widget.Clickable{}
+		}
+		p.cardClicks[c.key()] = cl
+	}
+	return cl
+}
+
+// suggClick is the clickable of the suggestion for person id.
+func (p *PeoplePane) suggClick(id int64) *widget.Clickable {
+	cl := p.suggClicks[id]
+	if cl == nil {
+		cl = &widget.Clickable{}
+		if p.suggClicks == nil {
+			p.suggClicks = map[int64]*widget.Clickable{}
+		}
+		p.suggClicks[id] = cl
+	}
+	return cl
 }
 
 // statusText is the muted toolbar status: the in-flight detection pass, else
@@ -393,9 +460,9 @@ func (p *PeoplePane) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	}
 	cards := p.cards()
 	p.clampSelection()
-	p.ensureClicks(len(cards), len(p.snap.Suggestions))
-	for i := range p.suggClicks {
-		if p.suggClicks[i].Clicked(gtx) {
+	p.ensureClicks(cards, p.snap.Suggestions)
+	for i, sg := range p.snap.Suggestions {
+		if p.suggClick(sg.Person.ID).Clicked(gtx) {
 			p.openSuggestion(i)
 		}
 	}
@@ -582,7 +649,7 @@ func (p *PeoplePane) layoutSuggestion(gtx layout.Context, th *Theme, b peopleBlo
 	}
 	s := p.snap.Suggestions[b.suggIdx]
 	text := fmt.Sprintf("%d photos might be %s", s.Photos, s.Person.Name)
-	click := p.suggClicks[b.suggIdx]
+	click := p.suggClick(s.Person.ID)
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Label(th.Theme, unit.Sp(13), text)
@@ -611,7 +678,8 @@ func (p *PeoplePane) layoutCardRow(gtx layout.Context, th *Theme, cards []people
 // layoutCard draws one person/group card: round avatar, name and muted count,
 // with the cursor's accent border when selected.
 func (p *PeoplePane) layoutCard(gtx layout.Context, th *Theme, c peopleCard, idx int) layout.Dimensions {
-	if idx >= 0 && idx < len(p.cardClicks) && p.cardClicks[idx].Clicked(gtx) {
+	click := p.cardClick(c)
+	if click.Clicked(gtx) {
 		p.selected = idx
 		p.activate(c)
 	}
@@ -640,7 +708,6 @@ func (p *PeoplePane) layoutCard(gtx layout.Context, th *Theme, c peopleCard, idx
 	avatarPx := gtx.Dp(unit.Dp(peopleAvatarDp))
 	pad := layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(8), Left: unit.Dp(6), Right: unit.Dp(6)}
 
-	click := p.cardClicks[idx]
 	return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		gtx.Constraints.Min.X = cardW
 		gtx.Constraints.Max.X = cardW

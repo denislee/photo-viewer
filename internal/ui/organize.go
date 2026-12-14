@@ -21,11 +21,20 @@ import (
 	"github.com/dns/photo-viewer/internal/workpool"
 )
 
-// mediaDateProber is the metadata-date lookup used by the Re-file scan,
-// indirected through a package var so tests can substitute a counting stub and
-// assert the persisted media_date cache spares the second scan from re-probing
-// (U-14). Production always uses scan.GetMediaDate.
-var mediaDateProber = scan.GetMediaDate
+// mediaDateProber is the metadata-date lookup used by the Re-file scan and the
+// backfill, indirected through a package var so tests can substitute a
+// counting stub and assert the persisted media_date cache spares the second
+// scan from re-probing (U-14). It returns scan.GetMediaDate's answer and
+// whether that answer may be cached: false when the metadata could not be read
+// (exiftool missing or timed out, file unreadable), because the mtime fallback
+// would otherwise be stored as the capture date for good (IM-3).
+var mediaDateProber = probeMediaDateForCache
+
+// probeMediaDateForCache is mediaDateProber's production implementation.
+func probeMediaDateForCache(path string) (time.Time, bool) {
+	t, _, err := scan.ProbeMediaDate(path)
+	return t, err == nil
+}
 
 // refileKind says why Re-file by date plans to move a group.
 type refileKind int
@@ -86,7 +95,15 @@ type OrganizeView struct {
 	cancelBtn   widget.Clickable
 	organizeBtn widget.Clickable
 	looseCheck  widget.Bool // also file loose videos (re-scans on change)
-	planList    widget.List
+	// looseWanted mirrors looseCheck.Value under mu, so a re-scan started off
+	// the UI goroutine (finishScan) reads the option without touching the
+	// widget. rescanPending: the option changed while a scan ran; that scan
+	// was cancelled and finishScan starts the new one (IM-4). scanLoose is
+	// the loose-video root the current (or last) scan was started with.
+	looseWanted   bool
+	rescanPending bool
+	scanLoose     string
+	planList      widget.List
 
 	// applyMove keeps the index + thumbnail store consistent after each on-disk
 	// rename in the move pass; refreshActive repaints the grid once at the end;
@@ -141,6 +158,7 @@ func (v *OrganizeView) Show(idx *cache.Index) {
 	}
 	v.Open = true
 	v.idx = idx
+	v.looseWanted = v.looseCheck.Value
 	v.mu.Unlock()
 	v.rescan()
 }
@@ -148,25 +166,55 @@ func (v *OrganizeView) Show(idx *cache.Index) {
 // rescan starts a fresh scan pass with the current options.
 func (v *OrganizeView) rescan() {
 	v.mu.Lock()
+	start := v.startScanLocked()
+	v.mu.Unlock()
+	if start != nil {
+		start()
+	}
+}
+
+// startScanLocked prepares a scan pass with the current options and returns
+// the function that launches it (call it after releasing mu), or nil when a
+// pass is already running or there is no index. v.mu must be held.
+func (v *OrganizeView) startScanLocked() func() {
 	if v.scanning || v.running || v.idx == nil {
-		v.mu.Unlock()
-		return
+		return nil
 	}
 	idx := v.idx
 	v.plan = nil
 	v.fileTime = 0
 	v.scanning = true
+	v.rescanPending = false
 	v.statusMsg = "Preparing library scan..."
 	v.log.reset()
 	ctx, cancel := context.WithCancel(context.Background())
 	v.scanCancel = cancel
 	loose := ""
-	if v.looseCheck.Value && v.looseTarget != nil {
+	if v.looseWanted && v.looseTarget != nil {
 		loose = v.looseTarget()
 	}
-	v.mu.Unlock()
+	v.scanLoose = loose
+	return func() { go v.scanRefile(ctx, cancel, idx, loose) }
+}
 
-	go v.scanRefile(ctx, cancel, idx, loose)
+// setLooseVideos records the "Also file loose videos" option and re-scans
+// with it. A scan already running was planned with the old option, so it is
+// cancelled and the new one starts as soon as it has wound down; otherwise
+// its plan could still hold ticked loose-video moves the user just turned
+// off (IM-4).
+func (v *OrganizeView) setLooseVideos(on bool) {
+	v.mu.Lock()
+	v.looseWanted = on
+	if v.scanning {
+		v.rescanPending = true
+		if v.scanCancel != nil {
+			v.scanCancel()
+		}
+		v.mu.Unlock()
+		return
+	}
+	v.mu.Unlock()
+	v.rescan()
 }
 
 func (v *OrganizeView) Close() {
@@ -277,8 +325,13 @@ func (v *OrganizeView) scanRefile(ctx context.Context, cancel context.CancelFunc
 		// the exiftool round trip; a miss is probed once and persisted.
 		meta := c.e.MediaDate
 		if !c.e.HasMediaDate {
-			meta = mediaDateProber(c.e.Path)
-			_ = idx.SetProbedMediaDate(c.e.Path, meta)
+			var cacheable bool
+			meta, cacheable = mediaDateProber(c.e.Path)
+			// A failed read is used for this scan only (it is the file
+			// time, so the file is never moved) and probed again next time.
+			if cacheable {
+				_ = idx.SetProbedMediaDate(c.e.Path, meta)
+			}
 		}
 		c.own, c.byFile = refileDate(meta, c.e.ModTime)
 		v.bumpProgress()
@@ -374,6 +427,19 @@ func planRefile(cands []*refileCand, looseRoot string) ([]*refileGroup, int) {
 // finishScan publishes a scan pass's plan and status line.
 func (v *OrganizeView) finishScan(ctx context.Context, plan []*refileGroup, fileTime int, err error) {
 	v.mu.Lock()
+	if v.rescanPending {
+		// The options changed while this pass ran: discard its plan and
+		// start over with them, without a window where the stale plan
+		// could be applied (IM-4).
+		v.scanning = false
+		v.scanCancel = nil
+		start := v.startScanLocked()
+		v.mu.Unlock()
+		if start != nil {
+			start()
+		}
+		return
+	}
 	defer v.mu.Unlock()
 	v.plan = plan
 	v.fileTime = fileTime
@@ -604,6 +670,7 @@ func (v *OrganizeView) Layout(gtx layout.Context, th *Theme, root string) layout
 		// Cancel whichever pass is actually in flight. The scan and move keep
 		// separate cancel funcs, so cancelling one never aborts the other.
 		if v.scanning && v.scanCancel != nil {
+			v.rescanPending = false
 			v.scanCancel()
 		} else if v.running && v.moveCancel != nil {
 			v.moveCancel()
@@ -614,7 +681,7 @@ func (v *OrganizeView) Layout(gtx layout.Context, th *Theme, root string) layout
 		v.startRefile()
 	}
 	if v.looseCheck.Update(gtx) {
-		v.rescan()
+		v.setLooseVideos(v.looseCheck.Value)
 	}
 
 	progressDone, progressMax := v.progress.load()

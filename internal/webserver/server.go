@@ -95,6 +95,10 @@ type Server struct {
 	mu   sync.Mutex
 	srv  *http.Server
 	addr string // resolved listen address (host:port) once running
+	// bindHost is the host the next handler() is built for (WS-1's Host
+	// allowlist). Start sets it under mu; tests leave it "" — the strict
+	// loopback policy.
+	bindHost string
 
 	// HLS on-the-fly transcode state (see hls.go). Lazily initialised by
 	// hlsInit so New stays a plain literal. hlsSem bounds concurrent ffmpeg
@@ -193,6 +197,9 @@ func (s *Server) handler(password string) http.Handler {
 	if password != "" {
 		handler = basicAuth(handler, password)
 	}
+	// Host/Origin allowlist (WS-1) before auth and every route, so a
+	// DNS-rebinding page never reaches a handler.
+	handler = hostGuard(handler, s.bindHost)
 	// Drop clients that stop reading (ML-29): the server has no total
 	// WriteTimeout, so a per-write stall deadline is the only bound.
 	handler = writeStallDeadline(handler)
@@ -216,6 +223,12 @@ func (s *Server) Start(host string, port int, password string) error {
 	if err != nil {
 		s.mu.Unlock()
 		return err
+	}
+	// net.Listen on "" listens on every interface, so build the LAN Host
+	// policy for it, not the loopback one handler() uses for "" in tests.
+	s.bindHost = host
+	if host == "" {
+		s.bindHost = "0.0.0.0"
 	}
 	srv := &http.Server{
 		Handler:      s.handler(password),

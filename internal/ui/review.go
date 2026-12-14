@@ -7,9 +7,11 @@ import (
 	"log"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"gioui.org/io/key"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
@@ -25,6 +27,11 @@ const (
 	reviewCellDp = 96
 	reviewGapDp  = 8
 )
+
+// reviewReloadEvery rate-limits the reloads a running detection pass causes:
+// its cluster churn moves the people version about twice a second, and each
+// reload re-reads and re-sorts every embedding of the target (UV-4).
+const reviewReloadEvery = 2 * time.Second
 
 // ReviewTarget says what a ReviewView is reviewing:
 //
@@ -72,6 +79,8 @@ type ReviewView struct {
 	clicks []*widget.Clickable
 	// pendingScroll asks the next Layout to bring the cursor row into view.
 	pendingScroll bool
+	// lastLoad is when Layout last started a reload (reviewReloadEvery).
+	lastLoad time.Time
 
 	picker personPicker
 
@@ -138,6 +147,15 @@ func (r *ReviewView) Close() {
 // the window keeps printable keys away from the app-wide hotkeys.
 func (r *ReviewView) TextInput() bool { return r.picker.Open }
 
+// reloadWait is how long a version-driven reload must still wait: during a
+// detection pass reloads are spaced reviewReloadEvery apart.
+func (r *ReviewView) reloadWait(now time.Time, detecting bool) time.Duration {
+	if !detecting || r.lastLoad.IsZero() {
+		return 0
+	}
+	return max(r.lastLoad.Add(reviewReloadEvery).Sub(now), 0)
+}
+
 // startLoad fetches the target's faces in the background and publishes them
 // with the people version they were read at. A load whose generation is stale
 // (the target changed under it) publishes nothing.
@@ -188,10 +206,24 @@ func (r *ReviewView) targetCopy() ReviewTarget {
 
 // syncFaces publishes a new face list to the UI-goroutine state and drops the
 // cursor/marks that no longer refer to a face (a reload after a verdict can
-// shrink the review set).
+// shrink the review set). The cursor follows its face, not its index: a
+// reload re-sorts the list, and a verdict must not land on the face that
+// slid under the old index (UV-4); it is clamped only when the face is gone.
 func (r *ReviewView) syncFaces(faces []cache.FaceInfo) {
+	cur, hadCursor := r.cursorFace()
 	r.faces = faces
 	r.cursor = min(max(r.cursor, 0), max(len(faces)-1, 0))
+	if hadCursor {
+		for i, f := range faces {
+			if f.ID == cur.ID {
+				if i != r.cursor {
+					r.cursor = i
+					r.pendingScroll = true
+				}
+				break
+			}
+		}
+	}
 	if len(r.marked) == 0 {
 		r.marked = nil
 		return
@@ -416,8 +448,10 @@ func (r *ReviewView) Key(ke key.Event) bool {
 		}
 		return r.moveCursor(1)
 	case "M":
+		// The faces are the ones selected when M was pressed: a reload while
+		// the name is typed may move another face under the cursor (UV-4).
+		ids := r.targets()
 		r.picker.Show(func(personID int64, newName string) {
-			ids := r.targets()
 			if len(ids) == 0 || r.ctrl == nil {
 				return
 			}
@@ -491,7 +525,12 @@ func (r *ReviewView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 		r.mu.Unlock()
 		if !loading {
 			if cur := r.ctrl.PeopleVersion(); cur != ver {
-				r.startLoad(cur)
+				if wait := r.reloadWait(gtx.Now, r.ctrl.FaceDetecting()); wait > 0 {
+					gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(wait)})
+				} else {
+					r.lastLoad = gtx.Now
+					r.startLoad(cur)
+				}
 			}
 		}
 	}

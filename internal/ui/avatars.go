@@ -2,6 +2,7 @@ package ui
 
 import (
 	"container/list"
+	"context"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -172,7 +173,7 @@ func (a *avatarCache) noteDrawn(now time.Time) {
 }
 
 func (a *avatarCache) load(f cache.Face) (paint.ImageOp, image.Point, bool) {
-	path, err := face.Avatar(a.cacheDir, a.idx, a.store, f)
+	path, err := face.Avatar(context.Background(), cache.PrioInteractive, a.cacheDir, a.idx, a.store, f)
 	if err != nil {
 		return paint.ImageOp{}, image.Point{}, false
 	}

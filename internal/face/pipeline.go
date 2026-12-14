@@ -36,6 +36,11 @@ const (
 	// It also caps consecutive failed spawns (with spawnRetryBackoff between
 	// them) before a worker gives up.
 	maxDaemonRespawns = 3
+	// maxPathCrashes is how many times one (path, thumbnail) may crash the
+	// helper before the session stops submitting it (FP-2), so a single bad
+	// file can neither burn a worker's respawn budget nor be retried on
+	// every pass.
+	maxPathCrashes = 2
 )
 
 // daemonIdleTimeout is how long a worker keeps its pv-face-detect daemon
@@ -62,6 +67,9 @@ var spawnRetryBackoff = 30 * time.Second
 // mirror is not retried (B-12): on a persistent DB error every Submit would
 // otherwise re-run the full-table query under the freshness write lock.
 const freshnessRetryBackoff = 10 * time.Second
+
+// loadClusters reads the cluster cache; a seam so tests can fail it (FP-6).
+var loadClusters = (*cache.Index).AllClustersErr
 
 // Job is one unit of face work.
 type Job struct {
@@ -136,6 +144,13 @@ type Pipeline struct {
 	// so a pass whose submits are all rejected as fresh needs this one.
 	freshUse  atomic.Int64
 	idleArmed atomic.Bool
+
+	// crashes counts, per path, the helper crashes its job caused, and
+	// poisoned holds the (path → thumb mtime) that reached maxPathCrashes:
+	// acceptJob refuses them for the rest of the session (FP-2). Both
+	// guarded by freshnessMu; a changed thumbnail is tried again.
+	crashes  map[string]int
+	poisoned map[string]int64
 }
 
 // NewPipeline returns a pipeline. If pv-face-detect is missing, the pipeline
@@ -334,7 +349,7 @@ func (p *Pipeline) acceptJob(j Job) (chan Job, bool) {
 	if !Candidate(j.Entry.Type) {
 		return nil, false
 	}
-	if p.hasFreshCached(j.Entry.Path, j.ThumbMod) {
+	if p.hasFreshCached(j.Entry.Path, j.ThumbMod) || p.isPoisoned(j) {
 		return nil, false
 	}
 	p.mu.Lock()
@@ -433,6 +448,34 @@ func (p *Pipeline) markFresh(path string, thumbMod int64) {
 	p.freshnessMu.Unlock()
 }
 
+// isPoisoned reports whether j's (path, thumbnail) crashed the helper
+// maxPathCrashes times this session.
+func (p *Pipeline) isPoisoned(j Job) bool {
+	p.freshnessMu.RLock()
+	defer p.freshnessMu.RUnlock()
+	m, ok := p.poisoned[j.Entry.Path]
+	return ok && m == j.ThumbMod
+}
+
+// noteCrash records that j's job crashed the helper; at maxPathCrashes the
+// (path, thumbnail) is skipped for the rest of the session.
+func (p *Pipeline) noteCrash(j Job) {
+	p.freshnessMu.Lock()
+	defer p.freshnessMu.Unlock()
+	if p.crashes == nil {
+		p.crashes = map[string]int{}
+	}
+	p.crashes[j.Entry.Path]++
+	if p.crashes[j.Entry.Path] >= maxPathCrashes {
+		delete(p.crashes, j.Entry.Path)
+		if p.poisoned == nil {
+			p.poisoned = map[string]int64{}
+		}
+		p.poisoned[j.Entry.Path] = j.ThumbMod
+		log.Printf("face: %s crashed the helper %d times; skipping it this session", j.Entry.Path, maxPathCrashes)
+	}
+}
+
 func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan struct{}) {
 	defer p.wg.Done()
 	defer p.liveWorkers.Add(-1)
@@ -508,7 +551,14 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 				spawnFails = 0
 				d = nd
 			}
-			if p.process(ctx, d, j) {
+			if ok, detected := p.process(ctx, d, j); ok {
+				// A detection that went through proves the helper healthy:
+				// the cap is on crashes in a row, not over the worker's
+				// lifetime, or a long session would lose every worker to
+				// rare crashes (FP-2).
+				if detected {
+					respawns = 0
+				}
 				continue
 			}
 			// Transport error: the helper died mid-request (a dlib segfault on
@@ -522,6 +572,7 @@ func (p *Pipeline) worker(ctx context.Context, jobs <-chan Job, quit <-chan stru
 			if ctx.Err() != nil {
 				return
 			}
+			p.noteCrash(j)
 			respawns++
 			if respawns > maxDaemonRespawns {
 				log.Printf("face: helper crashed %d times; stopping this worker", respawns)
@@ -583,7 +634,7 @@ func (p *Pipeline) drain(ctx context.Context, d **daemon, jobs <-chan Job) {
 				}
 				*d = nd
 			}
-			if !p.process(ctx, *d, j) {
+			if ok, _ := p.process(ctx, *d, j); !ok {
 				return
 			}
 		default:
@@ -596,12 +647,13 @@ func (p *Pipeline) drain(ctx context.Context, d **daemon, jobs <-chan Job) {
 // persist them. It returns false only when the daemon died mid-request (a
 // transport error), signalling the worker to respawn it; a per-image skip, a
 // successful write, or an already-fresh path all return true (daemon healthy).
-func (p *Pipeline) process(ctx context.Context, d *daemon, j Job) (daemonOK bool) {
+// detected reports that the helper answered a detection request.
+func (p *Pipeline) process(ctx context.Context, d *daemon, j Job) (daemonOK, detected bool) {
 	defer p.unmarkPending(j)
 	// Re-check inside the worker — another worker may have handled this
 	// path in the interim (e.g. a re-submit from a refresh).
 	if p.hasFreshCached(j.Entry.Path, j.ThumbMod) {
-		return true
+		return true, false
 	}
 	// Bound each detection so a wedged helper can't block Stop indefinitely.
 	// On timeout Detect kills the child, so the daemon is dead and we fall
@@ -618,7 +670,8 @@ func (p *Pipeline) process(ctx context.Context, d *daemon, j Job) (daemonOK bool
 		// (pipe write/read, timeout-kill, malformed line) means the child is
 		// dead or the stream is out of sync, so the daemon must be respawned.
 		var pie *perImageError
-		return errors.As(err, &pie)
+		ok := errors.As(err, &pie)
+		return ok, ok
 	}
 
 	// The assignment step + DB write happen under clusterMu, released via defer
@@ -630,7 +683,7 @@ func (p *Pipeline) process(ctx context.Context, d *daemon, j Job) (daemonOK bool
 	if changed && p.onChange != nil {
 		p.onChange()
 	}
-	return true
+	return true, true
 }
 
 // assignAndPersist greedily assigns the detected faces to clusters, persists
@@ -645,8 +698,20 @@ func (p *Pipeline) assignAndPersist(j Job, dets []Detection) (changed bool) {
 	defer p.clusterMu.Unlock()
 
 	if !p.clusterCacheOK {
-		p.cachedClusters = p.idx.AllClusters()
-		p.exemplars, _ = p.idx.Exemplars()
+		// A failed read is not "no clusters" (FP-6): every face would found
+		// a new singleton group until the next reload. Skip the job without
+		// marking it fresh; the next pass resubmits it.
+		clusters, err := loadClusters(p.idx)
+		if err != nil {
+			log.Printf("face: load clusters for %s: %v", j.Entry.Path, err)
+			return false
+		}
+		exemplars, err := p.idx.Exemplars()
+		if err != nil {
+			log.Printf("face: load confirmed faces for %s: %v", j.Entry.Path, err)
+			return false
+		}
+		p.cachedClusters, p.exemplars = clusters, exemplars
 		p.assigner = nil
 		p.clusterCacheOK = true
 	}
@@ -737,9 +802,14 @@ func (p *Pipeline) assignAndPersist(j Job, dets []Detection) (changed bool) {
 		}
 	}
 
-	results, err := p.idx.WriteFacesForPath(j.Entry.Path, j.ThumbMod, ops)
+	// The indexed variant writes nothing for a file deleted while it was
+	// being detected (FP-5); the cache below is dropped like on any failure,
+	// since its centroids already count the faces.
+	results, err := p.idx.WriteFacesForIndexedPath(j.Entry.Path, j.ThumbMod, ops)
 	if err != nil {
-		log.Printf("face: write %s: %v", j.Entry.Path, err)
+		if !errors.Is(err, cache.ErrNotIndexed) {
+			log.Printf("face: write %s: %v", j.Entry.Path, err)
+		}
 		// Cache may be inconsistent with DB now; drop it so the next
 		// assignment reloads from authoritative state. This is a DB error,
 		// not a helper transport error, so the daemon stays healthy.

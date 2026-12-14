@@ -49,7 +49,7 @@ func TestAssignAndPersistClustersAndReleasesLock(t *testing.T) {
 	job := func(path string) Job {
 		return Job{Entry: cache.Entry{Type: scan.TypePhoto, Path: path}, ThumbMod: 1}
 	}
-	if changed := p.assignAndPersist(job("/a.jpg"), []Detection{
+	if changed := indexAndPersist(p, job("/a.jpg"), []Detection{
 		{BBox: [4]int{0, 0, 10, 10}, Embedding: axisVec(0)},
 		{BBox: [4]int{0, 0, 10, 10}, Embedding: axisVec(5)},
 	}); !changed {
@@ -61,7 +61,7 @@ func TestAssignAndPersistClustersAndReleasesLock(t *testing.T) {
 	}
 
 	// A near-duplicate of cluster 0 merges into it: no new cluster, changed=false.
-	if changed := p.assignAndPersist(job("/b.jpg"), []Detection{
+	if changed := indexAndPersist(p, job("/b.jpg"), []Detection{
 		{BBox: [4]int{0, 0, 10, 10}, Embedding: axisVec(0.1)},
 	}); changed {
 		t.Fatal("merging into an existing cluster should report changed=false")
@@ -78,7 +78,7 @@ func TestAssignAndPersistClustersAndReleasesLock(t *testing.T) {
 	p.clusterCacheOK = true
 	p.clusterMu.Unlock()
 	_ = idx.Close()
-	if changed := p.assignAndPersist(job("/c.jpg"), []Detection{
+	if changed := indexAndPersist(p, job("/c.jpg"), []Detection{
 		{BBox: [4]int{0, 0, 10, 10}, Embedding: axisVec(9)},
 	}); changed {
 		t.Fatal("a failed DB write must report changed=false")
@@ -225,10 +225,10 @@ func TestReDetectionDoesNotDoubleCount(t *testing.T) {
 	job := func(path string, mod int64) Job {
 		return Job{Entry: cache.Entry{Type: scan.TypePhoto, Path: path}, ThumbMod: mod}
 	}
-	p.assignAndPersist(job("/a.jpg", 1), []Detection{{Embedding: axisVec(0)}})
-	p.assignAndPersist(job("/b.jpg", 1), []Detection{{Embedding: axisVec(0.2)}})
+	indexAndPersist(p, job("/a.jpg", 1), []Detection{{Embedding: axisVec(0)}})
+	indexAndPersist(p, job("/b.jpg", 1), []Detection{{Embedding: axisVec(0.2)}})
 	// Re-detect /a.jpg (e.g. a refreshed thumbnail) with the same face.
-	p.assignAndPersist(job("/a.jpg", 2), []Detection{{Embedding: axisVec(0)}})
+	indexAndPersist(p, job("/a.jpg", 2), []Detection{{Embedding: axisVec(0)}})
 
 	cl := idx.AllClusters()
 	if len(cl) != 1 {

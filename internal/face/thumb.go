@@ -1,6 +1,7 @@
 package face
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -46,8 +47,12 @@ func CropFor(f cache.Face) FaceCrop {
 // crop already on disk is served with no index or thumbnail-store work
 // (UI-08). A missing one is cut from the smallest fresh rendition larger
 // than the 256 px thumbnail when one exists (no generation), else from the
-// 256 px thumbnail itself (FR-10). store is the 256 px store.
-func Avatar(cacheDir string, idx *cache.Index, store *cache.ThumbStore, f cache.Face) (string, error) {
+// 256 px thumbnail itself (FR-10). store is the 256 px store. A thumbnail that
+// has to be generated is built at prio under ctx (WS-3): the web /face route
+// passes the request context and cache.PrioBackground, as /thumb does, so a
+// browser walking /people yields to the GUI and stops when it leaves; the GUI
+// passes cache.PrioInteractive.
+func Avatar(ctx context.Context, prio cache.Prio, cacheDir string, idx *cache.Index, store *cache.ThumbStore, f cache.Face) (string, error) {
 	c := CropFor(f)
 	dst := ThumbPath(cacheDir, c.Key)
 	if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
@@ -63,9 +68,12 @@ func Avatar(cacheDir string, idx *cache.Index, store *cache.ThumbStore, f cache.
 	}
 	if src == "" {
 		var err error
-		if src, err = store.Path(e); err != nil {
+		if src, err = store.PathCtx(ctx, e, prio); err != nil {
 			return "", err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	paths, errs := EnsureThumbs(cacheDir, src, []FaceCrop{c})
 	return paths[0], errs[0]

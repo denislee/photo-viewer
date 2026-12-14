@@ -172,15 +172,18 @@ func ffmpegThumbArgsFilter(dst string, filterArgs []string, inArgs ...string) []
 	args = append(args, inArgs...)
 	args = append(args, "-frames:v", "1")
 	args = append(args, filterArgs...)
+	// -update 1 writes dst as one file instead of treating it as an image2
+	// frame-number pattern: a '%d'-style sequence in the cache path (a library
+	// folder named "Trip 50%d") would otherwise be expanded (TH-5).
 	return append(args,
-		"-f", "image2",
+		"-f", "image2", "-update", "1",
 		dst,
 	)
 }
 
 // runFfmpegThumb runs a -vf scale-to-size thumbnail, feeding stdin when non-nil.
 // On failure it removes any partial dst and returns ffmpeg's stderr as the
-// error; on success it confirms dst exists.
+// error; on success it confirms dst exists and is non-empty.
 func runFfmpegThumb(ctx context.Context, dst string, size int, stdin io.Reader, inArgs ...string) error {
 	return runFfmpegThumbFilter(ctx, dst, []string{"-vf", ffmpegScaleFilter(size)}, stdin, inArgs...)
 }
@@ -192,9 +195,25 @@ func runFfmpegThumbFilter(ctx context.Context, dst string, filterArgs []string, 
 		os.Remove(dst)
 		return err
 	}
-	_, err := os.Stat(dst)
-	return err
+	// dst is usually the store's pre-created temp, so it always exists: ffmpeg
+	// can exit 0 having encoded nothing ("Output file is empty") when no frame
+	// reaches the encoder (a sub-second clip seeked past its end, no keyframe
+	// after -ss with -skip_frame nokey). An empty dst is a failure, so Video's
+	// retry runs and the store never stamps a 0-byte rendition (TH-1).
+	info, err := os.Stat(dst)
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
+		os.Remove(dst)
+		return errFfmpegEmptyOutput
+	}
+	return nil
 }
+
+// errFfmpegEmptyOutput reports an ffmpeg run that exited 0 without writing a
+// frame (see runFfmpegThumbFilter).
+var errFfmpegEmptyOutput = errors.New("ffmpeg wrote no frame")
 
 // imageViaFfmpeg uses ffmpeg's hardware-accelerated decoder + scale filter to
 // produce a JPEG thumbnail directly, sidestepping a full pixel-buffer decode

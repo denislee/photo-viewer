@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"image"
@@ -396,11 +397,11 @@ func TestGetMediaDateFallsBackToModTime(t *testing.T) {
 // the message ended in a dangling ": ". It must return RunExiftool's own error
 // unwrapped enough to inspect (errors.Is) and without that trailing separator.
 func TestSetMediaDateReturnsExiftoolError(t *testing.T) {
-	orig := metaExiftool
-	t.Cleanup(func() { metaExiftool = orig })
+	orig := metaWriteExiftool
+	t.Cleanup(func() { metaWriteExiftool = orig })
 
 	sentinel := errors.New("exiftool: not installed")
-	metaExiftool = func(args ...string) ([]byte, error) { return nil, sentinel }
+	metaWriteExiftool = func(context.Context, ...string) ([]byte, error) { return nil, sentinel }
 
 	err := SetMediaDate(filepath.Join(t.TempDir(), "fixture.jpg"), time.Now())
 	if !errors.Is(err, sentinel) {
@@ -408,5 +409,87 @@ func TestSetMediaDateReturnsExiftoolError(t *testing.T) {
 	}
 	if strings.HasSuffix(err.Error(), ": ") {
 		t.Errorf("SetMediaDate error %q ends in a dangling %q", err.Error(), ": ")
+	}
+}
+
+// TestSetMediaDateBypassesDaemonWithSizedTimeout is the SM-1 regression: a
+// metadata write must not ride the pooled daemon (whose 15 s read timeout
+// killed exiftool mid-rewrite of a large video), must get a timeout that
+// grows with the file, and must remove the partial temp file a killed write
+// leaves behind.
+func TestSetMediaDateBypassesDaemonWithSizedTimeout(t *testing.T) {
+	origRead, origWrite := metaExiftool, metaWriteExiftool
+	t.Cleanup(func() { metaExiftool, metaWriteExiftool = origRead, origWrite })
+	metaExiftool = func(args ...string) ([]byte, error) {
+		t.Errorf("SetMediaDate went through the daemon seam: %v", args)
+		return nil, errors.New("daemon")
+	}
+
+	path := filepath.Join(t.TempDir(), "clip.mov")
+	const size = 64 << 20
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	tmp := path + exiftoolTempSuffix
+	if err := os.WriteFile(tmp, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var budget time.Duration
+	metaWriteExiftool = func(ctx context.Context, args ...string) ([]byte, error) {
+		if _, err := os.Stat(tmp); err == nil {
+			t.Error("stale exiftool temp file still present when the write started")
+		}
+		dl, ok := ctx.Deadline()
+		if !ok {
+			t.Error("write ctx has no deadline")
+		}
+		budget = time.Until(dl)
+		// Simulate a write killed mid-way: the partial temp is left behind.
+		_ = os.WriteFile(tmp, []byte("partial"), 0o644)
+		return nil, context.DeadlineExceeded
+	}
+	if err := SetMediaDate(path, time.Now()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SetMediaDate error = %v, want the write's error", err)
+	}
+	if want := exiftoolWriteTimeout(size) - time.Minute; budget < want || exiftoolWriteTimeout(size) <= exiftoolWriteTimeout(0) {
+		t.Errorf("write budget = %s, want about %s (size-scaled)", budget, exiftoolWriteTimeout(size))
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Errorf("partial exiftool temp survived a failed write (stat err %v)", err)
+	}
+}
+
+// TestSetMediaDateRecoversFromStaleTemp is SM-1 against the real tool: a
+// leftover <file>_exiftool_tmp from a killed write made every later write fail
+// with "Temporary file already exists".
+func TestSetMediaDateRecoversFromStaleTemp(t *testing.T) {
+	if _, err := exec.LookPath("exiftool"); err != nil {
+		t.Skip("exiftool not installed")
+	}
+	path := filepath.Join(t.TempDir(), "IMG.jpg")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := jpeg.Encode(f, image.NewRGBA(image.Rect(0, 0, 8, 8)), nil); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := os.WriteFile(path+exiftoolTempSuffix, []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2021, 6, 7, 8, 9, 10, 0, time.Local)
+	if err := SetMediaDate(path, want); err != nil {
+		t.Fatalf("SetMediaDate with a stale temp file: %v", err)
+	}
+	got, ok := readMetadataDate(path)
+	if !ok || !got.Equal(want) {
+		t.Errorf("date after write = %v (ok %v), want %v", got, ok, want)
 	}
 }

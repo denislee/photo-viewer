@@ -110,13 +110,16 @@ type ImportView struct {
 	// unknown (IMP-23). Guarded by mu.
 	spaceMsg string
 
-	importDirs   []string
-	zipFiles     []string
-	statMoved    atomic.Int64
-	statSkipped  atomic.Int64
-	statErrors   atomic.Int64
-	running      bool
-	starting     bool // a Start click's background inbox probe is in flight.
+	importDirs  []string
+	zipFiles    []string
+	statMoved   atomic.Int64
+	statSkipped atomic.Int64
+	statErrors  atomic.Int64
+	running     bool
+	starting    bool // a Start click's background inbox probe is in flight.
+	// startAborted: Close ran while that probe was in flight, so the click
+	// must not start the import when it returns (IM-5).
+	startAborted bool
 	finished     bool // at least one import has completed since the overlay opened
 	deleteSource bool
 	cancelImport context.CancelFunc
@@ -297,12 +300,13 @@ func (v *ImportView) Show() {
 func (v *ImportView) ShowForDevice(dev removableDevice, deleteSource bool) {
 	v.Show()
 	v.mu.Lock()
+	// The prompt's choice applies to this run only: it is not saved as the
+	// Delete source default, so the next import (a NAS folder, say) still
+	// starts from the setting the user picked in Settings (IM-7). Ticking
+	// the checkbox in the overlay is what saves it.
 	v.deleteCheck.Value = deleteSource
 	v.deleteSource = deleteSource
 	v.mu.Unlock()
-	if GetConfig().ImportDeleteSource != deleteSource {
-		UpdateConfig(func(c *Config) { c.ImportDeleteSource = deleteSource })
-	}
 	go v.handleSDDeviceClick(dev)
 }
 
@@ -319,6 +323,11 @@ func (v *ImportView) Close() {
 	if !running {
 		mounts = v.sdMounts
 		v.sdMounts = nil
+	}
+	// A Start whose probe is still in flight must not start the import
+	// once it returns: the mounts it would read were just released (IM-5).
+	if v.starting {
+		v.startAborted = true
 	}
 	// Written under mu so Show's background dir check (which reads it under
 	// mu) can't see a torn/stale value.
@@ -514,6 +523,13 @@ func (v *ImportView) retryUnmounts() {
 	if v.shutDown {
 		v.mu.Unlock()
 		return
+	}
+	// A failed mount whose path is listed as a source again (re-added, or
+	// being read by a running import) is not due: it is a source mount once
+	// more, released by that run's cleanup or by Close (IM-6). A closed,
+	// idle overlay has no sources to protect.
+	if v.Open || v.running {
+		reclaimRetryMountsLocked(v.sdMounts, v.importDirs...)
 	}
 	var due, keep []sdMount
 	for _, m := range v.sdMounts {
@@ -765,6 +781,11 @@ func (v *ImportView) mountAndAdd(dev removableDevice, password []byte) {
 	}
 	if mountedByUs {
 		v.sdMounts = append(v.sdMounts, m)
+	} else {
+		// A card whose earlier release failed is still on sdMounts,
+		// waiting for the retry timer: re-adding it makes it a source
+		// again, so it must not be unmounted under the next run (IM-6).
+		reclaimRetryMountsLocked(v.sdMounts, mountPath)
 	}
 	// Refresh the device's mount state in the picker.
 	for i := range v.sdDevices {
@@ -1240,10 +1261,13 @@ func addSources(dst *[]string, paths ...string) bool {
 // back silently if zenity is missing — the user can still type a path into the
 // editor.
 func (v *ImportView) pickSources(asDir bool) {
-	args := []string{"--file-selection", "--multiple", "--directory", "--title=Select folder(s) to import"}
+	// zenity joins multiple picks with "|" by default, which is a legal
+	// character in a folder name ("Trip|2024"): separate them with a
+	// newline instead, which no picked path holds in practice (IM-8).
+	args := []string{"--file-selection", "--multiple", "--separator=\n", "--directory", "--title=Select folder(s) to import"}
 	prefix := "[ERROR] Folder picker failed: "
 	if !asDir {
-		args = []string{"--file-selection", "--multiple", "--title=Select ZIP(s) to import", "--file-filter=ZIP archives | *.zip *.ZIP"}
+		args = []string{"--file-selection", "--multiple", "--separator=\n", "--title=Select ZIP(s) to import", "--file-filter=ZIP archives | *.zip *.ZIP"}
 		prefix = "[ERROR] File picker failed: "
 	}
 	out, err := runZenity(args...)
@@ -1258,7 +1282,7 @@ func (v *ImportView) pickSources(asDir bool) {
 	if !asDir {
 		dst = &v.zipFiles
 	}
-	added := addSources(dst, strings.Split(out, "|")...)
+	added := addSources(dst, strings.Split(out, "\n")...)
 	v.mu.Unlock()
 	if added && v.invalidate != nil {
 		v.invalidate()
@@ -1294,6 +1318,7 @@ func (v *ImportView) onStartClicked() {
 		return
 	}
 	v.starting = true
+	v.startAborted = false
 	v.mu.Unlock()
 	if v.invalidate != nil {
 		v.invalidate()
@@ -1320,7 +1345,7 @@ func (v *ImportView) requestStart() {
 		v.appendLog("[ERROR] " + reason)
 		return
 	}
-	v.startImport(cfg)
+	v.startImportFromClick(cfg)
 }
 
 // cannotStartReason returns why a Start Import click cannot start, or "" when
@@ -1382,10 +1407,25 @@ func (v *ImportView) resetStats() {
 // import flow as ImportView. Progress and log lines go through the shared task
 // model, which the UI polls at frame time. cfg is the already-validated config
 // from the Start-click handler (requestStart), so no inbox/outbox checks run here.
-func (v *ImportView) startImport(cfg Config) {
+func (v *ImportView) startImport(cfg Config) { v.startImportChecked(cfg, false) }
+
+// startImportFromClick is startImport for a Start click whose probe ran off
+// the frame goroutine: it does not start when the overlay was closed in the
+// meantime, since Close already released the card mounts the run would read
+// (IM-5).
+func (v *ImportView) startImportFromClick(cfg Config) { v.startImportChecked(cfg, true) }
+
+func (v *ImportView) startImportChecked(cfg Config, fromClick bool) {
 	v.mu.Lock()
 	if v.running {
 		v.mu.Unlock()
+		return
+	}
+	if fromClick && (v.startAborted || !v.Open) {
+		v.startAborted = false
+		v.mu.Unlock()
+		v.setStatus("Import not started: the window was closed.")
+		v.appendLog("Import not started: the window was closed before the checks finished.")
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1523,10 +1563,26 @@ func (v *ImportView) flushFiled(outbox string) {
 	v.OnFiled(outbox, dirs, dates, false)
 }
 
+// reclaimRetryMountsLocked turns every mount in mounts that sits at one of
+// paths and is waiting for an unmount retry (tries > 0) back into an ordinary
+// source mount: its retry count and failure time are cleared, so the retry
+// timer no longer takes it (IM-6). The caller holds v.mu.
+func reclaimRetryMountsLocked(mounts []sdMount, paths ...string) {
+	for i := range mounts {
+		if mounts[i].tries > 0 && slices.Contains(paths, mounts[i].MountPath) {
+			mounts[i].tries, mounts[i].failedAt = 0, time.Time{}
+		}
+	}
+}
+
 // splitMounts partitions all into the mounts listed in owned and the rest.
+// A mount is matched by device and mount point, not by its retry state,
+// which reclaimRetryMountsLocked may reset while a run holds it (IM-6).
 func splitMounts(all, owned []sdMount) (mine, rest []sdMount) {
 	for _, m := range all {
-		if slices.Contains(owned, m) {
+		if slices.ContainsFunc(owned, func(o sdMount) bool {
+			return o.DevicePath == m.DevicePath && o.MountPath == m.MountPath
+		}) {
 			mine = append(mine, m)
 		} else {
 			rest = append(rest, m)
@@ -1854,7 +1910,10 @@ func (v *ImportView) removeSourceZips(stageRoot string, jobs []zipJob) {
 	}
 	dirs = append(dirs, stageRoot)
 	for _, d := range dirs {
-		if err := syncDir(d); err != nil {
+		// A staging directory that does not exist holds nothing to make
+		// durable: the Outbox staging root is only created by the first
+		// extracted entry, so an all-duplicate ZIP never makes one (IM-2).
+		if err := syncDir(d); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			v.statErrors.Add(1)
 			v.appendLog("[ERROR] Failed to fsync " + d + " before deleting source ZIPs: " + err.Error() + " (ZIPs kept)")
 			return
@@ -2255,9 +2314,11 @@ func (f filedNames) load(dir string) (map[string][]string, error) {
 		return m, nil
 	}
 	ents, err := os.ReadDir(dir)
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
+	// A date folder that does not exist yet holds nothing filed: the filing
+	// pass creates it only for a group it actually files (IM-9).
 	m := make(map[string][]string)
 	for _, e := range ents {
 		for _, k := range lookupKeys(e.Name()) {
@@ -2677,15 +2738,6 @@ func (v *ImportView) fileEntries(ctx context.Context, outboxDir string, items []
 		}
 		dateFolder := it.date.Format("2006-01-02")
 		destDir := filepath.Join(outboxDir, dateFolder)
-		if !madeDirs[destDir] {
-			if err := os.MkdirAll(destDir, 0o755); err != nil {
-				v.statErrors.Add(1)
-				v.appendLog(fmt.Sprintf("[ERROR] mkdir %s: %v", destDir, err))
-				v.bumpProgress()
-				continue
-			}
-			madeDirs[destDir] = true
-		}
 		kind, twin, err := twins.find(it.path, destDir, baseName)
 		inBatch := false
 		if err == nil && kind == noTwin {
@@ -2749,9 +2801,26 @@ func (v *ImportView) fileEntries(ctx context.Context, outboxDir string, items []
 		return
 	}
 
-	// Pass 2: file each group under one shared collision suffix.
+	// Pass 2: file each group under one shared collision suffix. A date
+	// folder is created only here, for a group that is actually filed, so a
+	// batch whose files all turn out to be copies of library files leaves
+	// no empty date folders behind (IM-9).
 	for _, key := range groupOrder {
 		group := groups[key]
+		if ctx.Err() != nil {
+			return
+		}
+		if destDir := group[0].destDir; !madeDirs[destDir] {
+			if err := os.MkdirAll(destDir, 0o755); err != nil {
+				v.statErrors.Add(int64(len(group)))
+				v.appendLog(fmt.Sprintf("[ERROR] mkdir %s: %v (%d files kept)", destDir, err, len(group)))
+				for range group {
+					v.bumpProgress()
+				}
+				continue
+			}
+			madeDirs[destDir] = true
+		}
 		n := groupSuffix(group)
 		for _, tf := range group {
 			v.waitIfPaused()
@@ -3080,7 +3149,7 @@ func (v *ImportView) extractZip(ctx context.Context, zipPath, stageRoot, outboxD
 	var extracted []stagedFile
 	var stageDir string
 	complete, mediaComplete := true, true
-	nonMedia := 0
+	nonMedia, hidden := 0, 0
 	// The ZIP's directory is claimed on its first media entry, so an archive
 	// with nothing to extract leaves nothing behind.
 	claim := func() error {
@@ -3123,10 +3192,23 @@ func (v *ImportView) extractZip(ctx context.Context, zipPath, stageRoot, outboxD
 		}
 		name, media := zipMedia(f)
 		if !media {
-			if !f.FileInfo().IsDir() && !strings.HasSuffix(name, "/") && !zipJunkName(name) {
-				nonMedia++
-				complete = false
+			if f.FileInfo().IsDir() || strings.HasSuffix(name, "/") || zipMetadataName(name) {
+				continue
 			}
+			// A hidden entry that is not OS metadata (Android's
+			// Pictures/.private/, .trashed-*) is never extracted — the
+			// Inbox walk skips hidden paths — so it exists only in the
+			// ZIP: keep the archive (IM-1). A hidden media entry also
+			// means the ZIP's media did not all reach the library.
+			if zipJunkName(name) {
+				hidden++
+				if scan.DetectType(path.Base(name)) != scan.TypeUnknown {
+					mediaComplete = false
+				}
+			} else {
+				nonMedia++
+			}
+			complete = false
 			continue
 		}
 		base := path.Base(name)
@@ -3179,6 +3261,9 @@ func (v *ImportView) extractZip(ctx context.Context, zipPath, stageRoot, outboxD
 	if nonMedia > 0 {
 		v.appendLog(fmt.Sprintf("%s holds %d non-media entries; it is never deleted after import.", filepath.Base(zipPath), nonMedia))
 	}
+	if hidden > 0 {
+		v.appendLog(fmt.Sprintf("%s holds %d entries in hidden folders or with hidden names that import does not extract; it is never deleted after import.", filepath.Base(zipPath), hidden))
+	}
 	return zipResult{files: extracted, stageDir: stageDir, complete: complete, mediaComplete: mediaComplete}
 }
 
@@ -3224,6 +3309,28 @@ func zipEntryTime(f *zip.File) time.Time {
 		return time.Time{}
 	}
 	return t
+}
+
+// zipMetadataName reports archive entries that are operating-system metadata
+// and hold nothing of the user's: macOS AppleDouble forks (._*), __MACOSX/,
+// .DS_Store, Windows Thumbs.db / desktop.ini and Android's regenerated
+// .thumbnails/ caches. Only these may be dropped without keeping the ZIP;
+// any other hidden entry (zipJunkName) is user data import does not extract,
+// so the archive is kept (IM-1).
+func zipMetadataName(name string) bool {
+	parts := strings.FieldsFunc(name, func(r rune) bool { return r == '/' || r == '\\' })
+	for i, part := range parts {
+		switch {
+		case part == "__MACOSX", part == ".thumbnails" && i < len(parts)-1:
+			return true
+		case i == len(parts)-1:
+			if strings.HasPrefix(part, "._") || part == ".DS_Store" ||
+				strings.EqualFold(part, "Thumbs.db") || strings.EqualFold(part, "desktop.ini") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // zipJunkName reports archive entries that are hidden or macOS metadata: any

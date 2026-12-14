@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -115,9 +114,18 @@ const hashBatchSize = 500
 type hashCand struct {
 	path  string
 	size  int64
-	quick string // cached or freshly computed quick hash, empty if none
-	full  string // cached or freshly computed full hash, empty if none
+	mtime sql.NullInt64 // the row's mtime when listed: writes are guarded by it (CI-2)
+	quick string        // cached or freshly computed quick hash, empty if none
+	full  string        // cached or freshly computed full hash, empty if none
 }
+
+// The hash passes' writes only land on a row whose size and mtime still match
+// the ones listed with it (CI-2): a rescan that saw the file change meanwhile
+// NULLed the hash, and the hash of the old bytes would count as fresh for good.
+const (
+	quickHashUpdateSQL   = "UPDATE entries SET quick_hash = ? WHERE path = ? AND size = ? AND mtime IS ?"
+	contentHashUpdateSQL = "UPDATE entries SET content_hash = ? WHERE path = ? AND size = ? AND mtime IS ?"
+)
 
 // hashResult is a hash produced by a hashPass worker for todo[k].
 type hashResult struct {
@@ -180,9 +188,11 @@ func (i *Index) hashPass(
 				}
 				h, err := hash(todo[k].path, todo[k].size)
 				if err != nil {
-					if errors.Is(err, os.ErrNotExist) {
-						_ = i.RemoveEntry(todo[k].path)
-					}
+					// A missing file is skipped, never removed (CI-1): the
+					// candidates include stale rows of moved or offline files
+					// (an unmounted drive), and removing the row would take its
+					// favorite flag and faces with it. Pruning dead rows is the
+					// scans' job; Duplicates hides them (pruneMissing).
 					continue
 				}
 				// Select on ctx.Done() so the worker can't wedge on this send
@@ -209,7 +219,7 @@ func (i *Index) hashPass(
 		}
 		ts := tx.Stmt(stmt)
 		for _, k := range pending {
-			_, _ = ts.Exec(*field(&todo[k]), todo[k].path)
+			_, _ = ts.Exec(*field(&todo[k]), todo[k].path, todo[k].size, todo[k].mtime)
 		}
 		ts.Close()
 		err = tx.Commit()
@@ -274,7 +284,7 @@ func (i *Index) ensureHashes(ctx context.Context, progress func(done, total int)
 	defer cancel()
 
 	rows, err := i.db.Query(`
-		SELECT path, size, COALESCE(quick_hash, ''), COALESCE(content_hash, '')
+		SELECT path, size, mtime, COALESCE(quick_hash, ''), COALESCE(content_hash, '')
 		FROM entries
 		WHERE size IN (
 			SELECT size FROM entries GROUP BY size HAVING COUNT(*) > 1
@@ -290,7 +300,7 @@ func (i *Index) ensureHashes(ctx context.Context, progress func(done, total int)
 	var badRows int
 	for rows.Next() {
 		var c hashCand
-		if err := rows.Scan(&c.path, &c.size, &c.quick, &c.full); err != nil {
+		if err := rows.Scan(&c.path, &c.size, &c.mtime, &c.quick, &c.full); err != nil {
 			if badRows == 0 {
 				log.Printf("cache: EnsureHashes: skip unreadable row: %v", err)
 			}
@@ -338,7 +348,7 @@ func (i *Index) ensureHashes(ctx context.Context, progress func(done, total int)
 		if err := i.hashPass(ctx, todo, phase1, ioWorkers,
 			quickHash,
 			func(c *hashCand) *string { return &c.quick },
-			"UPDATE entries SET quick_hash = ? WHERE path = ?",
+			quickHashUpdateSQL,
 			waitIfPaused, progress,
 			len(todo)-len(phase1), len(todo),
 		); err != nil {
@@ -389,7 +399,7 @@ func (i *Index) ensureHashes(ctx context.Context, progress func(done, total int)
 	err = i.hashPass(ctx, todo, toFull, cpuWorkers,
 		hashFile,
 		func(c *hashCand) *string { return &c.full },
-		"UPDATE entries SET content_hash = ? WHERE path = ?",
+		contentHashUpdateSQL,
 		waitIfPaused, progress,
 		0, len(toFull),
 	)

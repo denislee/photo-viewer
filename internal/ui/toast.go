@@ -11,13 +11,12 @@ import (
 	"gioui.org/widget/material"
 )
 
-// drawToast draws msg as a pill centred at the bottom of area, with the undo
-// hint: every people edit shows one ("Moved 3 faces to Ana · Ctrl+Z undo").
-func drawToast(gtx layout.Context, th *Theme, msg string, area image.Rectangle) {
+// drawToast draws text (Controller.ToastLine: the message, with the undo
+// hint for an undoable people edit) as a pill centred at the bottom of area.
+func drawToast(gtx layout.Context, th *Theme, text string, area image.Rectangle) {
 	if area.Empty() {
 		return
 	}
-	text := msg + "   ·   Ctrl+Z undo"
 	lbl := material.Label(th.Theme, unit.Sp(13), text)
 	lbl.Color = th.Foreground
 	m := op.Record(gtx.Ops)

@@ -197,7 +197,7 @@ func TestMetadataReadsPassQuickTimeUTC(t *testing.T) {
 		return []byte("2024:03:05 12:00:05\n"), nil
 	}
 
-	if _, ok := readMetadataDate("x.jpg"); !ok {
+	if _, ok := readMetadataDate(tempFile(t, "x.jpg")); !ok {
 		t.Fatal("readMetadataDate ok = false, want true")
 	}
 	if len(recorded) != 1 {

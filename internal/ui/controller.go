@@ -81,6 +81,18 @@ type Controller struct {
 	sortMode    string // "name" or "duration"
 	scanCancel  context.CancelFunc
 
+	// rebuildCancel cancels the running Rebuild: its rescan and the post-scan
+	// phase (VACUUM, face restore, detection, Regroup, tag sweep). It lives
+	// outside scanCancel so navigating (SelectDir, PreviewDir, the sentinel
+	// views) neither aborts a Rebuild's rescan nor its hours-long face pass
+	// (UC-3); only a newer Rebuild cancels it. rebuildDone is closed when that
+	// Rebuild's goroutine returns. Both guarded by mu; nil when none runs.
+	rebuildCancel context.CancelFunc
+	rebuildDone   chan struct{}
+	// lastPartialTidy is when a non-whole scan last re-linked moved
+	// renditions (TH-2): those runs are throttled to tidyPartialEvery.
+	lastPartialTidy atomic.Int64
+
 	// warmUpCancel is owned by the thumbnail warm-up pass and lives outside
 	// scanCancel so that picking a new directory (which cancels the current
 	// scan) does not also abort a warm-up running in the background.
@@ -153,6 +165,7 @@ type Controller struct {
 	// undone and recorded in favReverts for the UI goroutine, since the viewer
 	// keeps its own copy of the entries. Guarded by favMu.
 	favMu      sync.Mutex
+	favGen     atomic.Uint64 // bumped after each committed favorite write (UC-7)
 	favQueue   []favWrite
 	favRunning bool
 	favReverts []FavoriteRevert
@@ -350,10 +363,11 @@ func (c *Controller) SelectDir(path string) {
 
 	c.scheduleRefresh(path)
 	go func() {
-		c.scanInto(ctx, path)
 		// Newly indexed photos get their faces detected; the pass skips
-		// everything already fresh, so this is cheap on a re-scan.
-		if ctx.Err() == nil && c.facesRunning() {
+		// everything already fresh, so this is cheap on a re-scan. Not while
+		// a Rebuild runs: its rows are not given their face freshness back
+		// until its rescan ends, and its own face phase detects what is new.
+		if c.scanInto(ctx, path) && c.facesRunning() && !c.rebuilding() {
 			c.DetectFaces()
 		}
 	}()
@@ -768,6 +782,10 @@ func (c *Controller) scheduleRefreshOpts(dir string, recount bool) {
 func (c *Controller) refreshFromIndex(dir string, recount bool) {
 	start := time.Now()
 	c.refreshCalls.Add(1)
+	// A favorite write committing while this refresh queries may not be in
+	// its rows, and publishing them would undo the toggle's in-memory patch
+	// (UC-7): such a refresh queues one more.
+	favGen := c.favGen.Load()
 	// Snapshot the controller state this refresh reads once, up front, so the
 	// year-preview branch below can scope its query to a treeDir consistent with
 	// the filter snapshot.
@@ -859,6 +877,7 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 	// the sidebar counts below can cost several queries on a deep tree. Waking
 	// the frame loop here lets the grid repaint while the counts are computed
 	// (U5-01).
+	refreshBeforePublish()
 	c.mu.Lock()
 	if c.currentDir == dir {
 		c.entries = filtered
@@ -869,6 +888,9 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 	c.mu.Unlock()
 	if c.invalidate != nil {
 		c.invalidate()
+	}
+	if c.favGen.Load() != favGen {
+		c.scheduleRefreshRecount(dir)
 	}
 
 	// The counts only depend on the tree anchor, the filter and showRAW — plus,
@@ -963,6 +985,10 @@ func (c *Controller) refreshFromIndex(dir string, recount bool) {
 	}
 	c.lastRefreshNanos.Store(int64(time.Since(start)))
 }
+
+// refreshBeforePublish runs in refreshFromIndex between its queries and the
+// grid publish; a seam so tests can hold a refresh there.
+var refreshBeforePublish = func() {}
 
 // childCountsFromEntries reproduces cache.Index.CountChildDirsFiltered on an
 // already media-filtered, path-sorted entry slice: it counts, per immediate
