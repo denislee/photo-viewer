@@ -19,7 +19,7 @@ func handlePeopleKey(ke key.Event, ctrl *Controller, views *appViews, sidebarFoc
 		if views.people.Key(ke) {
 			return true
 		}
-		// h/left at the first card hands focus to the sidebar, like the grid.
+		// h/left at a row's first card hands focus to the sidebar, like the grid.
 		if ke.Name == "H" || ke.Name == key.NameLeftArrow {
 			*sidebarFocus = true
 			return true

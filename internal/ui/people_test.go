@@ -164,6 +164,85 @@ func TestPeoplePaneSelection(t *testing.T) {
 	}
 }
 
+// TestPeoplePaneLeftEdgeYields checks Left/H on the first card of a row is not
+// consumed, so the window can hand focus to the sidebar; anywhere else it
+// still moves one card left. Sections start at 0, 2, 4 and 6 with the test
+// snapshot (2 people, 2 groups, 2 small groups, 1 hidden).
+func TestPeoplePaneLeftEdgeYields(t *testing.T) {
+	p := &PeoplePane{}
+	p.setSnapshotForTest(peoplePaneTestSnapshot(), 3)
+	p.showSmall = true
+	p.showHidden = true
+
+	// The first card of the very first row yields.
+	for _, name := range []key.Name{key.NameLeftArrow, "H"} {
+		p.selected = 0
+		if p.Key(key.Event{Name: name}) {
+			t.Fatalf("%q at the left edge was consumed, want it to yield", name)
+		}
+		if p.selected != 0 {
+			t.Fatalf("%q at the left edge moved the cursor to %d, want 0", name, p.selected)
+		}
+	}
+
+	// So does the first card of a later section's row.
+	p.selected = 2
+	if p.Key(key.Event{Name: key.NameLeftArrow}) {
+		t.Fatal("Left on the first group was consumed, want it to yield")
+	}
+	if p.selected != 2 {
+		t.Fatalf("Left on the first group moved the cursor to %d, want 2", p.selected)
+	}
+
+	// Mid-row, Left still moves one card.
+	p.selected = 3
+	if !p.Key(key.Event{Name: key.NameLeftArrow}) {
+		t.Fatal("Left mid-row was not handled")
+	}
+	if p.selected != 2 {
+		t.Fatalf("Left mid-row landed at %d, want 2", p.selected)
+	}
+
+	// And so does the first card of the hidden section.
+	p.selected = 6
+	if p.Key(key.Event{Name: key.NameLeftArrow}) {
+		t.Fatal("Left on the first hidden card was consumed, want it to yield")
+	}
+	if p.selected != 6 {
+		t.Fatalf("Left on the first hidden card moved the cursor to %d, want 6", p.selected)
+	}
+
+	// An empty pane always yields.
+	p2 := &PeoplePane{}
+	p2.setSnapshotForTest(PeopleSnapshot{}, 3)
+	if p2.Key(key.Event{Name: key.NameLeftArrow}) {
+		t.Fatal("Left on an empty pane was consumed, want it to yield")
+	}
+}
+
+// TestPeopleBuildBlocksHiddenWithoutSmall checks the Hidden section's card
+// indices stay inside the card list when small groups are not shown: cards()
+// leaves them out, so buildBlocks must not offset past them.
+func TestPeopleBuildBlocksHiddenWithoutSmall(t *testing.T) {
+	p := &PeoplePane{}
+	p.setSnapshotForTest(peoplePaneTestSnapshot(), 3)
+	p.showHidden = true
+
+	cards := p.cards()
+	blocks, cardBlock := p.buildBlocks(cards)
+	if len(cardBlock) != len(cards) {
+		t.Fatalf("cardBlock has %d entries, want %d", len(cardBlock), len(cards))
+	}
+	for _, b := range blocks {
+		if b.kind != blockKindCards {
+			continue
+		}
+		if !(0 <= b.start && b.start < b.end && b.end <= len(cards)) {
+			t.Fatalf("card block range [%d,%d) is outside %d cards", b.start, b.end, len(cards))
+		}
+	}
+}
+
 // TestPeopleCardsMemoised checks the overview reuses its card slice while the
 // snapshot, the toggles and the loaded state are unchanged, and rebuilds it
 // when any of them moves.

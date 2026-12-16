@@ -398,11 +398,42 @@ func (p *PeoplePane) moveSelection(delta int) bool {
 	return true
 }
 
+// atRowStart reports whether the cursor sits on the first card of a drawn
+// row (or there are no cards). Rows restart at every section, so the column
+// is counted from the start of the cursor's section, matching buildBlocks.
+func (p *PeoplePane) atRowStart() bool {
+	n := len(p.cards())
+	if n == 0 {
+		return true
+	}
+	starts := []int{0, len(p.snap.People)}
+	start := len(p.snap.People) + len(p.snap.Groups)
+	if p.showSmall {
+		starts = append(starts, start)
+		start += len(p.snap.SmallGroups)
+	}
+	if p.showHidden {
+		starts = append(starts, start)
+	}
+	section := 0
+	for _, s := range starts {
+		if s <= p.selected {
+			section = s
+		}
+	}
+	return (p.selected-section)%p.colsOr1() == 0
+}
+
 // Key handles one key press while the overview is showing. It reports whether
 // the key was consumed.
 func (p *PeoplePane) Key(ke key.Event) bool {
 	switch ke.Name {
 	case "H", key.NameLeftArrow:
+		// At the left edge the key falls through so the caller hands focus to
+		// the sidebar, like the media grid.
+		if p.atRowStart() {
+			return false
+		}
 		return p.moveSelection(-1)
 	case "L", key.NameRightArrow:
 		return p.moveSelection(1)
@@ -557,7 +588,9 @@ func (p *PeoplePane) buildBlocks(cards []peopleCard) ([]peopleBlock, []int) {
 			addCards(idx, idx+n)
 		}
 	}
-	idx += len(p.snap.SmallGroups)
+	if p.showSmall {
+		idx += len(p.snap.SmallGroups)
+	}
 
 	if n := len(p.snap.Hidden); n > 0 {
 		blocks = append(blocks, peopleBlock{
